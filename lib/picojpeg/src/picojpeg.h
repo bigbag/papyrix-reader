@@ -105,6 +105,35 @@ typedef struct {
 typedef unsigned char (*pjpeg_need_bytes_callback_t)(unsigned char* pBuf, unsigned char buf_size,
                                                      unsigned char* pBytes_actually_read, void* pCallback_data);
 
+typedef struct {
+  unsigned short mMinCode[16];
+  unsigned short mMaxCode[16];
+  unsigned char mValPtr[16];
+} pjpeg_huff_table_t;
+
+typedef struct {
+  short gCoeffBuf[64];
+  unsigned char gMCUBufR[256], gMCUBufG[256], gMCUBufB[256];
+  short gQuant0[64], gQuant1[64], gLastDC[3];
+  pjpeg_huff_table_t gHuffTab0, gHuffTab1, gHuffTab2, gHuffTab3;
+  unsigned char gHuffVal0[16], gHuffVal1[16], gHuffVal2[256], gHuffVal3[256];
+  unsigned char gValidHuffTables, gValidQuantTables, gTemFlag;
+  unsigned char gInBuf[256], gInBufOfs, gInBufLeft;
+  unsigned short gBitBuf;
+  unsigned char gBitsLeft;
+  unsigned short gImageXSize, gImageYSize;
+  unsigned char gCompsInFrame, gCompIdent[3], gCompHSamp[3], gCompVSamp[3], gCompQuant[3];
+  unsigned short gRestartInterval, gNextRestartNum, gRestartsLeft;
+  unsigned char gCompsInScan, gCompList[3], gCompDCTab[3], gCompACTab[3];
+  pjpeg_scan_type_t gScanType;
+  unsigned char gMaxBlocksPerMCU, gMaxMCUXSize, gMaxMCUYSize;
+  unsigned short gMaxMCUSPerRow, gMaxMCUSPerCol, gNumMCUSRemainingX, gNumMCUSRemainingY;
+  unsigned char gMCUOrg[6];
+  pjpeg_need_bytes_callback_t g_pNeedBytesCallback;
+  void* g_pCallback_data;
+  unsigned char gCallbackStatus, gReduce;
+} pjpeg_decoder_t;
+
 // Decode mode flags for the 'reduce' parameter:
 //   0 = Full quality decode (default)
 //   1 = DC-only reduce mode (one pixel per block, very fast, low quality)
@@ -116,14 +145,13 @@ typedef unsigned char (*pjpeg_need_bytes_callback_t)(unsigned char* pBuf, unsign
 // Initializes the decompressor. Returns 0 on success, or one of the above error codes on failure.
 // pNeed_bytes_callback will be called to fill the decompressor's internal input buffer.
 // reduce: PJPG_FULL_DECODE (0), PJPG_REDUCE_DC_ONLY (1), or PJPG_GRAYSCALE_ONLY (2).
-// Not thread safe.
-unsigned char pjpeg_decode_init(pjpeg_image_info_t* pInfo, pjpeg_need_bytes_callback_t pNeed_bytes_callback,
-                                void* pCallback_data, unsigned char reduce);
+unsigned char pjpeg_decode_init(pjpeg_decoder_t* decoder, pjpeg_image_info_t* pInfo,
+                                pjpeg_need_bytes_callback_t pNeed_bytes_callback, void* pCallback_data,
+                                unsigned char reduce);
 
 // Decompresses the file's next MCU. Returns 0 on success, PJPG_NO_MORE_BLOCKS if no more blocks are available, or an
-// error code. Must be called a total of m_MCUSPerRow*m_MCUSPerCol times to completely decompress the image. Not thread
-// safe.
-unsigned char pjpeg_decode_mcu(void);
+// error code. Must be called a total of m_MCUSPerRow*m_MCUSPerCol times to completely decompress the image.
+unsigned char pjpeg_decode_mcu(pjpeg_decoder_t* decoder);
 
 #ifdef __cplusplus
 }

@@ -6,10 +6,10 @@
 #include <MurphyM4Batch.h>
 #include <RtcBackend.h>
 #include <SPI.h>
+#include <esp_heap_caps.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cstdlib>
 #include <vector>
 
 #include "MurphyM4TouchFixture.h"
@@ -399,6 +399,6 @@ int main() {
   runner.expectEq(0, getForceDeleteCount().load(), "touch tasks stop themselves");
   testSetDigitalReadHook(nullptr);
   testSetDigitalWriteHook(nullptr);
-  std::free(display.getFrameBuffer());
+  heap_caps_free(display.getFrameBuffer());
   return runner.allPassed() ? 0 : 1;
 }

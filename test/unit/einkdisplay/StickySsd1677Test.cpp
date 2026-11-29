@@ -1,8 +1,8 @@
 #include <Display.h>
 #include <HardwareIdentity.h>
 #include <SPI.h>
+#include <esp_heap_caps.h>
 
-#include <cstdlib>
 #include <vector>
 
 #include "test_utils.h"
@@ -85,6 +85,6 @@ int main() {
   testSetDigitalWriteHook(nullptr);
   testSetSpiWriteHook(nullptr);
   testUseRealtimeMillis();
-  std::free(display.getFrameBuffer());
+  heap_caps_free(display.getFrameBuffer());
   return runner.allPassed() ? 0 : 1;
 }

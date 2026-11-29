@@ -17,6 +17,7 @@ HARNESS = r'''
 #include <cassert>
 #include <cstring>
 #include <unordered_map>
+#include <utility>
 #define PAPYRIX_CAP_SDMMC 1
 #define LOG_INF(...)
 #define LOG_ERR(...)
@@ -34,6 +35,8 @@ class Disk : public FsBlockDeviceInterface {
   bool formatted = true;
   bool generated = false;
   size_t writes = 0;
+  Sector_t blockedSector = ~Sector_t{0};
+  Sector_t lastRead = 0;
   std::unordered_map<Sector_t, std::array<uint8_t, 512>> image;
   Disk() {
     boot[0] = 0xEB; boot[1] = 0x3C; boot[2] = 0x90;
@@ -54,6 +57,8 @@ class Disk : public FsBlockDeviceInterface {
   bool syncDevice() override { return true; }
   Sector_t sectorCount() override { return generated ? 0x800000 : 16385; }
   bool readSector(Sector_t sector, uint8_t* dst) override {
+    lastRead = sector;
+    if (sector == blockedSector) return false;
     if (sector >= sectorCount()) return false;
     std::memset(dst, 0, 512);
     if (generated) {
@@ -106,6 +111,16 @@ class SDCardManager {
   void end();
 };
 @MOUNT@
+struct Core {
+  struct Storage {
+    FsVolume& volume;
+    struct Result { bool value; bool ok() const { return value; } };
+    Result openDir(const char* path, FsFile& file) {
+      return {file.open(&volume, path, O_RDONLY)};
+    }
+  } storage;
+};
+@SETTINGS_READER@
 int main() {
   SDCardManager manager;
   assert(manager.begin());
@@ -125,6 +140,40 @@ int main() {
     else assert(FatFormatter{}.format(&sdmmc, scratch.data()));
     assert(manager.begin());
     assert(manager.sd.fatType() == (exfat ? 64 : 32));
+    Core core{{manager.sd}};
+    const char* settingsPath = "/.papyrix/apps/image-viewer.0";
+    uint8_t settings[13] = {};
+    size_t length = 0;
+    assert(readSettingsFile(core, settingsPath, settings, sizeof(settings), length) == SettingsRead::Missing);
+    assert(manager.sd.mkdir("/.papyrix/apps", true));
+    FsFile record;
+    const uint8_t savedSettings[13] = {'I', 'V', 'S', '1', 1, 0, 0, 0, 2, 3, 4, 5, 6};
+    assert(record.open(&manager.sd, settingsPath, O_CREAT | O_RDWR));
+    assert(record.write(savedSettings, sizeof(savedSettings)) == sizeof(savedSettings));
+    assert(record.close());
+    for (const char* parent : {"/", "/.papyrix", "/.papyrix/apps"}) {
+      manager.end();
+      assert(manager.begin());
+      FsFile directory;
+      assert(directory.open(&manager.sd, parent, O_RDONLY));
+      uint8_t entry;
+      assert(directory.read(&entry, 1) == 1);
+      const auto blocked = sdmmc.lastRead;
+      assert(directory.close());
+      manager.end();
+      assert(manager.begin());
+      sdmmc.blockedSector = blocked;
+      const auto writesBeforeProbe = sdmmc.writes;
+      assert(!manager.sd.exists(settingsPath));
+      assert(readSettingsFile(core, settingsPath, settings, sizeof(settings), length) == SettingsRead::IOError);
+      assert(sdmmc.writes == writesBeforeProbe);
+      sdmmc.blockedSector = ~Sector_t{0};
+      manager.end();
+      assert(manager.begin());
+      assert(readSettingsFile(core, settingsPath, settings, sizeof(settings), length) == SettingsRead::Valid);
+      assert(length == sizeof(savedSettings) && !std::memcmp(settings, savedSettings, length));
+    }
+    assert(readSettingsFile(core, "/.papyrix/apps/missing", settings, sizeof(settings), length) == SettingsRead::Missing);
     std::array<uint8_t, 6000> written{}, readback{};
     for (size_t i = 0; i < written.size(); ++i) written[i] = uint8_t(i * 37 + i / 512);
     FsFile file;
@@ -154,9 +203,12 @@ def main():
     source = (ROOT / "lib/SDCardManager/src/SDCardManager.cpp").read_text()
     start = source.index("bool SDCardManager::begin()")
     mount = source[start:source.index("bool SDCardManager::ready()", start)]
+    image = (ROOT / "src/apps/ImageViewerApp.cpp").read_text()
+    settings_reader = image[image.index("enum class SettingsRead"):image.index("static uint32_t settingsChecksum")]
     with tempfile.TemporaryDirectory(prefix="papyrix-sdmmc-mount-") as directory:
         path = Path(directory)
-        (path / "mount.cpp").write_text(HARNESS.replace("@MOUNT@", mount))
+        (path / "mount.cpp").write_text(
+            HARNESS.replace("@MOUNT@", mount).replace("@SETTINGS_READER@", settings_reader))
         (path / "host.h").write_text(
             "#pragma once\nclass __FlashStringHelper;\ninline unsigned long millis() { return 0; }\n")
         command = [
@@ -170,7 +222,7 @@ def main():
         command += ["-Wl,--gc-sections", "-o", str(path / "mount")]
         subprocess.run(command, check=True)
         subprocess.run([str(path / "mount")], check=True)
-    print("PASS: SDMMC mounts FAT16 and generated FAT32/exFAT; file data survives remount; invalid volumes stay unchanged")
+    print("PASS: FAT16/FAT32/exFAT mounts, file persistence, and error-aware Image Viewer settings probes")
 
 
 if __name__ == "__main__":

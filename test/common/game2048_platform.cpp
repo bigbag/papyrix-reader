@@ -39,7 +39,10 @@ void releaseDeepSleepHolds() { assert(false); }
 void restoreRecoveryStorage(const BoardProfile&) { assert(false); }
 }  // namespace board
 namespace clock_app {
-void enter(Core&) { assert(false); }
+bool enter(Core&) {
+  assert(false);
+  return false;
+}
 bool update(Core&) {
   assert(false);
   return false;
@@ -55,7 +58,10 @@ miniapps::Action handleEvent(Core&, const Event&, bool) {
 miniapps::ExitResult prepareExit(Core&, miniapps::ExitTarget) { return miniapps::ExitResult::Ready; }
 void exit(Core&) { assert(false); }
 bool standbyDue(Core&, uint32_t, bool) { return false; }
-void resumeInteractive(Core&, const ResumeRecord*) { assert(false); }
+bool resumeInteractive(Core&, const ResumeRecord*) {
+  assert(false);
+  return false;
+}
 StandbyResult enterStandby(Core&) {
   assert(false);
   return StandbyResult::DisplayError;
@@ -67,7 +73,10 @@ const char* standbyErrorMessage(StandbyResult) {
 }  // namespace clock_app
 #define INACTIVE_APP(name)                                        \
   namespace name {                                                \
-  void enter(Core&) { assert(false); }                            \
+  bool enter(Core&) {                                             \
+    assert(false);                                                \
+    return false;                                                 \
+  }                                                               \
   bool update(Core&) {                                            \
     assert(false);                                                \
     return false;                                                 \

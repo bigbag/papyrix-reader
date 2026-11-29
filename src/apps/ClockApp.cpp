@@ -4,8 +4,14 @@
 #include <Display.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
+#include <RuntimeState.h>
 #include <SdFat.h>
+#define ESP_LWIP_COMPONENT_BUILD
 #include <esp_sntp.h>
+#undef ESP_LWIP_COMPONENT_BUILD
+#undef SNTP_OPMODE_POLL
+#include <lwip/apps/sntp.h>
+#include <lwip/tcpip.h>
 #include <time.h>
 
 #include <algorithm>
@@ -42,14 +48,15 @@ static constexpr int MENU_ITEM_COUNT = static_cast<int>(MenuItem::Count);
 static constexpr int NTP_SERVER_MAX = 3;
 static constexpr const char* DEFAULT_NTP_SERVERS[] = {"pool.ntp.org", "time.nist.gov", "time.google.com"};
 
-static struct : ClockSettings {
+struct State : ClockSettings {
   int8_t lastRenderedMin = -1;
   int64_t nextNtpUtc = 0;
   uint32_t interactionStartedMs = 0;
   int8_t menuSelected = 0;
   bool settingsChanged = false;
   bool saveFailed = false;
-} state;
+};
+static RuntimeState<State> state;
 
 static void applyTimezone(int offsetHours) {
   char tz[16];
@@ -62,11 +69,8 @@ static void applyTimezone(int offsetHours) {
   tzset();
 }
 
-static int parseNtpServers(const char* servers, const char* out[NTP_SERVER_MAX]) {
+static int parseNtpServers(char* buf, const char* out[NTP_SERVER_MAX]) {
   int count = 0;
-  static char buf[128];
-  strncpy(buf, servers, sizeof(buf) - 1);
-  buf[sizeof(buf) - 1] = '\0';
 
   char* tok = strtok(buf, ",");
   while (tok && count < NTP_SERVER_MAX) {
@@ -79,24 +83,25 @@ static int parseNtpServers(const char* servers, const char* out[NTP_SERVER_MAX])
   return count;
 }
 
-static void loadSettings(Core& core) {
-  if (loadSettings(core.storage, static_cast<ClockSettings&>(state))) {
-    state.settingsChanged = false;
-    state.saveFailed = false;
-  } else {
+static bool loadSettings(Core& core) {
+  if (!loadSettings(core.storage, *state)) {
     LOG_ERR(TAG, "Clock settings read failed");
+    return false;
   }
+  state->settingsChanged = false;
+  state->saveFailed = false;
+  return true;
 }
 
 static bool saveSettings(Core& core) {
-  if (!state.settingsChanged) return true;
-  state.saveFailed = !saveSettings(core.storage, state);
-  if (state.saveFailed) {
+  if (!state->settingsChanged) return true;
+  state->saveFailed = !saveSettings(core.storage, *state);
+  if (state->saveFailed) {
     LOG_ERR(TAG, "Clock settings save failed");
     return false;
   }
-  applyTimezone(state.utcOffset);
-  state.settingsChanged = false;
+  applyTimezone(state->utcOffset);
+  state->settingsChanged = false;
   return true;
 }
 
@@ -146,8 +151,11 @@ SyncResult synchronize(Core& core, const ClockSettings& settings, bool interacti
     showSyncMessage("Syncing time...");
   }
 
+  char serverBuffer[sizeof(settings.ntpServers)];
+  memcpy(serverBuffer, settings.ntpServers, sizeof(serverBuffer));
+  serverBuffer[sizeof(serverBuffer) - 1] = '\0';
   const char* servers[NTP_SERVER_MAX];
-  int count = parseNtpServers(settings.ntpServers, servers);
+  int count = parseNtpServers(serverBuffer, servers);
   if (count == 0) {
     servers[0] = DEFAULT_NTP_SERVERS[0];
     servers[1] = DEFAULT_NTP_SERVERS[1];
@@ -164,7 +172,14 @@ SyncResult synchronize(Core& core, const ClockSettings& settings, bool interacti
     }
     delay(std::min<uint32_t>(20, 10000 - std::min<uint32_t>(10000, millis() - start)));
   }
-  esp_sntp_stop();
+  while (tcpip_callback_wait(
+             [](void*) {
+               sntp_stop();
+               for (int i = 0; i < NTP_SERVER_MAX; ++i) sntp_setservername(i, nullptr);
+             },
+             nullptr) != ERR_OK) {
+    delay(1);
+  }
   if (cancelled()) return SyncResult::Cancelled;
   if (!synced) return SyncResult::Failed;
   return core.clock.updateFromSystem() ? SyncResult::Success : SyncResult::TimeError;
@@ -172,65 +187,76 @@ SyncResult synchronize(Core& core, const ClockSettings& settings, bool interacti
 
 bool prepareStandby(Core& core, ResumeRecord& record) {
   if (!saveSettings(core)) return false;
-  record.settings = state;
-  record.nextNtpUtc = state.nextNtpUtc;
+  record.settings = *state;
+  record.nextNtpUtc = state->nextNtpUtc;
   record.lastFrame = captureFrame(core, std::time(nullptr), false);
   return true;
 }
 
 bool standbyDue(Core& core, uint32_t nowMs, bool operationPending) {
-  return state.powerMode == PowerMode::PowerSaving && !state.saveFailed && core.input.userIdleTimeMs() >= 15000 &&
-         interactionExpired(nowMs, state.interactionStartedMs, operationPending);
+  return state->powerMode == PowerMode::PowerSaving && !state->saveFailed && core.input.userIdleTimeMs() >= 15000 &&
+         interactionExpired(nowMs, state->interactionStartedMs, operationPending);
 }
 
-void resumeInteractive(Core& core, const ResumeRecord* record) {
+bool resumeInteractive(Core& core, const ResumeRecord* record) {
+  if (!record && !state) return false;
+  if (!state.create()) return false;
   if (record) {
-    static_cast<ClockSettings&>(state) = record->settings;
-    state.nextNtpUtc = record->nextNtpUtc;
-    state.settingsChanged = false;
+    static_cast<ClockSettings&>(*state) = record->settings;
+    state->nextNtpUtc = record->nextNtpUtc;
+    state->settingsChanged = false;
     renderer.setOrientation(static_cast<GfxRenderer::Orientation>(record->lastFrame.appearance.orientation));
   }
-  state.lastRenderedMin = -1;
-  state.menuSelected = 0;
-  state.interactionStartedMs = millis();
-  applyTimezone(state.utcOffset);
+  state->lastRenderedMin = -1;
+  state->menuSelected = 0;
+  state->interactionStartedMs = millis();
+  applyTimezone(state->utcOffset);
   core.cpu.unthrottle();
   core.input.suppressPowerUntilRelease();
+  return true;
 }
 
-void enter(Core& core) {
+bool enter(Core& core) {
+  if (!state.create()) {
+    core.wifi.shutdown();
+    return false;
+  }
   LOG_INF(TAG, "Clock app enter");
-  state.lastRenderedMin = -1;
-  state.menuSelected = 0;
+  state->lastRenderedMin = -1;
+  state->menuSelected = 0;
 
-  loadSettings(core);
-  applyTimezone(state.utcOffset);
+  if (!loadSettings(core)) {
+    core.wifi.shutdown();
+    return false;
+  }
+  applyTimezone(state->utcOffset);
 
   std::tm timeinfo{};
   if (core.pendingSync == SyncMode::NtpSync || !core.clock.localTime(timeinfo)) {
-    synchronize(core, state, true);
+    synchronize(core, *state, true);
   } else {
     core.wifi.shutdown();
   }
-  state.nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state.ntpSyncSetting]);
-  state.interactionStartedMs = millis();
+  state->nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state->ntpSyncSetting]);
+  state->interactionStartedMs = millis();
+  return true;
 }
 
 bool update(Core& core) {
   const int64_t now = std::time(nullptr);
-  if (NTP_SYNC_SECONDS[state.ntpSyncSetting] && state.nextNtpUtc && now >= state.nextNtpUtc) {
+  if (NTP_SYNC_SECONDS[state->ntpSyncSetting] && state->nextNtpUtc && now >= state->nextNtpUtc) {
     core.cpu.unthrottle();
-    synchronize(core, state, false);
-    state.nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state.ntpSyncSetting]);
+    synchronize(core, *state, false);
+    state->nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state->ntpSyncSetting]);
     return true;
   }
 
   std::tm timeinfo{};
   const int minute =
-      core.clock.localTime(timeinfo) && (state.powerMode == PowerMode::Normal || core.clock.canRetainTime())
+      core.clock.localTime(timeinfo) && (state->powerMode == PowerMode::Normal || core.clock.canRetainTime())
           ? timeinfo.tm_min
           : -1;
-  if (minute != state.lastRenderedMin) {
+  if (minute != state->lastRenderedMin) {
     core.cpu.unthrottle();
     return true;
   }
@@ -243,10 +269,10 @@ ClockFrame captureFrame(Core& core, int64_t utcSeconds, bool interactive) {
   const auto battery = core.battery.readStatus();
   ClockFrame frame{};
   frame.utcSeconds = utcSeconds;
-  frame.face = state.face;
-  frame.utcOffset = state.utcOffset;
-  frame.dateFormat = state.dateFormat;
-  frame.use24h = state.use24h;
+  frame.face = state->face;
+  frame.utcOffset = state->utcOffset;
+  frame.dateFormat = state->dateFormat;
+  frame.use24h = state->use24h;
   frame.appearance = {theme.invertedMode,
                       theme.selectionFillBlack,
                       theme.selectionTextBlack,
@@ -277,18 +303,16 @@ miniapps::Frame render(Core& core, bool menuOpen) {
   }
   std::tm timeinfo{};
   const bool valid =
-      core.clock.localTime(timeinfo) && (state.powerMode == PowerMode::Normal || core.clock.canRetainTime());
-  state.lastRenderedMin = valid ? timeinfo.tm_min : -1;
+      core.clock.localTime(timeinfo) && (state->powerMode == PowerMode::Normal || core.clock.canRetainTime());
+  state->lastRenderedMin = valid ? timeinfo.tm_min : -1;
   renderFrame(renderer, captureFrame(core, valid ? std::time(nullptr) : 0, true));
   return {miniapps::Refresh::Fast, true};
 }
 
 void exit(Core& core) {
-  clearResume();
+  if (!state) return;
   core.cpu.unthrottle();
-  saveSettings(core);
-  renderer.clearScreen(THEME.backgroundColor);
-  renderer.displayBuffer(papyrix::hal::Display::HALF_REFRESH);
+  state.reset();
   LOG_INF(TAG, "Clock app exit");
 }
 
@@ -298,25 +322,25 @@ static void renderMenu(Core& core) {
   ui::title(renderer, theme, theme.screenMarginTop, "Clock Settings");
 
   char timezone[8];
-  snprintf(timezone, sizeof(timezone), "UTC%+d", state.utcOffset);
+  snprintf(timezone, sizeof(timezone), "UTC%+d", state->utcOffset);
   static constexpr const char* syncValues[] = {"Every 3 hours", "Every 6 hours", "Every 24 hours", "Off"};
   static_assert(std::size(syncValues) == NTP_SYNC_COUNT);
   static constexpr const char* labels[] = {"Face", "Time zone", "Time format", "Date format", "Auto sync", "Mode"};
   const char* values[] = {
-      clock_faces::name(state.face),        timezone,
-      state.use24h ? "24-hour" : "12-hour", DATE_FORMAT_LABELS[state.dateFormat],
-      syncValues[state.ntpSyncSetting],     state.powerMode == PowerMode::Normal ? "Normal" : "Power saving"};
+      clock_faces::name(state->face),        timezone,
+      state->use24h ? "24-hour" : "12-hour", DATE_FORMAT_LABELS[state->dateFormat],
+      syncValues[state->ntpSyncSetting],     state->powerMode == PowerMode::Normal ? "Normal" : "Power saving"};
   static_assert(std::size(labels) == std::size(values));
   static_assert(std::size(labels) == static_cast<int>(MenuItem::SyncNow));
 
   int y = ui::SettingsListHit::LIST_START_Y;
   for (int i = 0; i < static_cast<int>(std::size(labels)); ++i) {
-    ui::enumValue(renderer, theme, y, labels[i], values[i], state.menuSelected == i, theme.itemHeight);
+    ui::enumValue(renderer, theme, y, labels[i], values[i], state->menuSelected == i, theme.itemHeight);
     y += theme.itemHeight + theme.itemSpacing;
   }
-  const bool syncSelected = static_cast<MenuItem>(state.menuSelected) == MenuItem::SyncNow;
+  const bool syncSelected = static_cast<MenuItem>(state->menuSelected) == MenuItem::SyncNow;
   ui::menuItem(renderer, theme, y, "Sync Now", syncSelected);
-  if (state.saveFailed) {
+  if (state->saveFailed) {
     renderer.drawCenteredText(theme.smallFontId, y + theme.itemHeight + theme.itemSpacing,
                               "Save failed. Check SD card.", theme.primaryTextBlack);
   }
@@ -329,56 +353,57 @@ static bool onMenuTap(Core& core, int16_t x, int16_t y) {
       {x, y}, renderer.getScreenWidth(), renderer.getScreenHeight(), THEME.itemHeight + THEME.itemSpacing,
       core.settings.frontButtonLayout == Settings::FrontLRBC);
   if (hit.type != ui::SettingsListHit::Type::Row) return false;
-  state.menuSelected = static_cast<int8_t>(hit.index);
-  state.interactionStartedMs = millis();
+  state->menuSelected = static_cast<int8_t>(hit.index);
+  state->interactionStartedMs = millis();
   return true;
 }
 
 static void onMenuButton(Core& core, Button btn) {
-  state.interactionStartedMs = millis();
+  state->interactionStartedMs = millis();
   switch (btn) {
     case Button::Up:
-      state.menuSelected = (state.menuSelected == 0) ? MENU_ITEM_COUNT - 1 : state.menuSelected - 1;
+      state->menuSelected = (state->menuSelected == 0) ? MENU_ITEM_COUNT - 1 : state->menuSelected - 1;
       break;
     case Button::Down:
-      state.menuSelected = (state.menuSelected + 1) % MENU_ITEM_COUNT;
+      state->menuSelected = (state->menuSelected + 1) % MENU_ITEM_COUNT;
       break;
     case Button::Left:
     case Button::Right: {
       int delta = (btn == Button::Left) ? -1 : 1;
-      switch (static_cast<MenuItem>(state.menuSelected)) {
+      switch (static_cast<MenuItem>(state->menuSelected)) {
         case MenuItem::Face:
-          state.face = clock_faces::selectRelative(state.face, delta);
+          state->face = clock_faces::selectRelative(state->face, delta);
           break;
         case MenuItem::UtcOffset:
-          state.utcOffset = static_cast<int8_t>(state.utcOffset + delta);
-          if (state.utcOffset > 14) state.utcOffset = -12;
-          if (state.utcOffset < -12) state.utcOffset = 14;
+          state->utcOffset = static_cast<int8_t>(state->utcOffset + delta);
+          if (state->utcOffset > 14) state->utcOffset = -12;
+          if (state->utcOffset < -12) state->utcOffset = 14;
           break;
         case MenuItem::TimeFormat:
-          state.use24h = !state.use24h;
+          state->use24h = !state->use24h;
           break;
         case MenuItem::DateFormat:
-          state.dateFormat = static_cast<int8_t>((state.dateFormat + delta + DATE_FORMAT_COUNT) % DATE_FORMAT_COUNT);
+          state->dateFormat = static_cast<int8_t>((state->dateFormat + delta + DATE_FORMAT_COUNT) % DATE_FORMAT_COUNT);
           break;
         case MenuItem::NtpSync:
-          state.ntpSyncSetting = static_cast<int8_t>((state.ntpSyncSetting + delta + NTP_SYNC_COUNT) % NTP_SYNC_COUNT);
-          state.nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state.ntpSyncSetting]);
+          state->ntpSyncSetting =
+              static_cast<int8_t>((state->ntpSyncSetting + delta + NTP_SYNC_COUNT) % NTP_SYNC_COUNT);
+          state->nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state->ntpSyncSetting]);
           break;
         case MenuItem::PowerMode:
-          state.powerMode = state.powerMode == PowerMode::Normal ? PowerMode::PowerSaving : PowerMode::Normal;
+          state->powerMode = state->powerMode == PowerMode::Normal ? PowerMode::PowerSaving : PowerMode::Normal;
           break;
         case MenuItem::SyncNow:
           if (btn == Button::Right) {
-            synchronize(core, state, true);
-            state.nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state.ntpSyncSetting]);
-            state.interactionStartedMs = millis();
+            synchronize(core, *state, true);
+            state->nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state->ntpSyncSetting]);
+            state->interactionStartedMs = millis();
           }
           return;
         case MenuItem::Count:
           return;
       }
-      state.settingsChanged = true;
+      state->settingsChanged = true;
       break;
     }
     default:
@@ -398,7 +423,7 @@ miniapps::Action handleEvent(Core& core, const Event& event, bool menuOpen) {
 
 miniapps::ExitResult prepareExit(Core& core, miniapps::ExitTarget target) {
   if (!saveSettings(core)) return miniapps::ExitResult::OpenMenu;
-  if (target == miniapps::ExitTarget::Menu) state.interactionStartedMs = millis();
+  if (target == miniapps::ExitTarget::Menu) state->interactionStartedMs = millis();
   return miniapps::ExitResult::Ready;
 }
 

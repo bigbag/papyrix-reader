@@ -6,6 +6,8 @@
 //------------------------------------------------------------------------------
 #include "picojpeg.h"
 
+#include <string.h>
+
 #pragma GCC optimize("O2")
 //------------------------------------------------------------------------------
 // Set to 1 if right shifts on signed ints are always unsigned (logical) shifts
@@ -143,185 +145,108 @@ static const int8 ZAG[] = {
     30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 };
 //------------------------------------------------------------------------------
-// 128 bytes
-static int16 gCoeffBuf[8 * 8];
-
-// 8*8*4 bytes * 3 = 768
-static uint8 gMCUBufR[256];
-static uint8 gMCUBufG[256];
-static uint8 gMCUBufB[256];
-
-// 256 bytes
-static int16 gQuant0[8 * 8];
-static int16 gQuant1[8 * 8];
-
-// 6 bytes
-static int16 gLastDC[3];
-
-typedef struct HuffTableT {
-  uint16 mMinCode[16];
-  uint16 mMaxCode[16];
-  uint8 mValPtr[16];
-} HuffTable;
-
-// DC - 192
-static HuffTable gHuffTab0;
-
-static uint8 gHuffVal0[16];
-
-static HuffTable gHuffTab1;
-static uint8 gHuffVal1[16];
-
-// AC - 672
-static HuffTable gHuffTab2;
-static uint8 gHuffVal2[256];
-
-static HuffTable gHuffTab3;
-static uint8 gHuffVal3[256];
-
-static uint8 gValidHuffTables;
-static uint8 gValidQuantTables;
-
-static uint8 gTemFlag;
+typedef pjpeg_huff_table_t HuffTable;
 #define PJPG_MAX_IN_BUF_SIZE 256
-static uint8 gInBuf[PJPG_MAX_IN_BUF_SIZE];
-static uint8 gInBufOfs;
-static uint8 gInBufLeft;
-
-static uint16 gBitBuf;
-static uint8 gBitsLeft;
 //------------------------------------------------------------------------------
-static uint16 gImageXSize;
-static uint16 gImageYSize;
-static uint8 gCompsInFrame;
-static uint8 gCompIdent[3];
-static uint8 gCompHSamp[3];
-static uint8 gCompVSamp[3];
-static uint8 gCompQuant[3];
-
-static uint16 gRestartInterval;
-static uint16 gNextRestartNum;
-static uint16 gRestartsLeft;
-
-static uint8 gCompsInScan;
-static uint8 gCompList[3];
-static uint8 gCompDCTab[3];  // 0,1
-static uint8 gCompACTab[3];  // 0,1
-
-static pjpeg_scan_type_t gScanType;
-
-static uint8 gMaxBlocksPerMCU;
-static uint8 gMaxMCUXSize;
-static uint8 gMaxMCUYSize;
-static uint16 gMaxMCUSPerRow;
-static uint16 gMaxMCUSPerCol;
-
-static uint16 gNumMCUSRemainingX, gNumMCUSRemainingY;
-
-static uint8 gMCUOrg[6];
-
-static pjpeg_need_bytes_callback_t g_pNeedBytesCallback;
-static void* g_pCallback_data;
-static uint8 gCallbackStatus;
-static uint8 gReduce;
-//------------------------------------------------------------------------------
-static void fillInBuf(void) {
+static void fillInBuf(pjpeg_decoder_t* decoder) {
   unsigned char status;
 
   // Reserve a few bytes at the beginning of the buffer for putting back ("stuffing") chars.
-  gInBufOfs = 4;
-  gInBufLeft = 0;
+  decoder->gInBufOfs = 4;
+  decoder->gInBufLeft = 0;
 
-  status = (*g_pNeedBytesCallback)(gInBuf + gInBufOfs, PJPG_MAX_IN_BUF_SIZE - gInBufOfs, &gInBufLeft, g_pCallback_data);
+  status =
+      (*decoder->g_pNeedBytesCallback)(decoder->gInBuf + decoder->gInBufOfs, PJPG_MAX_IN_BUF_SIZE - decoder->gInBufOfs,
+                                       &decoder->gInBufLeft, decoder->g_pCallback_data);
   if (status) {
     // The user provided need bytes callback has indicated an error, so record the error and continue trying to decode.
     // The highest level pjpeg entrypoints will catch the error and return the non-zero status.
-    gCallbackStatus = status;
+    decoder->gCallbackStatus = status;
   }
 }
 //------------------------------------------------------------------------------
-static PJPG_INLINE uint8 getChar(void) {
-  if (!gInBufLeft) {
-    fillInBuf();
-    if (!gInBufLeft) {
-      gTemFlag = ~gTemFlag;
-      return gTemFlag ? 0xFF : 0xD9;
+static PJPG_INLINE uint8 getChar(pjpeg_decoder_t* decoder) {
+  if (!decoder->gInBufLeft) {
+    fillInBuf(decoder);
+    if (!decoder->gInBufLeft) {
+      decoder->gTemFlag = ~decoder->gTemFlag;
+      return decoder->gTemFlag ? 0xFF : 0xD9;
     }
   }
 
-  gInBufLeft--;
-  return gInBuf[gInBufOfs++];
+  decoder->gInBufLeft--;
+  return decoder->gInBuf[decoder->gInBufOfs++];
 }
 //------------------------------------------------------------------------------
-static PJPG_INLINE void stuffChar(uint8 i) {
-  gInBufOfs--;
-  gInBuf[gInBufOfs] = i;
-  gInBufLeft++;
+static PJPG_INLINE void stuffChar(pjpeg_decoder_t* decoder, uint8 i) {
+  decoder->gInBufOfs--;
+  decoder->gInBuf[decoder->gInBufOfs] = i;
+  decoder->gInBufLeft++;
 }
 //------------------------------------------------------------------------------
-static PJPG_INLINE uint8 getOctet(uint8 FFCheck) {
-  uint8 c = getChar();
+static PJPG_INLINE uint8 getOctet(pjpeg_decoder_t* decoder, uint8 FFCheck) {
+  uint8 c = getChar(decoder);
 
   if ((FFCheck) && (c == 0xFF)) {
-    uint8 n = getChar();
+    uint8 n = getChar(decoder);
 
     if (n) {
-      stuffChar(n);
-      stuffChar(0xFF);
+      stuffChar(decoder, n);
+      stuffChar(decoder, 0xFF);
     }
   }
 
   return c;
 }
 //------------------------------------------------------------------------------
-static uint16 getBits(uint8 numBits, uint8 FFCheck) {
+static uint16 getBits(pjpeg_decoder_t* decoder, uint8 numBits, uint8 FFCheck) {
   uint8 origBits = numBits;
-  uint16 ret = gBitBuf;
+  uint16 ret = decoder->gBitBuf;
 
   if (numBits > 8) {
     numBits -= 8;
 
-    gBitBuf <<= gBitsLeft;
+    decoder->gBitBuf <<= decoder->gBitsLeft;
 
-    gBitBuf |= getOctet(FFCheck);
+    decoder->gBitBuf |= getOctet(decoder, FFCheck);
 
-    gBitBuf <<= (8 - gBitsLeft);
+    decoder->gBitBuf <<= (8 - decoder->gBitsLeft);
 
-    ret = (ret & 0xFF00) | (gBitBuf >> 8);
+    ret = (ret & 0xFF00) | (decoder->gBitBuf >> 8);
   }
 
-  if (gBitsLeft < numBits) {
-    gBitBuf <<= gBitsLeft;
+  if (decoder->gBitsLeft < numBits) {
+    decoder->gBitBuf <<= decoder->gBitsLeft;
 
-    gBitBuf |= getOctet(FFCheck);
+    decoder->gBitBuf |= getOctet(decoder, FFCheck);
 
-    gBitBuf <<= (numBits - gBitsLeft);
+    decoder->gBitBuf <<= (numBits - decoder->gBitsLeft);
 
-    gBitsLeft = 8 - (numBits - gBitsLeft);
+    decoder->gBitsLeft = 8 - (numBits - decoder->gBitsLeft);
   } else {
-    gBitsLeft = (uint8)(gBitsLeft - numBits);
-    gBitBuf <<= numBits;
+    decoder->gBitsLeft = (uint8)(decoder->gBitsLeft - numBits);
+    decoder->gBitBuf <<= numBits;
   }
 
   return ret >> (16 - origBits);
 }
 //------------------------------------------------------------------------------
-static PJPG_INLINE uint16 getBits1(uint8 numBits) { return getBits(numBits, 0); }
+static PJPG_INLINE uint16 getBits1(pjpeg_decoder_t* decoder, uint8 numBits) { return getBits(decoder, numBits, 0); }
 //------------------------------------------------------------------------------
-static PJPG_INLINE uint16 getBits2(uint8 numBits) { return getBits(numBits, 1); }
+static PJPG_INLINE uint16 getBits2(pjpeg_decoder_t* decoder, uint8 numBits) { return getBits(decoder, numBits, 1); }
 //------------------------------------------------------------------------------
-static PJPG_INLINE uint8 getBit(void) {
+static PJPG_INLINE uint8 getBit(pjpeg_decoder_t* decoder) {
   uint8 ret = 0;
-  if (gBitBuf & 0x8000) ret = 1;
+  if (decoder->gBitBuf & 0x8000) ret = 1;
 
-  if (!gBitsLeft) {
-    gBitBuf |= getOctet(1);
+  if (!decoder->gBitsLeft) {
+    decoder->gBitBuf |= getOctet(decoder, 1);
 
-    gBitsLeft += 8;
+    decoder->gBitsLeft += 8;
   }
 
-  gBitsLeft--;
-  gBitBuf <<= 1;
+  decoder->gBitsLeft--;
+  decoder->gBitBuf <<= 1;
 
   return ret;
 }
@@ -343,10 +268,10 @@ static PJPG_INLINE int16 huffExtend(uint16 x, uint8 s) {
   return ((x < getExtendTest(s)) ? ((int16)x + getExtendOffset(s)) : (int16)x);
 }
 //------------------------------------------------------------------------------
-static PJPG_INLINE uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pHuffVal) {
+static PJPG_INLINE uint8 huffDecode(pjpeg_decoder_t* decoder, const HuffTable* pHuffTable, const uint8* pHuffVal) {
   uint8 i = 0;
   uint8 j;
-  uint16 code = getBit();
+  uint16 code = getBit(decoder);
 
   // This func only reads a bit at a time, which on modern CPU's is not terribly efficient.
   // But on microcontrollers without strong integer shifting support this seems like a
@@ -361,7 +286,7 @@ static PJPG_INLINE uint8 huffDecode(const HuffTable* pHuffTable, const uint8* pH
 
     i++;
     code <<= 1;
-    code |= getBit();
+    code |= getBit(decoder);
   }
 
   j = pHuffTable->mValPtr[i];
@@ -400,35 +325,35 @@ static void huffCreate(const uint8* pBits, HuffTable* pHuffTable) {
   }
 }
 //------------------------------------------------------------------------------
-static HuffTable* getHuffTable(uint8 index) {
+static HuffTable* getHuffTable(pjpeg_decoder_t* decoder, uint8 index) {
   // 0-1 = DC
   // 2-3 = AC
   switch (index) {
     case 0:
-      return &gHuffTab0;
+      return &decoder->gHuffTab0;
     case 1:
-      return &gHuffTab1;
+      return &decoder->gHuffTab1;
     case 2:
-      return &gHuffTab2;
+      return &decoder->gHuffTab2;
     case 3:
-      return &gHuffTab3;
+      return &decoder->gHuffTab3;
     default:
       return 0;
   }
 }
 //------------------------------------------------------------------------------
-static uint8* getHuffVal(uint8 index) {
+static uint8* getHuffVal(pjpeg_decoder_t* decoder, uint8 index) {
   // 0-1 = DC
   // 2-3 = AC
   switch (index) {
     case 0:
-      return gHuffVal0;
+      return decoder->gHuffVal0;
     case 1:
-      return gHuffVal1;
+      return decoder->gHuffVal1;
     case 2:
-      return gHuffVal2;
+      return decoder->gHuffVal2;
     case 3:
-      return gHuffVal3;
+      return decoder->gHuffVal3;
     default:
       return 0;
   }
@@ -436,9 +361,9 @@ static uint8* getHuffVal(uint8 index) {
 //------------------------------------------------------------------------------
 static uint16 getMaxHuffCodes(uint8 index) { return (index < 2) ? 12 : 255; }
 //------------------------------------------------------------------------------
-static uint8 readDHTMarker(void) {
+static uint8 readDHTMarker(pjpeg_decoder_t* decoder) {
   uint8 bits[16];
-  uint16 left = getBits1(16);
+  uint16 left = getBits1(decoder, 16);
 
   if (left < 2) return PJPG_BAD_DHT_MARKER;
 
@@ -450,27 +375,27 @@ static uint8 readDHTMarker(void) {
     HuffTable* pHuffTable;
     uint16 count, totalRead;
 
-    index = (uint8)getBits1(8);
+    index = (uint8)getBits1(decoder, 8);
 
     if (((index & 0xF) > 1) || ((index & 0xF0) > 0x10)) return PJPG_BAD_DHT_INDEX;
 
     tableIndex = ((index >> 3) & 2) + (index & 1);
 
-    pHuffTable = getHuffTable(tableIndex);
-    pHuffVal = getHuffVal(tableIndex);
+    pHuffTable = getHuffTable(decoder, tableIndex);
+    pHuffVal = getHuffVal(decoder, tableIndex);
 
-    gValidHuffTables |= (1 << tableIndex);
+    decoder->gValidHuffTables |= (1 << tableIndex);
 
     count = 0;
     for (i = 0; i <= 15; i++) {
-      uint8 n = (uint8)getBits1(8);
+      uint8 n = (uint8)getBits1(decoder, 8);
       bits[i] = n;
       count = (uint16)(count + n);
     }
 
     if (count > getMaxHuffCodes(tableIndex)) return PJPG_BAD_DHT_COUNTS;
 
-    for (i = 0; i < count; i++) pHuffVal[i] = (uint8)getBits1(8);
+    for (i = 0; i < count; i++) pHuffVal[i] = (uint8)getBits1(decoder, 8);
 
     totalRead = 1 + 16 + count;
 
@@ -486,8 +411,8 @@ static uint8 readDHTMarker(void) {
 //------------------------------------------------------------------------------
 static void createWinogradQuant(int16* pQuant);
 
-static uint8 readDQTMarker(void) {
-  uint16 left = getBits1(16);
+static uint8 readDQTMarker(pjpeg_decoder_t* decoder) {
+  uint16 left = getBits1(decoder, 16);
 
   if (left < 2) return PJPG_BAD_DQT_MARKER;
 
@@ -495,7 +420,7 @@ static uint8 readDQTMarker(void) {
 
   while (left) {
     uint8 i;
-    uint8 n = (uint8)getBits1(8);
+    uint8 n = (uint8)getBits1(decoder, 8);
     uint8 prec = n >> 4;
     uint16 totalRead;
 
@@ -503,21 +428,21 @@ static uint8 readDQTMarker(void) {
 
     if (n > 1) return PJPG_BAD_DQT_TABLE;
 
-    gValidQuantTables |= (n ? 2 : 1);
+    decoder->gValidQuantTables |= (n ? 2 : 1);
 
     // read quantization entries, in zag order
     for (i = 0; i < 64; i++) {
-      uint16 temp = getBits1(8);
+      uint16 temp = getBits1(decoder, 8);
 
-      if (prec) temp = (temp << 8) + getBits1(8);
+      if (prec) temp = (temp << 8) + getBits1(decoder, 8);
 
       if (n)
-        gQuant1[i] = (int16)temp;
+        decoder->gQuant1[i] = (int16)temp;
       else
-        gQuant0[i] = (int16)temp;
+        decoder->gQuant0[i] = (int16)temp;
     }
 
-    createWinogradQuant(n ? gQuant1 : gQuant0);
+    createWinogradQuant(n ? decoder->gQuant1 : decoder->gQuant0);
 
     totalRead = 64 + 1;
 
@@ -531,48 +456,49 @@ static uint8 readDQTMarker(void) {
   return 0;
 }
 //------------------------------------------------------------------------------
-static uint8 readSOFMarker(void) {
+static uint8 readSOFMarker(pjpeg_decoder_t* decoder) {
   uint8 i;
-  uint16 left = getBits1(16);
+  uint16 left = getBits1(decoder, 16);
 
-  if (getBits1(8) != 8) return PJPG_BAD_PRECISION;
+  if (getBits1(decoder, 8) != 8) return PJPG_BAD_PRECISION;
 
-  gImageYSize = getBits1(16);
+  decoder->gImageYSize = getBits1(decoder, 16);
 
-  if ((!gImageYSize) || (gImageYSize > PJPG_MAX_HEIGHT)) return PJPG_BAD_HEIGHT;
+  if ((!decoder->gImageYSize) || (decoder->gImageYSize > PJPG_MAX_HEIGHT)) return PJPG_BAD_HEIGHT;
 
-  gImageXSize = getBits1(16);
+  decoder->gImageXSize = getBits1(decoder, 16);
 
-  if ((!gImageXSize) || (gImageXSize > PJPG_MAX_WIDTH)) return PJPG_BAD_WIDTH;
+  if ((!decoder->gImageXSize) || (decoder->gImageXSize > PJPG_MAX_WIDTH)) return PJPG_BAD_WIDTH;
 
-  gCompsInFrame = (uint8)getBits1(8);
+  decoder->gCompsInFrame = (uint8)getBits1(decoder, 8);
 
-  if (gCompsInFrame > 3) return PJPG_TOO_MANY_COMPONENTS;
+  if (decoder->gCompsInFrame > 3) return PJPG_TOO_MANY_COMPONENTS;
 
-  if (left != (gCompsInFrame + gCompsInFrame + gCompsInFrame + 8)) return PJPG_BAD_SOF_LENGTH;
+  if (left != (decoder->gCompsInFrame + decoder->gCompsInFrame + decoder->gCompsInFrame + 8))
+    return PJPG_BAD_SOF_LENGTH;
 
-  for (i = 0; i < gCompsInFrame; i++) {
-    gCompIdent[i] = (uint8)getBits1(8);
-    gCompHSamp[i] = (uint8)getBits1(4);
-    gCompVSamp[i] = (uint8)getBits1(4);
-    gCompQuant[i] = (uint8)getBits1(8);
+  for (i = 0; i < decoder->gCompsInFrame; i++) {
+    decoder->gCompIdent[i] = (uint8)getBits1(decoder, 8);
+    decoder->gCompHSamp[i] = (uint8)getBits1(decoder, 4);
+    decoder->gCompVSamp[i] = (uint8)getBits1(decoder, 4);
+    decoder->gCompQuant[i] = (uint8)getBits1(decoder, 8);
 
-    if (gCompQuant[i] > 1) return PJPG_UNSUPPORTED_QUANT_TABLE;
+    if (decoder->gCompQuant[i] > 1) return PJPG_UNSUPPORTED_QUANT_TABLE;
   }
 
   return 0;
 }
 //------------------------------------------------------------------------------
 // Used to skip unrecognized markers.
-static uint8 skipVariableMarker(void) {
-  uint16 left = getBits1(16);
+static uint8 skipVariableMarker(pjpeg_decoder_t* decoder) {
+  uint16 left = getBits1(decoder, 16);
 
   if (left < 2) return PJPG_BAD_VARIABLE_MARKER;
 
   left -= 2;
 
   while (left) {
-    getBits1(8);
+    getBits1(decoder, 8);
     left--;
   }
 
@@ -580,60 +506,61 @@ static uint8 skipVariableMarker(void) {
 }
 //------------------------------------------------------------------------------
 // Read a define restart interval (DRI) marker.
-static uint8 readDRIMarker(void) {
-  if (getBits1(16) != 4) return PJPG_BAD_DRI_LENGTH;
+static uint8 readDRIMarker(pjpeg_decoder_t* decoder) {
+  if (getBits1(decoder, 16) != 4) return PJPG_BAD_DRI_LENGTH;
 
-  gRestartInterval = getBits1(16);
+  decoder->gRestartInterval = getBits1(decoder, 16);
 
   return 0;
 }
 //------------------------------------------------------------------------------
 // Read a start of scan (SOS) marker.
-static uint8 readSOSMarker(void) {
+static uint8 readSOSMarker(pjpeg_decoder_t* decoder) {
   uint8 i;
-  uint16 left = getBits1(16);
+  uint16 left = getBits1(decoder, 16);
   uint8 spectral_start, spectral_end, successive_high, successive_low;
 
-  gCompsInScan = (uint8)getBits1(8);
+  decoder->gCompsInScan = (uint8)getBits1(decoder, 8);
 
   left -= 3;
 
-  if ((left != (gCompsInScan + gCompsInScan + 3)) || (gCompsInScan < 1) || (gCompsInScan > PJPG_MAXCOMPSINSCAN))
+  if ((left != (decoder->gCompsInScan + decoder->gCompsInScan + 3)) || (decoder->gCompsInScan < 1) ||
+      (decoder->gCompsInScan > PJPG_MAXCOMPSINSCAN))
     return PJPG_BAD_SOS_LENGTH;
 
-  for (i = 0; i < gCompsInScan; i++) {
-    uint8 cc = (uint8)getBits1(8);
-    uint8 c = (uint8)getBits1(8);
+  for (i = 0; i < decoder->gCompsInScan; i++) {
+    uint8 cc = (uint8)getBits1(decoder, 8);
+    uint8 c = (uint8)getBits1(decoder, 8);
     uint8 ci;
 
     left -= 2;
 
-    for (ci = 0; ci < gCompsInFrame; ci++)
-      if (cc == gCompIdent[ci]) break;
+    for (ci = 0; ci < decoder->gCompsInFrame; ci++)
+      if (cc == decoder->gCompIdent[ci]) break;
 
-    if (ci >= gCompsInFrame) return PJPG_BAD_SOS_COMP_ID;
+    if (ci >= decoder->gCompsInFrame) return PJPG_BAD_SOS_COMP_ID;
 
-    gCompList[i] = ci;
-    gCompDCTab[ci] = (c >> 4) & 15;
-    gCompACTab[ci] = (c & 15);
+    decoder->gCompList[i] = ci;
+    decoder->gCompDCTab[ci] = (c >> 4) & 15;
+    decoder->gCompACTab[ci] = (c & 15);
   }
 
-  spectral_start = (uint8)getBits1(8);
-  spectral_end = (uint8)getBits1(8);
-  successive_high = (uint8)getBits1(4);
-  successive_low = (uint8)getBits1(4);
+  spectral_start = (uint8)getBits1(decoder, 8);
+  spectral_end = (uint8)getBits1(decoder, 8);
+  successive_high = (uint8)getBits1(decoder, 4);
+  successive_low = (uint8)getBits1(decoder, 4);
 
   left -= 3;
 
   while (left) {
-    getBits1(8);
+    getBits1(decoder, 8);
     left--;
   }
 
   return 0;
 }
 //------------------------------------------------------------------------------
-static uint8 nextMarker(void) {
+static uint8 nextMarker(pjpeg_decoder_t* decoder) {
   uint8 c;
   uint8 bytes = 0;
 
@@ -641,12 +568,12 @@ static uint8 nextMarker(void) {
     do {
       bytes++;
 
-      c = (uint8)getBits1(8);
+      c = (uint8)getBits1(decoder, 8);
 
     } while (c != 0xFF);
 
     do {
-      c = (uint8)getBits1(8);
+      c = (uint8)getBits1(decoder, 8);
 
     } while (c == 0xFF);
 
@@ -659,9 +586,9 @@ static uint8 nextMarker(void) {
 //------------------------------------------------------------------------------
 // Process markers. Returns when an SOFx, SOI, EOI, or SOS marker is
 // encountered.
-static uint8 processMarkers(uint8* pMarker) {
+static uint8 processMarkers(pjpeg_decoder_t* decoder, uint8* pMarker) {
   for (;;) {
-    uint8 c = nextMarker();
+    uint8 c = nextMarker(decoder);
 
     switch (c) {
       case M_SOF0:
@@ -685,7 +612,7 @@ static uint8 processMarkers(uint8* pMarker) {
         return 0;
       }
       case M_DHT: {
-        readDHTMarker();
+        readDHTMarker(decoder);
         break;
       }
       // Sorry, no arithmetic support at this time. Dumb patents!
@@ -693,11 +620,11 @@ static uint8 processMarkers(uint8* pMarker) {
         return PJPG_NO_ARITHMITIC_SUPPORT;
       }
       case M_DQT: {
-        readDQTMarker();
+        readDQTMarker(decoder);
         break;
       }
       case M_DRI: {
-        readDRIMarker();
+        readDRIMarker(decoder);
         break;
       }
         // case M_APP0:  /* no need to read the JFIF marker */
@@ -716,7 +643,7 @@ static uint8 processMarkers(uint8* pMarker) {
       }
       default: /* must be DNL, DHP, EXP, APPn, JPGn, COM, or RESn or APP0 */
       {
-        skipVariableMarker();
+        skipVariableMarker(decoder);
         break;
       }
     }
@@ -725,12 +652,12 @@ static uint8 processMarkers(uint8* pMarker) {
 }
 //------------------------------------------------------------------------------
 // Finds the start of image (SOI) marker.
-static uint8 locateSOIMarker(void) {
+static uint8 locateSOIMarker(pjpeg_decoder_t* decoder) {
   uint16 bytesleft;
 
-  uint8 lastchar = (uint8)getBits1(8);
+  uint8 lastchar = (uint8)getBits1(decoder, 8);
 
-  uint8 thischar = (uint8)getBits1(8);
+  uint8 thischar = (uint8)getBits1(decoder, 8);
 
   /* ok if it's a normal JPEG file without a special header */
 
@@ -743,7 +670,7 @@ static uint8 locateSOIMarker(void) {
 
     lastchar = thischar;
 
-    thischar = (uint8)getBits1(8);
+    thischar = (uint8)getBits1(decoder, 8);
 
     if (lastchar == 0xFF) {
       if (thischar == M_SOI)
@@ -756,7 +683,7 @@ static uint8 locateSOIMarker(void) {
   /* Check the next character after marker: if it's not 0xFF, it can't
   be the start of the next marker, so the file is bad */
 
-  thischar = (uint8)((gBitBuf >> 8) & 0xFF);
+  thischar = (uint8)((decoder->gBitBuf >> 8) & 0xFF);
 
   if (thischar != 0xFF) return PJPG_NOT_JPEG;
 
@@ -764,13 +691,13 @@ static uint8 locateSOIMarker(void) {
 }
 //------------------------------------------------------------------------------
 // Find a start of frame (SOF) marker.
-static uint8 locateSOFMarker(void) {
+static uint8 locateSOFMarker(pjpeg_decoder_t* decoder) {
   uint8 c;
 
-  uint8 status = locateSOIMarker();
+  uint8 status = locateSOIMarker(decoder);
   if (status) return status;
 
-  status = processMarkers(&c);
+  status = processMarkers(decoder, &c);
   if (status) return status;
 
   switch (c) {
@@ -781,7 +708,7 @@ static uint8 locateSOFMarker(void) {
     }
     case M_SOF0: /* baseline DCT */
     {
-      status = readSOFMarker();
+      status = readSOFMarker(decoder);
       if (status) return status;
 
       break;
@@ -799,13 +726,13 @@ static uint8 locateSOFMarker(void) {
 }
 //------------------------------------------------------------------------------
 // Find a start of scan (SOS) marker.
-static uint8 locateSOSMarker(uint8* pFoundEOI) {
+static uint8 locateSOSMarker(pjpeg_decoder_t* decoder, uint8* pFoundEOI) {
   uint8 c;
   uint8 status;
 
   *pFoundEOI = 0;
 
-  status = processMarkers(&c);
+  status = processMarkers(decoder, &c);
   if (status) return status;
 
   if (c == M_EOI) {
@@ -814,98 +741,98 @@ static uint8 locateSOSMarker(uint8* pFoundEOI) {
   } else if (c != M_SOS)
     return PJPG_UNEXPECTED_MARKER;
 
-  return readSOSMarker();
+  return readSOSMarker(decoder);
 }
 //------------------------------------------------------------------------------
-static uint8 init(void) {
-  gImageXSize = 0;
-  gImageYSize = 0;
-  gCompsInFrame = 0;
-  gRestartInterval = 0;
-  gCompsInScan = 0;
-  gValidHuffTables = 0;
-  gValidQuantTables = 0;
-  gTemFlag = 0;
-  gInBufOfs = 0;
-  gInBufLeft = 0;
-  gBitBuf = 0;
-  gBitsLeft = 8;
+static uint8 init(pjpeg_decoder_t* decoder) {
+  decoder->gImageXSize = 0;
+  decoder->gImageYSize = 0;
+  decoder->gCompsInFrame = 0;
+  decoder->gRestartInterval = 0;
+  decoder->gCompsInScan = 0;
+  decoder->gValidHuffTables = 0;
+  decoder->gValidQuantTables = 0;
+  decoder->gTemFlag = 0;
+  decoder->gInBufOfs = 0;
+  decoder->gInBufLeft = 0;
+  decoder->gBitBuf = 0;
+  decoder->gBitsLeft = 8;
 
-  getBits1(8);
-  getBits1(8);
+  getBits1(decoder, 8);
+  getBits1(decoder, 8);
 
   return 0;
 }
 //------------------------------------------------------------------------------
 // This method throws back into the stream any bytes that where read
 // into the bit buffer during initial marker scanning.
-static void fixInBuffer(void) {
+static void fixInBuffer(pjpeg_decoder_t* decoder) {
   /* In case any 0xFF's where pulled into the buffer during marker scanning */
 
-  if (gBitsLeft > 0) stuffChar((uint8)gBitBuf);
+  if (decoder->gBitsLeft > 0) stuffChar(decoder, (uint8)decoder->gBitBuf);
 
-  stuffChar((uint8)(gBitBuf >> 8));
+  stuffChar(decoder, (uint8)(decoder->gBitBuf >> 8));
 
-  gBitsLeft = 8;
-  getBits2(8);
-  getBits2(8);
+  decoder->gBitsLeft = 8;
+  getBits2(decoder, 8);
+  getBits2(decoder, 8);
 }
 //------------------------------------------------------------------------------
 // Restart interval processing.
-static uint8 processRestart(void) {
+static uint8 processRestart(pjpeg_decoder_t* decoder) {
   // Let's scan a little bit to find the marker, but not _too_ far.
   // 1536 is a "fudge factor" that determines how much to scan.
   uint16 i;
   uint8 c = 0;
 
   for (i = 1536; i > 0; i--)
-    if (getChar() == 0xFF) break;
+    if (getChar(decoder) == 0xFF) break;
 
   if (i == 0) return PJPG_BAD_RESTART_MARKER;
 
   for (; i > 0; i--)
-    if ((c = getChar()) != 0xFF) break;
+    if ((c = getChar(decoder)) != 0xFF) break;
 
   if (i == 0) return PJPG_BAD_RESTART_MARKER;
 
   // Is it the expected marker? If not, something bad happened.
-  if (c != (gNextRestartNum + M_RST0)) return PJPG_BAD_RESTART_MARKER;
+  if (c != (decoder->gNextRestartNum + M_RST0)) return PJPG_BAD_RESTART_MARKER;
 
   // Reset each component's DC prediction values.
-  gLastDC[0] = 0;
-  gLastDC[1] = 0;
-  gLastDC[2] = 0;
+  decoder->gLastDC[0] = 0;
+  decoder->gLastDC[1] = 0;
+  decoder->gLastDC[2] = 0;
 
-  gRestartsLeft = gRestartInterval;
+  decoder->gRestartsLeft = decoder->gRestartInterval;
 
-  gNextRestartNum = (gNextRestartNum + 1) & 7;
+  decoder->gNextRestartNum = (decoder->gNextRestartNum + 1) & 7;
 
   // Get the bit buffer going again
 
-  gBitsLeft = 8;
-  getBits2(8);
-  getBits2(8);
+  decoder->gBitsLeft = 8;
+  getBits2(decoder, 8);
+  getBits2(decoder, 8);
 
   return 0;
 }
 //------------------------------------------------------------------------------
-// FIXME: findEOI() is not actually called at the end of the image
+// FIXME: findEOI(decoder) is not actually called at the end of the image
 // (it's optional, and probably not needed on embedded devices)
-static uint8 findEOI(void) {
+static uint8 findEOI(pjpeg_decoder_t* decoder) {
   uint8 c;
   uint8 status;
 
   // Prime the bit buffer
-  gBitsLeft = 8;
-  getBits1(8);
-  getBits1(8);
+  decoder->gBitsLeft = 8;
+  getBits1(decoder, 8);
+  getBits1(decoder, 8);
 
   // The next marker _should_ be EOI
-  status = processMarkers(&c);
+  status = processMarkers(decoder, &c);
   if (status)
     return status;
-  else if (gCallbackStatus)
-    return gCallbackStatus;
+  else if (decoder->gCallbackStatus)
+    return decoder->gCallbackStatus;
 
   // gTotalBytesRead -= in_buf_left;
   if (c != M_EOI) return PJPG_UNEXPECTED_MARKER;
@@ -913,130 +840,133 @@ static uint8 findEOI(void) {
   return 0;
 }
 //------------------------------------------------------------------------------
-static uint8 checkHuffTables(void) {
+static uint8 checkHuffTables(pjpeg_decoder_t* decoder) {
   uint8 i;
 
-  for (i = 0; i < gCompsInScan; i++) {
-    uint8 compDCTab = gCompDCTab[gCompList[i]];
-    uint8 compACTab = gCompACTab[gCompList[i]] + 2;
+  for (i = 0; i < decoder->gCompsInScan; i++) {
+    uint8 compDCTab = decoder->gCompDCTab[decoder->gCompList[i]];
+    uint8 compACTab = decoder->gCompACTab[decoder->gCompList[i]] + 2;
 
-    if (((gValidHuffTables & (1 << compDCTab)) == 0) || ((gValidHuffTables & (1 << compACTab)) == 0))
+    if (((decoder->gValidHuffTables & (1 << compDCTab)) == 0) || ((decoder->gValidHuffTables & (1 << compACTab)) == 0))
       return PJPG_UNDEFINED_HUFF_TABLE;
   }
 
   return 0;
 }
 //------------------------------------------------------------------------------
-static uint8 checkQuantTables(void) {
+static uint8 checkQuantTables(pjpeg_decoder_t* decoder) {
   uint8 i;
 
-  for (i = 0; i < gCompsInScan; i++) {
-    uint8 compQuantMask = gCompQuant[gCompList[i]] ? 2 : 1;
+  for (i = 0; i < decoder->gCompsInScan; i++) {
+    uint8 compQuantMask = decoder->gCompQuant[decoder->gCompList[i]] ? 2 : 1;
 
-    if ((gValidQuantTables & compQuantMask) == 0) return PJPG_UNDEFINED_QUANT_TABLE;
+    if ((decoder->gValidQuantTables & compQuantMask) == 0) return PJPG_UNDEFINED_QUANT_TABLE;
   }
 
   return 0;
 }
 //------------------------------------------------------------------------------
-static uint8 initScan(void) {
+static uint8 initScan(pjpeg_decoder_t* decoder) {
   uint8 foundEOI;
-  uint8 status = locateSOSMarker(&foundEOI);
+  uint8 status = locateSOSMarker(decoder, &foundEOI);
   if (status) return status;
   if (foundEOI) return PJPG_UNEXPECTED_MARKER;
 
-  status = checkHuffTables();
+  status = checkHuffTables(decoder);
   if (status) return status;
 
-  status = checkQuantTables();
+  status = checkQuantTables(decoder);
   if (status) return status;
 
-  gLastDC[0] = 0;
-  gLastDC[1] = 0;
-  gLastDC[2] = 0;
+  decoder->gLastDC[0] = 0;
+  decoder->gLastDC[1] = 0;
+  decoder->gLastDC[2] = 0;
 
-  if (gRestartInterval) {
-    gRestartsLeft = gRestartInterval;
-    gNextRestartNum = 0;
+  if (decoder->gRestartInterval) {
+    decoder->gRestartsLeft = decoder->gRestartInterval;
+    decoder->gNextRestartNum = 0;
   }
 
-  fixInBuffer();
+  fixInBuffer(decoder);
 
   return 0;
 }
 //------------------------------------------------------------------------------
-static uint8 initFrame(void) {
-  if (gCompsInFrame == 1) {
-    if ((gCompHSamp[0] != 1) || (gCompVSamp[0] != 1)) return PJPG_UNSUPPORTED_SAMP_FACTORS;
+static uint8 initFrame(pjpeg_decoder_t* decoder) {
+  if (decoder->gCompsInFrame == 1) {
+    if ((decoder->gCompHSamp[0] != 1) || (decoder->gCompVSamp[0] != 1)) return PJPG_UNSUPPORTED_SAMP_FACTORS;
 
-    gScanType = PJPG_GRAYSCALE;
+    decoder->gScanType = PJPG_GRAYSCALE;
 
-    gMaxBlocksPerMCU = 1;
-    gMCUOrg[0] = 0;
+    decoder->gMaxBlocksPerMCU = 1;
+    decoder->gMCUOrg[0] = 0;
 
-    gMaxMCUXSize = 8;
-    gMaxMCUYSize = 8;
-  } else if (gCompsInFrame == 3) {
-    if (((gCompHSamp[1] != 1) || (gCompVSamp[1] != 1)) || ((gCompHSamp[2] != 1) || (gCompVSamp[2] != 1)))
+    decoder->gMaxMCUXSize = 8;
+    decoder->gMaxMCUYSize = 8;
+  } else if (decoder->gCompsInFrame == 3) {
+    if (((decoder->gCompHSamp[1] != 1) || (decoder->gCompVSamp[1] != 1)) ||
+        ((decoder->gCompHSamp[2] != 1) || (decoder->gCompVSamp[2] != 1)))
       return PJPG_UNSUPPORTED_SAMP_FACTORS;
 
-    if ((gCompHSamp[0] == 1) && (gCompVSamp[0] == 1)) {
-      gScanType = PJPG_YH1V1;
+    if ((decoder->gCompHSamp[0] == 1) && (decoder->gCompVSamp[0] == 1)) {
+      decoder->gScanType = PJPG_YH1V1;
 
-      gMaxBlocksPerMCU = 3;
-      gMCUOrg[0] = 0;
-      gMCUOrg[1] = 1;
-      gMCUOrg[2] = 2;
+      decoder->gMaxBlocksPerMCU = 3;
+      decoder->gMCUOrg[0] = 0;
+      decoder->gMCUOrg[1] = 1;
+      decoder->gMCUOrg[2] = 2;
 
-      gMaxMCUXSize = 8;
-      gMaxMCUYSize = 8;
-    } else if ((gCompHSamp[0] == 1) && (gCompVSamp[0] == 2)) {
-      gScanType = PJPG_YH1V2;
+      decoder->gMaxMCUXSize = 8;
+      decoder->gMaxMCUYSize = 8;
+    } else if ((decoder->gCompHSamp[0] == 1) && (decoder->gCompVSamp[0] == 2)) {
+      decoder->gScanType = PJPG_YH1V2;
 
-      gMaxBlocksPerMCU = 4;
-      gMCUOrg[0] = 0;
-      gMCUOrg[1] = 0;
-      gMCUOrg[2] = 1;
-      gMCUOrg[3] = 2;
+      decoder->gMaxBlocksPerMCU = 4;
+      decoder->gMCUOrg[0] = 0;
+      decoder->gMCUOrg[1] = 0;
+      decoder->gMCUOrg[2] = 1;
+      decoder->gMCUOrg[3] = 2;
 
-      gMaxMCUXSize = 8;
-      gMaxMCUYSize = 16;
-    } else if ((gCompHSamp[0] == 2) && (gCompVSamp[0] == 1)) {
-      gScanType = PJPG_YH2V1;
+      decoder->gMaxMCUXSize = 8;
+      decoder->gMaxMCUYSize = 16;
+    } else if ((decoder->gCompHSamp[0] == 2) && (decoder->gCompVSamp[0] == 1)) {
+      decoder->gScanType = PJPG_YH2V1;
 
-      gMaxBlocksPerMCU = 4;
-      gMCUOrg[0] = 0;
-      gMCUOrg[1] = 0;
-      gMCUOrg[2] = 1;
-      gMCUOrg[3] = 2;
+      decoder->gMaxBlocksPerMCU = 4;
+      decoder->gMCUOrg[0] = 0;
+      decoder->gMCUOrg[1] = 0;
+      decoder->gMCUOrg[2] = 1;
+      decoder->gMCUOrg[3] = 2;
 
-      gMaxMCUXSize = 16;
-      gMaxMCUYSize = 8;
-    } else if ((gCompHSamp[0] == 2) && (gCompVSamp[0] == 2)) {
-      gScanType = PJPG_YH2V2;
+      decoder->gMaxMCUXSize = 16;
+      decoder->gMaxMCUYSize = 8;
+    } else if ((decoder->gCompHSamp[0] == 2) && (decoder->gCompVSamp[0] == 2)) {
+      decoder->gScanType = PJPG_YH2V2;
 
-      gMaxBlocksPerMCU = 6;
-      gMCUOrg[0] = 0;
-      gMCUOrg[1] = 0;
-      gMCUOrg[2] = 0;
-      gMCUOrg[3] = 0;
-      gMCUOrg[4] = 1;
-      gMCUOrg[5] = 2;
+      decoder->gMaxBlocksPerMCU = 6;
+      decoder->gMCUOrg[0] = 0;
+      decoder->gMCUOrg[1] = 0;
+      decoder->gMCUOrg[2] = 0;
+      decoder->gMCUOrg[3] = 0;
+      decoder->gMCUOrg[4] = 1;
+      decoder->gMCUOrg[5] = 2;
 
-      gMaxMCUXSize = 16;
-      gMaxMCUYSize = 16;
+      decoder->gMaxMCUXSize = 16;
+      decoder->gMaxMCUYSize = 16;
     } else
       return PJPG_UNSUPPORTED_SAMP_FACTORS;
   } else
     return PJPG_UNSUPPORTED_COLORSPACE;
 
-  gMaxMCUSPerRow = (gImageXSize + (gMaxMCUXSize - 1)) >> ((gMaxMCUXSize == 8) ? 3 : 4);
-  gMaxMCUSPerCol = (gImageYSize + (gMaxMCUYSize - 1)) >> ((gMaxMCUYSize == 8) ? 3 : 4);
+  decoder->gMaxMCUSPerRow =
+      (decoder->gImageXSize + (decoder->gMaxMCUXSize - 1)) >> ((decoder->gMaxMCUXSize == 8) ? 3 : 4);
+  decoder->gMaxMCUSPerCol =
+      (decoder->gImageYSize + (decoder->gMaxMCUYSize - 1)) >> ((decoder->gMaxMCUYSize == 8) ? 3 : 4);
 
   // This can overflow on large JPEG's.
-  // gNumMCUSRemaining = gMaxMCUSPerRow * gMaxMCUSPerCol;
-  gNumMCUSRemainingX = gMaxMCUSPerRow;
-  gNumMCUSRemainingY = gMaxMCUSPerCol;
+  // gNumMCUSRemaining = decoder->gMaxMCUSPerRow * decoder->gMaxMCUSPerCol;
+  decoder->gNumMCUSRemainingX = decoder->gMaxMCUSPerRow;
+  decoder->gNumMCUSRemainingY = decoder->gMaxMCUSPerCol;
 
   return 0;
 }
@@ -1118,9 +1048,9 @@ static PJPG_INLINE uint8 clamp(int16 s) {
   return (uint8)s;
 }
 
-static void idctRows(void) {
+static void idctRows(pjpeg_decoder_t* decoder) {
   uint8 i;
-  int16* pSrc = gCoeffBuf;
+  int16* pSrc = decoder->gCoeffBuf;
 
   for (i = 0; i < 8; i++) {
     if ((pSrc[1] | pSrc[2] | pSrc[3] | pSrc[4] | pSrc[5] | pSrc[6] | pSrc[7]) == 0) {
@@ -1188,10 +1118,10 @@ static void idctRows(void) {
   }
 }
 
-static void idctCols(void) {
+static void idctCols(pjpeg_decoder_t* decoder) {
   uint8 i;
 
-  int16* pSrc = gCoeffBuf;
+  int16* pSrc = decoder->gCoeffBuf;
 
   for (i = 0; i < 8; i++) {
     if ((pSrc[1 * 8] | pSrc[2 * 8] | pSrc[3 * 8] | pSrc[4 * 8] | pSrc[5 * 8] | pSrc[6 * 8] | pSrc[7 * 8]) == 0) {
@@ -1297,12 +1227,12 @@ static PJPG_INLINE uint8 subAndClamp(uint8 a, int16 b) {
 // B = Y + 1.772 (Cb-128)
 /*----------------------------------------------------------------------------*/
 // Cb upsample and accumulate, 4x4 to 8x8
-static void upsampleCb(uint8 srcOfs, uint8 dstOfs) {
+static void upsampleCb(pjpeg_decoder_t* decoder, uint8 srcOfs, uint8 dstOfs) {
   // Cb - affects G and B
   uint8 x, y;
-  int16* pSrc = gCoeffBuf + srcOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
-  uint8* pDstB = gMCUBufB + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf + srcOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
+  uint8* pDstB = decoder->gMCUBufB + dstOfs;
   for (y = 0; y < 4; y++) {
     for (x = 0; x < 4; x++) {
       uint8 cb = (uint8)*pSrc++;
@@ -1331,12 +1261,12 @@ static void upsampleCb(uint8 srcOfs, uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Cb upsample and accumulate, 4x8 to 8x8
-static void upsampleCbH(uint8 srcOfs, uint8 dstOfs) {
+static void upsampleCbH(pjpeg_decoder_t* decoder, uint8 srcOfs, uint8 dstOfs) {
   // Cb - affects G and B
   uint8 x, y;
-  int16* pSrc = gCoeffBuf + srcOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
-  uint8* pDstB = gMCUBufB + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf + srcOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
+  uint8* pDstB = decoder->gMCUBufB + dstOfs;
   for (y = 0; y < 8; y++) {
     for (x = 0; x < 4; x++) {
       uint8 cb = (uint8)*pSrc++;
@@ -1359,12 +1289,12 @@ static void upsampleCbH(uint8 srcOfs, uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Cb upsample and accumulate, 8x4 to 8x8
-static void upsampleCbV(uint8 srcOfs, uint8 dstOfs) {
+static void upsampleCbV(pjpeg_decoder_t* decoder, uint8 srcOfs, uint8 dstOfs) {
   // Cb - affects G and B
   uint8 x, y;
-  int16* pSrc = gCoeffBuf + srcOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
-  uint8* pDstB = gMCUBufB + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf + srcOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
+  uint8* pDstB = decoder->gMCUBufB + dstOfs;
   for (y = 0; y < 4; y++) {
     for (x = 0; x < 8; x++) {
       uint8 cb = (uint8)*pSrc++;
@@ -1397,12 +1327,12 @@ static void upsampleCbV(uint8 srcOfs, uint8 dstOfs) {
 // B = Y + 1.772 (Cb-128)
 /*----------------------------------------------------------------------------*/
 // Cr upsample and accumulate, 4x4 to 8x8
-static void upsampleCr(uint8 srcOfs, uint8 dstOfs) {
+static void upsampleCr(pjpeg_decoder_t* decoder, uint8 srcOfs, uint8 dstOfs) {
   // Cr - affects R and G
   uint8 x, y;
-  int16* pSrc = gCoeffBuf + srcOfs;
-  uint8* pDstR = gMCUBufR + dstOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf + srcOfs;
+  uint8* pDstR = decoder->gMCUBufR + dstOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
   for (y = 0; y < 4; y++) {
     for (x = 0; x < 4; x++) {
       uint8 cr = (uint8)*pSrc++;
@@ -1431,12 +1361,12 @@ static void upsampleCr(uint8 srcOfs, uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Cr upsample and accumulate, 4x8 to 8x8
-static void upsampleCrH(uint8 srcOfs, uint8 dstOfs) {
+static void upsampleCrH(pjpeg_decoder_t* decoder, uint8 srcOfs, uint8 dstOfs) {
   // Cr - affects R and G
   uint8 x, y;
-  int16* pSrc = gCoeffBuf + srcOfs;
-  uint8* pDstR = gMCUBufR + dstOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf + srcOfs;
+  uint8* pDstR = decoder->gMCUBufR + dstOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
   for (y = 0; y < 8; y++) {
     for (x = 0; x < 4; x++) {
       uint8 cr = (uint8)*pSrc++;
@@ -1459,12 +1389,12 @@ static void upsampleCrH(uint8 srcOfs, uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Cr upsample and accumulate, 8x4 to 8x8
-static void upsampleCrV(uint8 srcOfs, uint8 dstOfs) {
+static void upsampleCrV(pjpeg_decoder_t* decoder, uint8 srcOfs, uint8 dstOfs) {
   // Cr - affects R and G
   uint8 x, y;
-  int16* pSrc = gCoeffBuf + srcOfs;
-  uint8* pDstR = gMCUBufR + dstOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf + srcOfs;
+  uint8* pDstR = decoder->gMCUBufR + dstOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
   for (y = 0; y < 4; y++) {
     for (x = 0; x < 8; x++) {
       uint8 cr = (uint8)*pSrc++;
@@ -1488,12 +1418,12 @@ static void upsampleCrV(uint8 srcOfs, uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Convert Y to RGB
-static void copyY(uint8 dstOfs) {
+static void copyY(pjpeg_decoder_t* decoder, uint8 dstOfs) {
   uint8 i;
-  uint8* pRDst = gMCUBufR + dstOfs;
-  uint8* pGDst = gMCUBufG + dstOfs;
-  uint8* pBDst = gMCUBufB + dstOfs;
-  int16* pSrc = gCoeffBuf;
+  uint8* pRDst = decoder->gMCUBufR + dstOfs;
+  uint8* pGDst = decoder->gMCUBufG + dstOfs;
+  uint8* pBDst = decoder->gMCUBufB + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf;
 
   for (i = 64; i > 0; i--) {
     uint8 c = (uint8)*pSrc++;
@@ -1505,10 +1435,10 @@ static void copyY(uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Copy Y to R buffer only (grayscale-only mode)
-static void copyYOnly(uint8 dstOfs) {
+static void copyYOnly(pjpeg_decoder_t* decoder, uint8 dstOfs) {
   uint8 i;
-  uint8* pRDst = gMCUBufR + dstOfs;
-  int16* pSrc = gCoeffBuf;
+  uint8* pRDst = decoder->gMCUBufR + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf;
 
   for (i = 64; i > 0; i--) {
     *pRDst++ = (uint8)*pSrc++;
@@ -1516,11 +1446,11 @@ static void copyYOnly(uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Cb convert to RGB and accumulate
-static void convertCb(uint8 dstOfs) {
+static void convertCb(pjpeg_decoder_t* decoder, uint8 dstOfs) {
   uint8 i;
-  uint8* pDstG = gMCUBufG + dstOfs;
-  uint8* pDstB = gMCUBufB + dstOfs;
-  int16* pSrc = gCoeffBuf;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
+  uint8* pDstB = decoder->gMCUBufB + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf;
 
   for (i = 64; i > 0; i--) {
     uint8 cb = (uint8)*pSrc++;
@@ -1535,11 +1465,11 @@ static void convertCb(uint8 dstOfs) {
 }
 /*----------------------------------------------------------------------------*/
 // Cr convert to RGB and accumulate
-static void convertCr(uint8 dstOfs) {
+static void convertCr(pjpeg_decoder_t* decoder, uint8 dstOfs) {
   uint8 i;
-  uint8* pDstR = gMCUBufR + dstOfs;
-  uint8* pDstG = gMCUBufG + dstOfs;
-  int16* pSrc = gCoeffBuf;
+  uint8* pDstR = decoder->gMCUBufR + dstOfs;
+  uint8* pDstG = decoder->gMCUBufG + dstOfs;
+  int16* pSrc = decoder->gCoeffBuf;
 
   for (i = 64; i > 0; i--) {
     uint8 cr = (uint8)*pSrc++;
@@ -1553,29 +1483,29 @@ static void convertCr(uint8 dstOfs) {
   }
 }
 /*----------------------------------------------------------------------------*/
-static void transformBlock(uint8 mcuBlock) {
-  idctRows();
-  idctCols();
+static void transformBlock(pjpeg_decoder_t* decoder, uint8 mcuBlock) {
+  idctRows(decoder);
+  idctCols(decoder);
 
-  switch (gScanType) {
+  switch (decoder->gScanType) {
     case PJPG_GRAYSCALE: {
       // MCU size: 1, 1 block per MCU
-      copyY(0);
+      copyY(decoder, 0);
       break;
     }
     case PJPG_YH1V1: {
       // MCU size: 8x8, 3 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          copyY(0);
+          copyY(decoder, 0);
           break;
         }
         case 1: {
-          convertCb(0);
+          convertCb(decoder, 0);
           break;
         }
         case 2: {
-          convertCr(0);
+          convertCr(decoder, 0);
           break;
         }
       }
@@ -1586,21 +1516,21 @@ static void transformBlock(uint8 mcuBlock) {
       // MCU size: 8x16, 4 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          copyY(0);
+          copyY(decoder, 0);
           break;
         }
         case 1: {
-          copyY(128);
+          copyY(decoder, 128);
           break;
         }
         case 2: {
-          upsampleCbV(0, 0);
-          upsampleCbV(4 * 8, 128);
+          upsampleCbV(decoder, 0, 0);
+          upsampleCbV(decoder, 4 * 8, 128);
           break;
         }
         case 3: {
-          upsampleCrV(0, 0);
-          upsampleCrV(4 * 8, 128);
+          upsampleCrV(decoder, 0, 0);
+          upsampleCrV(decoder, 4 * 8, 128);
           break;
         }
       }
@@ -1611,21 +1541,21 @@ static void transformBlock(uint8 mcuBlock) {
       // MCU size: 16x8, 4 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          copyY(0);
+          copyY(decoder, 0);
           break;
         }
         case 1: {
-          copyY(64);
+          copyY(decoder, 64);
           break;
         }
         case 2: {
-          upsampleCbH(0, 0);
-          upsampleCbH(4, 64);
+          upsampleCbH(decoder, 0, 0);
+          upsampleCbH(decoder, 4, 64);
           break;
         }
         case 3: {
-          upsampleCrH(0, 0);
-          upsampleCrH(4, 64);
+          upsampleCrH(decoder, 0, 0);
+          upsampleCrH(decoder, 4, 64);
           break;
         }
       }
@@ -1636,33 +1566,33 @@ static void transformBlock(uint8 mcuBlock) {
       // MCU size: 16x16, 6 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          copyY(0);
+          copyY(decoder, 0);
           break;
         }
         case 1: {
-          copyY(64);
+          copyY(decoder, 64);
           break;
         }
         case 2: {
-          copyY(128);
+          copyY(decoder, 128);
           break;
         }
         case 3: {
-          copyY(192);
+          copyY(decoder, 192);
           break;
         }
         case 4: {
-          upsampleCb(0, 0);
-          upsampleCb(4, 64);
-          upsampleCb(4 * 8, 128);
-          upsampleCb(4 + 4 * 8, 192);
+          upsampleCb(decoder, 0, 0);
+          upsampleCb(decoder, 4, 64);
+          upsampleCb(decoder, 4 * 8, 128);
+          upsampleCb(decoder, 4 + 4 * 8, 192);
           break;
         }
         case 5: {
-          upsampleCr(0, 0);
-          upsampleCr(4, 64);
-          upsampleCr(4 * 8, 128);
-          upsampleCr(4 + 4 * 8, 192);
+          upsampleCr(decoder, 0, 0);
+          upsampleCr(decoder, 4, 64);
+          upsampleCr(decoder, 4 * 8, 128);
+          upsampleCr(decoder, 4 + 4 * 8, 192);
           break;
         }
       }
@@ -1672,39 +1602,39 @@ static void transformBlock(uint8 mcuBlock) {
   }
 }
 //------------------------------------------------------------------------------
-static void transformBlockReduce(uint8 mcuBlock) {
-  uint8 c = clamp(PJPG_DESCALE(gCoeffBuf[0]) + 128);
+static void transformBlockReduce(pjpeg_decoder_t* decoder, uint8 mcuBlock) {
+  uint8 c = clamp(PJPG_DESCALE(decoder->gCoeffBuf[0]) + 128);
   int16 cbG, cbB, crR, crG;
 
-  switch (gScanType) {
+  switch (decoder->gScanType) {
     case PJPG_GRAYSCALE: {
       // MCU size: 1, 1 block per MCU
-      gMCUBufR[0] = c;
+      decoder->gMCUBufR[0] = c;
       break;
     }
     case PJPG_YH1V1: {
       // MCU size: 8x8, 3 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          gMCUBufR[0] = c;
-          gMCUBufG[0] = c;
-          gMCUBufB[0] = c;
+          decoder->gMCUBufR[0] = c;
+          decoder->gMCUBufG[0] = c;
+          decoder->gMCUBufB[0] = c;
           break;
         }
         case 1: {
           cbG = ((c * 88U) >> 8U) - 44U;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], cbG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], cbG);
 
           cbB = (c + ((c * 198U) >> 8U)) - 227U;
-          gMCUBufB[0] = addAndClamp(gMCUBufB[0], cbB);
+          decoder->gMCUBufB[0] = addAndClamp(decoder->gMCUBufB[0], cbB);
           break;
         }
         case 2: {
           crR = (c + ((c * 103U) >> 8U)) - 179;
-          gMCUBufR[0] = addAndClamp(gMCUBufR[0], crR);
+          decoder->gMCUBufR[0] = addAndClamp(decoder->gMCUBufR[0], crR);
 
           crG = ((c * 183U) >> 8U) - 91;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], crG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], crG);
           break;
         }
       }
@@ -1715,36 +1645,36 @@ static void transformBlockReduce(uint8 mcuBlock) {
       // MCU size: 8x16, 4 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          gMCUBufR[0] = c;
-          gMCUBufG[0] = c;
-          gMCUBufB[0] = c;
+          decoder->gMCUBufR[0] = c;
+          decoder->gMCUBufG[0] = c;
+          decoder->gMCUBufB[0] = c;
           break;
         }
         case 1: {
-          gMCUBufR[128] = c;
-          gMCUBufG[128] = c;
-          gMCUBufB[128] = c;
+          decoder->gMCUBufR[128] = c;
+          decoder->gMCUBufG[128] = c;
+          decoder->gMCUBufB[128] = c;
           break;
         }
         case 2: {
           cbG = ((c * 88U) >> 8U) - 44U;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], cbG);
-          gMCUBufG[128] = subAndClamp(gMCUBufG[128], cbG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], cbG);
+          decoder->gMCUBufG[128] = subAndClamp(decoder->gMCUBufG[128], cbG);
 
           cbB = (c + ((c * 198U) >> 8U)) - 227U;
-          gMCUBufB[0] = addAndClamp(gMCUBufB[0], cbB);
-          gMCUBufB[128] = addAndClamp(gMCUBufB[128], cbB);
+          decoder->gMCUBufB[0] = addAndClamp(decoder->gMCUBufB[0], cbB);
+          decoder->gMCUBufB[128] = addAndClamp(decoder->gMCUBufB[128], cbB);
 
           break;
         }
         case 3: {
           crR = (c + ((c * 103U) >> 8U)) - 179;
-          gMCUBufR[0] = addAndClamp(gMCUBufR[0], crR);
-          gMCUBufR[128] = addAndClamp(gMCUBufR[128], crR);
+          decoder->gMCUBufR[0] = addAndClamp(decoder->gMCUBufR[0], crR);
+          decoder->gMCUBufR[128] = addAndClamp(decoder->gMCUBufR[128], crR);
 
           crG = ((c * 183U) >> 8U) - 91;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], crG);
-          gMCUBufG[128] = subAndClamp(gMCUBufG[128], crG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], crG);
+          decoder->gMCUBufG[128] = subAndClamp(decoder->gMCUBufG[128], crG);
 
           break;
         }
@@ -1755,36 +1685,36 @@ static void transformBlockReduce(uint8 mcuBlock) {
       // MCU size: 16x8, 4 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          gMCUBufR[0] = c;
-          gMCUBufG[0] = c;
-          gMCUBufB[0] = c;
+          decoder->gMCUBufR[0] = c;
+          decoder->gMCUBufG[0] = c;
+          decoder->gMCUBufB[0] = c;
           break;
         }
         case 1: {
-          gMCUBufR[64] = c;
-          gMCUBufG[64] = c;
-          gMCUBufB[64] = c;
+          decoder->gMCUBufR[64] = c;
+          decoder->gMCUBufG[64] = c;
+          decoder->gMCUBufB[64] = c;
           break;
         }
         case 2: {
           cbG = ((c * 88U) >> 8U) - 44U;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], cbG);
-          gMCUBufG[64] = subAndClamp(gMCUBufG[64], cbG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], cbG);
+          decoder->gMCUBufG[64] = subAndClamp(decoder->gMCUBufG[64], cbG);
 
           cbB = (c + ((c * 198U) >> 8U)) - 227U;
-          gMCUBufB[0] = addAndClamp(gMCUBufB[0], cbB);
-          gMCUBufB[64] = addAndClamp(gMCUBufB[64], cbB);
+          decoder->gMCUBufB[0] = addAndClamp(decoder->gMCUBufB[0], cbB);
+          decoder->gMCUBufB[64] = addAndClamp(decoder->gMCUBufB[64], cbB);
 
           break;
         }
         case 3: {
           crR = (c + ((c * 103U) >> 8U)) - 179;
-          gMCUBufR[0] = addAndClamp(gMCUBufR[0], crR);
-          gMCUBufR[64] = addAndClamp(gMCUBufR[64], crR);
+          decoder->gMCUBufR[0] = addAndClamp(decoder->gMCUBufR[0], crR);
+          decoder->gMCUBufR[64] = addAndClamp(decoder->gMCUBufR[64], crR);
 
           crG = ((c * 183U) >> 8U) - 91;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], crG);
-          gMCUBufG[64] = subAndClamp(gMCUBufG[64], crG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], crG);
+          decoder->gMCUBufG[64] = subAndClamp(decoder->gMCUBufG[64], crG);
 
           break;
         }
@@ -1795,56 +1725,56 @@ static void transformBlockReduce(uint8 mcuBlock) {
       // MCU size: 16x16, 6 blocks per MCU
       switch (mcuBlock) {
         case 0: {
-          gMCUBufR[0] = c;
-          gMCUBufG[0] = c;
-          gMCUBufB[0] = c;
+          decoder->gMCUBufR[0] = c;
+          decoder->gMCUBufG[0] = c;
+          decoder->gMCUBufB[0] = c;
           break;
         }
         case 1: {
-          gMCUBufR[64] = c;
-          gMCUBufG[64] = c;
-          gMCUBufB[64] = c;
+          decoder->gMCUBufR[64] = c;
+          decoder->gMCUBufG[64] = c;
+          decoder->gMCUBufB[64] = c;
           break;
         }
         case 2: {
-          gMCUBufR[128] = c;
-          gMCUBufG[128] = c;
-          gMCUBufB[128] = c;
+          decoder->gMCUBufR[128] = c;
+          decoder->gMCUBufG[128] = c;
+          decoder->gMCUBufB[128] = c;
           break;
         }
         case 3: {
-          gMCUBufR[192] = c;
-          gMCUBufG[192] = c;
-          gMCUBufB[192] = c;
+          decoder->gMCUBufR[192] = c;
+          decoder->gMCUBufG[192] = c;
+          decoder->gMCUBufB[192] = c;
           break;
         }
         case 4: {
           cbG = ((c * 88U) >> 8U) - 44U;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], cbG);
-          gMCUBufG[64] = subAndClamp(gMCUBufG[64], cbG);
-          gMCUBufG[128] = subAndClamp(gMCUBufG[128], cbG);
-          gMCUBufG[192] = subAndClamp(gMCUBufG[192], cbG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], cbG);
+          decoder->gMCUBufG[64] = subAndClamp(decoder->gMCUBufG[64], cbG);
+          decoder->gMCUBufG[128] = subAndClamp(decoder->gMCUBufG[128], cbG);
+          decoder->gMCUBufG[192] = subAndClamp(decoder->gMCUBufG[192], cbG);
 
           cbB = (c + ((c * 198U) >> 8U)) - 227U;
-          gMCUBufB[0] = addAndClamp(gMCUBufB[0], cbB);
-          gMCUBufB[64] = addAndClamp(gMCUBufB[64], cbB);
-          gMCUBufB[128] = addAndClamp(gMCUBufB[128], cbB);
-          gMCUBufB[192] = addAndClamp(gMCUBufB[192], cbB);
+          decoder->gMCUBufB[0] = addAndClamp(decoder->gMCUBufB[0], cbB);
+          decoder->gMCUBufB[64] = addAndClamp(decoder->gMCUBufB[64], cbB);
+          decoder->gMCUBufB[128] = addAndClamp(decoder->gMCUBufB[128], cbB);
+          decoder->gMCUBufB[192] = addAndClamp(decoder->gMCUBufB[192], cbB);
 
           break;
         }
         case 5: {
           crR = (c + ((c * 103U) >> 8U)) - 179;
-          gMCUBufR[0] = addAndClamp(gMCUBufR[0], crR);
-          gMCUBufR[64] = addAndClamp(gMCUBufR[64], crR);
-          gMCUBufR[128] = addAndClamp(gMCUBufR[128], crR);
-          gMCUBufR[192] = addAndClamp(gMCUBufR[192], crR);
+          decoder->gMCUBufR[0] = addAndClamp(decoder->gMCUBufR[0], crR);
+          decoder->gMCUBufR[64] = addAndClamp(decoder->gMCUBufR[64], crR);
+          decoder->gMCUBufR[128] = addAndClamp(decoder->gMCUBufR[128], crR);
+          decoder->gMCUBufR[192] = addAndClamp(decoder->gMCUBufR[192], crR);
 
           crG = ((c * 183U) >> 8U) - 91;
-          gMCUBufG[0] = subAndClamp(gMCUBufG[0], crG);
-          gMCUBufG[64] = subAndClamp(gMCUBufG[64], crG);
-          gMCUBufG[128] = subAndClamp(gMCUBufG[128], crG);
-          gMCUBufG[192] = subAndClamp(gMCUBufG[192], crG);
+          decoder->gMCUBufG[0] = subAndClamp(decoder->gMCUBufG[0], crG);
+          decoder->gMCUBufG[64] = subAndClamp(decoder->gMCUBufG[64], crG);
+          decoder->gMCUBufG[128] = subAndClamp(decoder->gMCUBufG[128], crG);
+          decoder->gMCUBufG[192] = subAndClamp(decoder->gMCUBufG[192], crG);
 
           break;
         }
@@ -1854,74 +1784,76 @@ static void transformBlockReduce(uint8 mcuBlock) {
   }
 }
 //------------------------------------------------------------------------------
-static void transformBlockGrayscale(uint8 mcuBlock) {
-  uint8 componentID = gMCUOrg[mcuBlock];
+static void transformBlockGrayscale(pjpeg_decoder_t* decoder, uint8 mcuBlock) {
+  uint8 componentID = decoder->gMCUOrg[mcuBlock];
 
   if (componentID != 0) return;
 
-  idctRows();
-  idctCols();
+  idctRows(decoder);
+  idctCols(decoder);
 
-  switch (gScanType) {
+  switch (decoder->gScanType) {
     case PJPG_GRAYSCALE:
     case PJPG_YH1V1:
-      copyYOnly(0);
+      copyYOnly(decoder, 0);
       break;
     case PJPG_YH1V2:
-      copyYOnly(mcuBlock == 0 ? 0 : 128);
+      copyYOnly(decoder, mcuBlock == 0 ? 0 : 128);
       break;
     case PJPG_YH2V1:
-      copyYOnly(mcuBlock == 0 ? 0 : 64);
+      copyYOnly(decoder, mcuBlock == 0 ? 0 : 64);
       break;
     case PJPG_YH2V2: {
       static const uint8 yOfs[] = {0, 64, 128, 192};
-      copyYOnly(yOfs[mcuBlock]);
+      copyYOnly(decoder, yOfs[mcuBlock]);
       break;
     }
   }
 }
 //------------------------------------------------------------------------------
-static uint8 decodeNextMCU(void) {
+static uint8 decodeNextMCU(pjpeg_decoder_t* decoder) {
   uint8 status;
   uint8 mcuBlock;
 
-  if (gRestartInterval) {
-    if (gRestartsLeft == 0) {
-      status = processRestart();
+  if (decoder->gRestartInterval) {
+    if (decoder->gRestartsLeft == 0) {
+      status = processRestart(decoder);
       if (status) return status;
     }
-    gRestartsLeft--;
+    decoder->gRestartsLeft--;
   }
 
-  for (mcuBlock = 0; mcuBlock < gMaxBlocksPerMCU; mcuBlock++) {
-    uint8 componentID = gMCUOrg[mcuBlock];
-    uint8 compQuant = gCompQuant[componentID];
-    uint8 compDCTab = gCompDCTab[componentID];
+  for (mcuBlock = 0; mcuBlock < decoder->gMaxBlocksPerMCU; mcuBlock++) {
+    uint8 componentID = decoder->gMCUOrg[mcuBlock];
+    uint8 compQuant = decoder->gCompQuant[componentID];
+    uint8 compDCTab = decoder->gCompDCTab[componentID];
     uint8 numExtraBits, compACTab, k;
-    const int16* pQ = compQuant ? gQuant1 : gQuant0;
+    const int16* pQ = compQuant ? decoder->gQuant1 : decoder->gQuant0;
     uint16 r, dc;
 
-    uint8 s = huffDecode(compDCTab ? &gHuffTab1 : &gHuffTab0, compDCTab ? gHuffVal1 : gHuffVal0);
+    uint8 s = huffDecode(decoder, compDCTab ? &decoder->gHuffTab1 : &decoder->gHuffTab0,
+                         compDCTab ? decoder->gHuffVal1 : decoder->gHuffVal0);
 
     r = 0;
     numExtraBits = s & 0xF;
-    if (numExtraBits) r = getBits2(numExtraBits);
+    if (numExtraBits) r = getBits2(decoder, numExtraBits);
     dc = huffExtend(r, s);
 
-    dc = dc + gLastDC[componentID];
-    gLastDC[componentID] = dc;
+    dc = dc + decoder->gLastDC[componentID];
+    decoder->gLastDC[componentID] = dc;
 
-    gCoeffBuf[0] = dc * pQ[0];
+    decoder->gCoeffBuf[0] = dc * pQ[0];
 
-    compACTab = gCompACTab[componentID];
+    compACTab = decoder->gCompACTab[componentID];
 
-    if (gReduce == PJPG_REDUCE_DC_ONLY) {
+    if (decoder->gReduce == PJPG_REDUCE_DC_ONLY) {
       // DC-only reduce mode: parse and discard AC coefficients
       for (k = 1; k < 64; k++) {
-        s = huffDecode(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2);
+        s = huffDecode(decoder, compACTab ? &decoder->gHuffTab3 : &decoder->gHuffTab2,
+                       compACTab ? decoder->gHuffVal3 : decoder->gHuffVal2);
 
         numExtraBits = s & 0xF;
-        if (numExtraBits) getBits2(numExtraBits);
+        if (numExtraBits) getBits2(decoder, numExtraBits);
 
         r = s >> 4;
         s &= 15;
@@ -1942,14 +1874,15 @@ static uint8 decodeNextMCU(void) {
         }
       }
 
-      transformBlockReduce(mcuBlock);
-    } else if ((gReduce == PJPG_GRAYSCALE_ONLY) && (componentID != 0)) {
+      transformBlockReduce(decoder, mcuBlock);
+    } else if ((decoder->gReduce == PJPG_GRAYSCALE_ONLY) && (componentID != 0)) {
       // Grayscale-only mode, chroma block: parse Huffman to advance bitstream, skip IDCT/upsample/convert
       for (k = 1; k < 64; k++) {
-        s = huffDecode(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2);
+        s = huffDecode(decoder, compACTab ? &decoder->gHuffTab3 : &decoder->gHuffTab2,
+                       compACTab ? decoder->gHuffVal3 : decoder->gHuffVal2);
 
         numExtraBits = s & 0xF;
-        if (numExtraBits) getBits2(numExtraBits);
+        if (numExtraBits) getBits2(decoder, numExtraBits);
 
         r = s >> 4;
         s &= 15;
@@ -1974,11 +1907,12 @@ static uint8 decodeNextMCU(void) {
       for (k = 1; k < 64; k++) {
         uint16 extraBits;
 
-        s = huffDecode(compACTab ? &gHuffTab3 : &gHuffTab2, compACTab ? gHuffVal3 : gHuffVal2);
+        s = huffDecode(decoder, compACTab ? &decoder->gHuffTab3 : &decoder->gHuffTab2,
+                       compACTab ? decoder->gHuffVal3 : decoder->gHuffVal2);
 
         extraBits = 0;
         numExtraBits = s & 0xF;
-        if (numExtraBits) extraBits = getBits2(numExtraBits);
+        if (numExtraBits) extraBits = getBits2(decoder, numExtraBits);
 
         r = s >> 4;
         s &= 15;
@@ -1990,19 +1924,19 @@ static uint8 decodeNextMCU(void) {
             if ((k + r) > 63) return PJPG_DECODE_ERROR;
 
             while (r) {
-              gCoeffBuf[ZAG[k++]] = 0;
+              decoder->gCoeffBuf[ZAG[k++]] = 0;
               r--;
             }
           }
 
           ac = huffExtend(extraBits, s);
 
-          gCoeffBuf[ZAG[k]] = ac * pQ[k];
+          decoder->gCoeffBuf[ZAG[k]] = ac * pQ[k];
         } else {
           if (r == 15) {
             if ((k + 16) > 64) return PJPG_DECODE_ERROR;
 
-            for (r = 16; r > 0; r--) gCoeffBuf[ZAG[k++]] = 0;
+            for (r = 16; r > 0; r--) decoder->gCoeffBuf[ZAG[k++]] = 0;
 
             k--;
           } else
@@ -2010,40 +1944,42 @@ static uint8 decodeNextMCU(void) {
         }
       }
 
-      while (k < 64) gCoeffBuf[ZAG[k++]] = 0;
+      while (k < 64) decoder->gCoeffBuf[ZAG[k++]] = 0;
 
-      if (gReduce == PJPG_GRAYSCALE_ONLY)
-        transformBlockGrayscale(mcuBlock);
+      if (decoder->gReduce == PJPG_GRAYSCALE_ONLY)
+        transformBlockGrayscale(decoder, mcuBlock);
       else
-        transformBlock(mcuBlock);
+        transformBlock(decoder, mcuBlock);
     }
   }
 
   return 0;
 }
 //------------------------------------------------------------------------------
-unsigned char pjpeg_decode_mcu(void) {
+unsigned char pjpeg_decode_mcu(pjpeg_decoder_t* decoder) {
   uint8 status;
 
-  if (gCallbackStatus) return gCallbackStatus;
+  if (decoder->gCallbackStatus) return decoder->gCallbackStatus;
 
-  if ((!gNumMCUSRemainingX) && (!gNumMCUSRemainingY)) return PJPG_NO_MORE_BLOCKS;
+  if ((!decoder->gNumMCUSRemainingX) && (!decoder->gNumMCUSRemainingY)) return PJPG_NO_MORE_BLOCKS;
 
-  status = decodeNextMCU();
-  if ((status) || (gCallbackStatus)) return gCallbackStatus ? gCallbackStatus : status;
+  status = decodeNextMCU(decoder);
+  if ((status) || (decoder->gCallbackStatus)) return decoder->gCallbackStatus ? decoder->gCallbackStatus : status;
 
-  gNumMCUSRemainingX--;
-  if (!gNumMCUSRemainingX) {
-    gNumMCUSRemainingY--;
-    if (gNumMCUSRemainingY > 0) gNumMCUSRemainingX = gMaxMCUSPerRow;
+  decoder->gNumMCUSRemainingX--;
+  if (!decoder->gNumMCUSRemainingX) {
+    decoder->gNumMCUSRemainingY--;
+    if (decoder->gNumMCUSRemainingY > 0) decoder->gNumMCUSRemainingX = decoder->gMaxMCUSPerRow;
   }
 
   return 0;
 }
 //------------------------------------------------------------------------------
-unsigned char pjpeg_decode_init(pjpeg_image_info_t* pInfo, pjpeg_need_bytes_callback_t pNeed_bytes_callback,
-                                void* pCallback_data, unsigned char reduce) {
+unsigned char pjpeg_decode_init(pjpeg_decoder_t* decoder, pjpeg_image_info_t* pInfo,
+                                pjpeg_need_bytes_callback_t pNeed_bytes_callback, void* pCallback_data,
+                                unsigned char reduce) {
   uint8 status;
+  memset(decoder, 0, sizeof(*decoder));
 
   pInfo->m_width = 0;
   pInfo->m_height = 0;
@@ -2057,34 +1993,34 @@ unsigned char pjpeg_decode_init(pjpeg_image_info_t* pInfo, pjpeg_need_bytes_call
   pInfo->m_pMCUBufG = (unsigned char*)0;
   pInfo->m_pMCUBufB = (unsigned char*)0;
 
-  g_pNeedBytesCallback = pNeed_bytes_callback;
-  g_pCallback_data = pCallback_data;
-  gCallbackStatus = 0;
-  gReduce = reduce;
+  decoder->g_pNeedBytesCallback = pNeed_bytes_callback;
+  decoder->g_pCallback_data = pCallback_data;
+  decoder->gCallbackStatus = 0;
+  decoder->gReduce = reduce;
 
-  status = init();
-  if ((status) || (gCallbackStatus)) return gCallbackStatus ? gCallbackStatus : status;
+  status = init(decoder);
+  if ((status) || (decoder->gCallbackStatus)) return decoder->gCallbackStatus ? decoder->gCallbackStatus : status;
 
-  status = locateSOFMarker();
-  if ((status) || (gCallbackStatus)) return gCallbackStatus ? gCallbackStatus : status;
+  status = locateSOFMarker(decoder);
+  if ((status) || (decoder->gCallbackStatus)) return decoder->gCallbackStatus ? decoder->gCallbackStatus : status;
 
-  status = initFrame();
-  if ((status) || (gCallbackStatus)) return gCallbackStatus ? gCallbackStatus : status;
+  status = initFrame(decoder);
+  if ((status) || (decoder->gCallbackStatus)) return decoder->gCallbackStatus ? decoder->gCallbackStatus : status;
 
-  status = initScan();
-  if ((status) || (gCallbackStatus)) return gCallbackStatus ? gCallbackStatus : status;
+  status = initScan(decoder);
+  if ((status) || (decoder->gCallbackStatus)) return decoder->gCallbackStatus ? decoder->gCallbackStatus : status;
 
-  pInfo->m_width = gImageXSize;
-  pInfo->m_height = gImageYSize;
-  pInfo->m_comps = gCompsInFrame;
-  pInfo->m_scanType = gScanType;
-  pInfo->m_MCUSPerRow = gMaxMCUSPerRow;
-  pInfo->m_MCUSPerCol = gMaxMCUSPerCol;
-  pInfo->m_MCUWidth = gMaxMCUXSize;
-  pInfo->m_MCUHeight = gMaxMCUYSize;
-  pInfo->m_pMCUBufR = gMCUBufR;
-  pInfo->m_pMCUBufG = gMCUBufG;
-  pInfo->m_pMCUBufB = gMCUBufB;
+  pInfo->m_width = decoder->gImageXSize;
+  pInfo->m_height = decoder->gImageYSize;
+  pInfo->m_comps = decoder->gCompsInFrame;
+  pInfo->m_scanType = decoder->gScanType;
+  pInfo->m_MCUSPerRow = decoder->gMaxMCUSPerRow;
+  pInfo->m_MCUSPerCol = decoder->gMaxMCUSPerCol;
+  pInfo->m_MCUWidth = decoder->gMaxMCUXSize;
+  pInfo->m_MCUHeight = decoder->gMaxMCUYSize;
+  pInfo->m_pMCUBufR = decoder->gMCUBufR;
+  pInfo->m_pMCUBufG = decoder->gMCUBufG;
+  pInfo->m_pMCUBufB = decoder->gMCUBufB;
 
   return 0;
 }

@@ -228,12 +228,7 @@ float sinDegrees(float angle) { return std::sin(angle * 0.01745329252f); }
 
 LunarPhase lunarPhase(const std::tm& time, int8_t utcOffset) {
   constexpr int32_t epochHour = 2444239 * 24;
-  static int32_t cachedUtcHour = -1;
-  static LunarPhase cachedPhase = LunarPhase::New;
   const int32_t utcHour = static_cast<int32_t>(gregorianDay(time) * 24 + time.tm_hour - utcOffset);
-  if (utcHour == cachedUtcHour) return cachedPhase;
-
-  cachedUtcHour = utcHour;
   const float days = static_cast<float>(utcHour - epochHour) / 24.0f + 1.0f / 48.0f;
   const float sunMeanLongitude = normalizeDegrees((360.0f / 365.2422f) * days);
   const float sunMeanAnomaly = normalizeDegrees(sunMeanLongitude + 278.833540f - 282.596403f);
@@ -253,8 +248,7 @@ LunarPhase lunarPhase(const std::tm& time, int8_t utcOffset) {
                        sunLongitude) /
       360.0f;
   const int slot = static_cast<int>(phase * 16.0f + 0.5f) % 16;
-  cachedPhase = slot % 4 == 0 ? static_cast<LunarPhase>(slot / 2) : static_cast<LunarPhase>((slot / 4) * 2 + 1);
-  return cachedPhase;
+  return slot % 4 == 0 ? static_cast<LunarPhase>(slot / 2) : static_cast<LunarPhase>((slot / 4) * 2 + 1);
 }
 
 void drawLunarPhase(const Context& context, const Layout& layout, int centerY, LunarPhase phase) {

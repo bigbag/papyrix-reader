@@ -7,11 +7,13 @@
 #include <LocalsendHttp.h>
 #include <LocalsendService.h>
 #include <Logging.h>
+#include <RuntimeState.h>
 #include <SDCardManager.h>
 #include <SdFat.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
 
+#include <array>
 #include <cstring>
 #include <new>
 
@@ -40,12 +42,10 @@ constexpr unsigned long CLIENT_READ_TIMEOUT_MS = 2500;
 constexpr uint32_t CONNECTION_BUDGET_MS = 120000;
 constexpr uint32_t ANNOUNCE_INTERVAL_MS = 3000;
 constexpr int ANNOUNCE_COUNT = 3;
-// 224.0.0.167 is the LocalSend default multicast group.
-const IPAddress MULTICAST_GROUP(224, 0, 0, 167);
 
 enum class Screen : uint8_t { Connecting, Receiving, Failed };
 
-static struct {
+struct State {
   Screen screen = Screen::Connecting;
   bool needsRender = true;
   bool serverStarted = false;
@@ -58,13 +58,15 @@ static struct {
   char lastFileName[129] = {0};
   uint32_t lastAnnounceMs = 0;
   int announcesLeft = 0;
-} state;
+  const IPAddress multicastGroup{224, 0, 0, 167};
+  WiFiUDP udp;
+  LocalsendService service;
+};
+RuntimeState<State> state;
 
 Core* s_core = nullptr;
 std::unique_ptr<hal::WifiSession> wifiSession;
 std::unique_ptr<WiFiServer> server;
-WiFiUDP udp;
-LocalsendService service;
 uint32_t rngSource() { return esp_random(); }
 
 // Minimal request-scoped reader over WiFiClient. It pumps input while it
@@ -279,25 +281,25 @@ void sendEmpty(LineReader& io, int code) {
 
 void sendAnnounce(bool announce) {
   char body[384];
-  const size_t n = service.buildAnnounce(body, sizeof(body), announce);
+  const size_t n = state->service.buildAnnounce(body, sizeof(body), announce);
   if (n == 0) return;
-  udp.beginPacket(MULTICAST_GROUP, LOCALSEND_PORT);
-  udp.write(reinterpret_cast<const uint8_t*>(body), n);
-  udp.endPacket();
+  state->udp.beginPacket(state->multicastGroup, LOCALSEND_PORT);
+  state->udp.write(reinterpret_cast<const uint8_t*>(body), n);
+  state->udp.endPacket();
   LOG_INF(TAG, "LocalSend announce(%d) sent", announce ? 1 : 0);
 }
 
 // Answers a sender's multicast announce with our own announce:false reply.
 void pollDiscovery() {
-  const int len = udp.parsePacket();
+  const int len = state->udp.parsePacket();
   if (len <= 0) return;
   char packet[384];
-  const int n = udp.read(packet, sizeof(packet) - 1);
+  const int n = state->udp.read(packet, sizeof(packet) - 1);
   if (n <= 0) return;
   packet[n] = 0;
   if (strstr(packet, "\"announce\":true") == nullptr) return;
-  if (strstr(packet, state.fingerprint) != nullptr) return;  // our own echo
-  LOG_INF(TAG, "LocalSend announce from %s", udp.remoteIP().toString().c_str());
+  if (strstr(packet, state->fingerprint) != nullptr) return;  // our own echo
+  LOG_INF(TAG, "LocalSend announce from %s", state->udp.remoteIP().toString().c_str());
   sendAnnounce(false);
 }
 
@@ -310,7 +312,7 @@ void handleRegister(LineReader& io, uint64_t contentLength) {
   }
   if (!io.readBodyTo(scratch, sizeof(scratch), contentLength, nullptr, nullptr)) return;
   char info[384];
-  const size_t n = service.buildInfo(info, sizeof(info));
+  const size_t n = state->service.buildInfo(info, sizeof(info));
   if (n == 0) {
     sendEmpty(io, 500);
     return;
@@ -355,7 +357,7 @@ void handlePrepareUpload(LineReader& io, uint64_t contentLength, const char* cli
     count++;
   }
 
-  const LocalsendPrepareStatus status = service.prepareUpload(incoming, count, nowMs(), clientIp);
+  const LocalsendPrepareStatus status = state->service.prepareUpload(incoming, count, nowMs(), clientIp);
   switch (status) {
     case LocalsendPrepareStatus::NoFiles:
       sendEmpty(io, 204);
@@ -370,9 +372,9 @@ void handlePrepareUpload(LineReader& io, uint64_t contentLength, const char* cli
       break;
   }
   char resp[3 * 1024];
-  const size_t n = service.buildPrepareResponse(resp, sizeof(resp));
+  const size_t n = state->service.buildPrepareResponse(resp, sizeof(resp));
   if (n == 0) {
-    service.endSession();
+    state->service.endSession();
     sendEmpty(io, 500);
     return;
   }
@@ -387,7 +389,7 @@ void handleUpload(LineReader& io, const char* target, uint64_t contentLength, bo
     sendEmpty(io, 400);
     return;
   }
-  const LocalsendFileEntry* entry = service.validateUpload(sid, fileId, token, nowMs(), clientIp);
+  const LocalsendFileEntry* entry = state->service.validateUpload(sid, fileId, token, nowMs(), clientIp);
   if (!entry) {
     sendEmpty(io, 403);
     return;
@@ -413,15 +415,22 @@ void handleUpload(LineReader& io, const char* target, uint64_t contentLength, bo
     if (!SdMan.exists(full)) break;
   }
 
+  RuntimeState<std::array<uint8_t, 4096>> buffer;
+  if (entry->size > 0 && !buffer.create()) {
+    sendEmpty(io, 500);
+    return;
+  }
   FsFile out = SdMan.open(full, O_WRONLY | O_CREAT | O_TRUNC);
   if (!out) {
     sendEmpty(io, 500);
     return;
   }
-  static uint8_t buf[4096];
+  uint8_t emptyBuffer[32];
+  uint8_t* const buf = buffer ? buffer->data() : emptyBuffer;
+  const size_t bufLen = buffer ? buffer->size() : sizeof(emptyBuffer);
   uint64_t written = 0;
-  const bool ok = chunked ? io.readChunkedBodyTo(&out, entry->size, buf, sizeof(buf), &written)
-                          : io.readBodyTo(buf, sizeof(buf), contentLength, &out, &written);
+  const bool ok = chunked ? io.readChunkedBodyTo(&out, entry->size, buf, bufLen, &written)
+                          : io.readBodyTo(buf, bufLen, contentLength, &out, &written);
   const bool synced = ok && written == entry->size && out.sync();
   out.close();
   if (!synced) {
@@ -429,11 +438,11 @@ void handleUpload(LineReader& io, const char* target, uint64_t contentLength, bo
     SdMan.remove(full);  // a partial file is not a received file: drop it
     return;
   }
-  service.markReceived(entry->id, nowMs());
-  state.filesReceived++;
-  strncpy(state.lastFileName, relName, sizeof(state.lastFileName) - 1);
-  state.lastFileName[sizeof(state.lastFileName) - 1] = 0;
-  state.needsRender = true;
+  state->service.markReceived(entry->id, nowMs());
+  state->filesReceived++;
+  strncpy(state->lastFileName, relName, sizeof(state->lastFileName) - 1);
+  state->lastFileName[sizeof(state->lastFileName) - 1] = 0;
+  state->needsRender = true;
   sendEmpty(io, 200);
   LOG_INF(TAG, "LocalSend received %s (%llu bytes)", relName, static_cast<unsigned long long>(written));
 }
@@ -487,13 +496,13 @@ void serveClient(WiFiClient& client, LineReader& io) {
       break;
     case LocalsendRoute::Cancel: {
       char sid[17];
-      if (queryParam(target, "sessionId", sid, sizeof(sid))) service.cancel(sid, clientIp);
+      if (queryParam(target, "sessionId", sid, sizeof(sid))) state->service.cancel(sid, clientIp);
       sendEmpty(io, 200);
       break;
     }
     case LocalsendRoute::Info: {
       char info[384];
-      const size_t n = service.buildInfo(info, sizeof(info));
+      const size_t n = state->service.buildInfo(info, sizeof(info));
       if (n == 0) {
         sendEmpty(io, 500);
         return;
@@ -511,52 +520,52 @@ void startServices() {
   // The fingerprint identifies this device; derive it from the MAC so a
   // sender remembers us between sessions.
   const uint64_t mac = ESP.getEfuseMac();
-  snprintf(state.fingerprint, sizeof(state.fingerprint), "%04x%08x", static_cast<unsigned>(mac >> 32),
+  snprintf(state->fingerprint, sizeof(state->fingerprint), "%04x%08x", static_cast<unsigned>(mac >> 32),
            static_cast<unsigned>(mac & 0xFFFFFFFF));
-  service.begin(DEVICE_ALIAS, state.fingerprint, LOCALSEND_PORT, &rngSource);
+  state->service.begin(DEVICE_ALIAS, state->fingerprint, LOCALSEND_PORT, &rngSource);
 
   server.reset(new (std::nothrow) WiFiServer(LOCALSEND_PORT));
   if (!server) {
     LOG_ERR(TAG, "OOM allocating LocalSend server");
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return;
   }
   server->begin();
   if (!*server) {
     LOG_ERR(TAG, "LocalSend listener failed to start");
     server.reset();
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return;
   }
   server->setNoDelay(true);
 
-  if (state.apMode) {
-    s_core->wifi.getAPIP(state.ip, sizeof(state.ip));
+  if (state->apMode) {
+    s_core->wifi.getAPIP(state->ip, sizeof(state->ip));
   } else {
-    s_core->wifi.getIpAddress(state.ip, sizeof(state.ip));
+    s_core->wifi.getIpAddress(state->ip, sizeof(state->ip));
   }
 
   SdMan.mkdir(RECEIVE_DIR);
 
   // Multicast discovery: announce on start, then listen for senders.
-  if (!udp.beginMulticast(MULTICAST_GROUP, LOCALSEND_PORT)) {
+  if (!state->udp.beginMulticast(state->multicastGroup, LOCALSEND_PORT)) {
     LOG_ERR(TAG, "LocalSend multicast join failed");
     server->end();
     server.reset();
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return;
   }
   sendAnnounce(true);
-  state.announcesLeft = ANNOUNCE_COUNT - 1;
-  state.lastAnnounceMs = millis();
+  state->announcesLeft = ANNOUNCE_COUNT - 1;
+  state->lastAnnounceMs = millis();
 
-  state.serverStarted = true;
-  state.screen = Screen::Receiving;
-  state.needsRender = true;
-  LOG_INF(TAG, "LocalSend receiver at %s, free heap: %d", state.ip, static_cast<int>(ESP.getFreeHeap()));
+  state->serverStarted = true;
+  state->screen = Screen::Receiving;
+  state->needsRender = true;
+  LOG_INF(TAG, "LocalSend receiver at %s, free heap: %d", state->ip, static_cast<int>(ESP.getFreeHeap()));
 }
 
 // Clock-app pattern: silently try stored credentials; if none work, hand off
@@ -578,9 +587,9 @@ void connectAndServe() {
   for (int i = 0; i < count; i++) {
     LOG_INF(TAG, "Trying WiFi: %s", creds[i].ssid);
     if (s_core->wifi.connect(creds[i].ssid, creds[i].password, 15000, nullptr).ok()) {
-      strncpy(state.ssid, creds[i].ssid, sizeof(state.ssid) - 1);
-      state.ssid[sizeof(state.ssid) - 1] = '\0';
-      if (!WIFI_STORE.promoteCredential(state.ssid)) LOG_ERR(TAG, "Could not save WiFi priority");
+      strncpy(state->ssid, creds[i].ssid, sizeof(state->ssid) - 1);
+      state->ssid[sizeof(state->ssid) - 1] = '\0';
+      if (!WIFI_STORE.promoteCredential(state->ssid)) LOG_ERR(TAG, "Could not save WiFi priority");
       startServices();
       return;
     }
@@ -593,50 +602,55 @@ void connectAndServe() {
 
 }  // namespace
 
-void enter(Core& core) {
+bool enter(Core& core) {
   LOG_INF(TAG, "LocalSend app enter, free heap: %d", static_cast<int>(ESP.getFreeHeap()));
+  state.reset();
+  if (!state.create()) {
+    core.wifi.shutdown();
+    return false;
+  }
   s_core = &core;
-  state = {};
   wifiSession.reset(new (std::nothrow) hal::WifiSession(core.wifi, core.cpu));
   if (!wifiSession) {
     core.wifi.shutdown();  // the relaunch left the radio on
-    state.screen = Screen::Failed;
-    state.needsRender = true;
-    return;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
+    return true;
   }
-  state.apMode = core.wifi.isAPMode();
+  state->apMode = core.wifi.isAPMode();
 
   if (core.wifi.isConnected() || core.wifi.isAPMode()) {
     startServices();
-    return;
+    return true;
   }
   connectAndServe();
+  return true;
 }
 
 bool update(Core& core) {
   // WifiRadio::isConnected() caches the ownership flag; WiFi.status()
   // observes the live station link.
-  const bool linkUp = state.apMode || (core.wifi.isConnected() && WiFi.status() == WL_CONNECTED);
-  if (state.serverStarted && !linkUp) {
+  const bool linkUp = state->apMode || (core.wifi.isConnected() && WiFi.status() == WL_CONNECTED);
+  if (state->serverStarted && !linkUp) {
     LOG_ERR(TAG, "WiFi connection lost");
     if (server) server->end();
-    udp.stop();
+    state->udp.stop();
     server.reset();
     wifiSession.reset();  // shuts the radio down and frees the WiFi heap
-    state.serverStarted = false;
-    state.wifiLost = true;
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->serverStarted = false;
+    state->wifiLost = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return true;
   }
-  if (state.serverStarted) {
+  if (state->serverStarted) {
     pollDiscovery();
     // Repeat the announce a few times so a sender that opened after us still
     // sees the device.
-    if (state.announcesLeft > 0 && millis() - state.lastAnnounceMs >= ANNOUNCE_INTERVAL_MS) {
+    if (state->announcesLeft > 0 && millis() - state->lastAnnounceMs >= ANNOUNCE_INTERVAL_MS) {
       sendAnnounce(true);
-      state.announcesLeft--;
-      state.lastAnnounceMs = millis();
+      state->announcesLeft--;
+      state->lastAnnounceMs = millis();
     }
     // Official senders upload two files in parallel; the second connection
     // waits in the TCP backlog until this one ends. This is safe: the
@@ -662,11 +676,11 @@ bool update(Core& core) {
       }
     }
   }
-  return state.needsRender;
+  return state->needsRender;
 }
 
 static void onButton(Core& core, Button btn) {
-  if (state.screen != Screen::Receiving || btn != Button::Right) return;
+  if (state->screen != Screen::Receiving || btn != Button::Right) return;
   // Open the receive directory in the file manager. Back stops the app.
   strncpy(core.pendingDirectory, RECEIVE_DIR, sizeof(core.pendingDirectory) - 1);
   core.events.push(Event::buttonPress(Button::Back));
@@ -677,17 +691,17 @@ miniapps::Action handleEvent(Core& core, const Event& event, bool menuOpen) {
 }
 
 miniapps::Frame render(Core& core, bool) {
-  state.needsRender = false;
+  state->needsRender = false;
   renderer.clearScreen(THEME.backgroundColor);
   const bool ink = THEME.primaryTextBlack;
-  if (state.screen == Screen::Connecting) {
+  if (state->screen == Screen::Connecting) {
     renderer.drawCenteredText(THEME.uiFontId, renderer.getScreenHeight() / 2, "Connecting...", ink);
     renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
     return {};
   }
-  if (state.screen == Screen::Failed) {
+  if (state->screen == Screen::Failed) {
     renderer.drawCenteredText(THEME.uiFontId, renderer.getScreenHeight() / 2,
-                              state.wifiLost ? "WiFi connection lost" : "LocalSend start failed", ink);
+                              state->wifiLost ? "WiFi connection lost" : "LocalSend start failed", ink);
     ui::ButtonBar buttons("Back", "", "", "");
     ui::buttonBar(renderer, THEME, buttons);
     renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
@@ -698,10 +712,10 @@ miniapps::Frame render(Core& core, bool) {
   const int lineH = renderer.getLineHeight(THEME.uiFontId);
   int y = THEME.screenMarginTop + renderer.getLineHeight(THEME.readerFontId) + 16;
   char line[96];
-  snprintf(line, sizeof(line), "WiFi: %s", state.apMode ? "PapyriX" : (state.ssid[0] ? state.ssid : "connected"));
+  snprintf(line, sizeof(line), "WiFi: %s", state->apMode ? "PapyriX" : (state->ssid[0] ? state->ssid : "connected"));
   ui::text(renderer, THEME, y, line);
   y += lineH + 6;
-  snprintf(line, sizeof(line), "IP: %s", state.ip);
+  snprintf(line, sizeof(line), "IP: %s", state->ip);
   ui::text(renderer, THEME, y, line);
   y += lineH + 6;
   snprintf(line, sizeof(line), "Device: %s", DEVICE_ALIAS);
@@ -710,12 +724,12 @@ miniapps::Frame render(Core& core, bool) {
   ui::text(renderer, THEME, y, "Protocol: LocalSend");
   y += lineH + 16;
 
-  snprintf(line, sizeof(line), "%lu file(s) received to %s", static_cast<unsigned long>(state.filesReceived),
+  snprintf(line, sizeof(line), "%lu file(s) received to %s", static_cast<unsigned long>(state->filesReceived),
            RECEIVE_DIR);
   ui::text(renderer, THEME, y, line);
   y += lineH + 6;
-  if (state.lastFileName[0]) {
-    y += ui::textWrapped(renderer, THEME, y, state.lastFileName, 2) * lineH + 6;
+  if (state->lastFileName[0]) {
+    y += ui::textWrapped(renderer, THEME, y, state->lastFileName, 2) * lineH + 6;
   }
   renderer.drawText(THEME.uiFontId, THEME.screenMarginSide + THEME.itemPaddingX, y, "Waiting for files...", ink,
                     EpdFontFamily::ITALIC);
@@ -734,11 +748,12 @@ miniapps::Frame render(Core& core, bool) {
 
 void exit(Core& core) {
   LOG_INF(TAG, "LocalSend app exit");
-  if (state.serverStarted && server) server->end();
-  udp.stop();
+  if (!state) return;
+  if (state->serverStarted && server) server->end();
+  state->udp.stop();
   server.reset();
-  state.serverStarted = false;
   wifiSession.reset();  // shuts the radio down and frees the WiFi heap
+  state.reset();
   s_core = nullptr;
 }
 

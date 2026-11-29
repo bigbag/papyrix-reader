@@ -5,9 +5,9 @@
 #include <MurphyM4Batch.h>
 #include <SDCardManager.h>
 #include <SPI.h>
+#include <esp_heap_caps.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -347,6 +347,6 @@ int main() {
   testSetDigitalWriteHook(nullptr);
   testSetDigitalReadHook(nullptr);
   testUseRealtimeMillis();
-  std::free(display.getFrameBuffer());
+  heap_caps_free(display.getFrameBuffer());
   return runner.allPassed() ? 0 : 1;
 }

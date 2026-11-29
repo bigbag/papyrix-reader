@@ -106,6 +106,26 @@ void retryAndDiscardRequireAPendingExit() {
   host.handleEvent(session, Action::DiscardExit);
   assert(host.active() && session.score == 64 && session.savedScore == 0);
 }
+
+void failedStartReleasesResourcesAndLeavesTheHostIdle() {
+  Session session;
+  TestHost host;
+  auto failing = app;
+  failing.enter = [](Session& value) {
+    value.score = 128;
+    return false;
+  };
+  assert(!host.start(session, failing));
+  assert(!host.active() && !host.needsRender() && !host.keepAwake());
+  assert(session.score == 0);
+  host.handleEvent(session, Action::Exit);
+  host.update(session);
+  host.render(session);
+  assert(session.savedScore == 0);
+  assert(host.start(session, app));
+  assert(host.active() == &app);
+  host.stop(session);
+}
 }  // namespace
 
 int main() {
@@ -115,5 +135,6 @@ int main() {
   settingsFailureKeepsTheMenuEditable();
   menuSuspendsAppUpdatesButNotElapsedTime();
   retryAndDiscardRequireAPendingExit();
+  failedStartReleasesResourcesAndLeavesTheHostIdle();
   std::puts("MiniAppHostTest: exit and menu transitions pass");
 }

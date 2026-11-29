@@ -180,6 +180,7 @@ test-tools: ## Host-tool tests (packaging, HTML, clock simulators)
 	@python3 test/scripts/test_clock_boot.py
 	@python3 test/scripts/test_clock_faces.py
 	@python3 test/scripts/test_clock_display.py
+	@python3 test/scripts/test_localsend_upload.py
 	@python3 test/scripts/test_home_usb_repaint.py
 	@python3 test/scripts/test_package_firmware.py
 	@python3 test/scripts/test_build_html.py

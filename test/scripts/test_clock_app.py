@@ -45,6 +45,8 @@ HARNESS = r'''
 #include <states/State.h>
 #include <MiniApps.h>
 #include <CheckedFile.h>
+#include <RuntimeState.h>
+#include <apps/PomodoroTimer.h>
 using papyrix::Button;
 using papyrix::Event;
 using papyrix::EventType;
@@ -53,6 +55,13 @@ using papyrix::StateTransition;
 #define LOG_INF(...)
 #define LOG_ERR(...)
 #define LOG_DBG(...)
+void* watchedAllocation = nullptr;
+bool watchedFreed = false;
+void operator delete(void* ptr) noexcept {
+  if (ptr && ptr == watchedAllocation) watchedFreed = true;
+  std::free(ptr);
+}
+void operator delete(void* ptr, std::size_t) noexcept { ::operator delete(ptr); }
 uint32_t nowMs = 0;
 uint32_t millis() { return nowMs; }
 std::string settingsFile;
@@ -67,40 +76,97 @@ extern "C" std::time_t time(std::time_t* out) noexcept {
   return value;
 }
 void deliverNtpPacket(std::time_t epoch) { if (sntpActive) systemEpoch = epoch; }
-bool sntpStopQueued = false;
+const char* sntpServers[3] = {};
+int stopBarriers = 0;
+std::vector<std::string> stoppedServers;
+int barrierFailures = 0;
+constexpr int ERR_OK = 0;
 constexpr int SNTP_SYNC_STATUS_COMPLETED = 1;
 int esp_sntp_get_sync_status() { return (sntpActive && ntpSynced) ? SNTP_SYNC_STATUS_COMPLETED : 0; }
-void esp_sntp_stop() { sntpStopQueued = true; }
-// esp_sntp_stop queues an lwIP callback; delay runs queued callbacks.
+void sntp_stop() {
+  assert(sntpActive);
+  assert(sntpServers[0] && *sntpServers[0]);
+  stoppedServers.clear();
+  for (const char* server : sntpServers) stoppedServers.emplace_back(server ? server : "");
+  sntpActive = false;
+}
+void sntp_setservername(int index, const char* server) { sntpServers[index] = server; }
+int tcpip_callback_wait(void (*callback)(void*), void* context) {
+  ++stopBarriers;
+  if (barrierFailures > 0) {
+    --barrierFailures;
+    return -1;
+  }
+  callback(context);
+  return ERR_OK;
+}
 void delay(int ms) {
   nowMs += static_cast<uint32_t>(ms);
-  if (sntpStopQueued) {
-    sntpStopQueued = false;
-    sntpActive = false;
-  }
 }
-void configTime(long, int, const char*, const char*, const char*) {
+void configTime(long, int, const char* first, const char* second, const char* third) {
   ++syncs;
+  sntpServers[0] = first;
+  sntpServers[1] = second;
+  sntpServers[2] = third;
   sntpActive = true;
   setenv("TZ", "UTC0", 1);
   tzset();
 }
 bool failSettingsWrite = false;
+bool shortSettingsRead = false;
+bool failSettingsSync = false, failSettingsClose = false;
+const char* failSettingsPath = nullptr;
+bool failSettingsRemove = false;
+bool failSettingsOpen = false, failSettingsRead = false, failSettingsExists = false;
+bool falseSettingsExists = false;
+size_t settingsWriteLimit = SIZE_MAX;
+int updateOpens = 0, destructiveOps = 0;
+const char* cutSettingsPath = nullptr;
+struct SettingsPowerCut {};
+constexpr int O_RDONLY = 0;
 struct FsFile {
   std::string* data = nullptr;
+  std::string path;
+  std::map<std::string, std::string>* files = nullptr;
+  bool directory = false;
+  uint8_t readError = 0;
+  bool failureApplies() const { return !failSettingsPath || path == failSettingsPath; }
+  bool isDirectory() const { return directory; }
+  uint8_t getError() const { return readError; }
+  bool open(FsFile* parent, const char* name, int) {
+    path = (parent->path == "/" ? "" : parent->path) + "/" + name;
+    files = parent->files;
+    if ((failSettingsExists || falseSettingsExists || failSettingsOpen) && failureApplies()) {
+      parent->readError = 1;
+      return false;
+    }
+    directory = path == "/.papyrix" || path == "/.papyrix/apps";
+    if (directory) return true;
+    const auto found = files->find(path);
+    if (found == files->end()) return false;
+    data = &found->second;
+    return true;
+  }
   size_t fileSize() const { return data->size(); }
   int read(uint8_t* out, size_t length) {
-    const size_t count = std::min(length, data->size());
+    if (failSettingsRead && failureApplies()) return -1;
+    const size_t count = std::min(length, data->size()) -
+                         (shortSettingsRead && failureApplies() && length ? 1 : 0);
     std::memcpy(out, data->data(), count);
     return static_cast<int>(count);
   }
   size_t write(const uint8_t* out, size_t length) {
-    if (failSettingsWrite) return 0;
-    data->assign(reinterpret_cast<const char*>(out), length);
-    return length;
+    const size_t count = failSettingsWrite && failureApplies() ? 0 :
+                         (failureApplies() ? std::min(length, settingsWriteLimit) : length);
+    if (data->size() < count) data->resize(count);
+    data->replace(0, count, reinterpret_cast<const char*>(out), count);
+    return count;
   }
-  bool sync() { return true; }
-  bool close() { return true; }
+  bool sync() { return !(failSettingsSync && failureApplies()); }
+  bool close() {
+    if (cutSettingsPath && path == cutSettingsPath) throw SettingsPowerCut{};
+    return !(failSettingsClose && failureApplies());
+  }
 };
 struct Settings { static constexpr uint8_t FrontLRBC = 1; };
 enum class SyncMode { None, NtpSync, FileTransfer, CalibreWireless, WifiSetup, PrinterSetup, LocalsendSetup };
@@ -217,24 +283,55 @@ struct Core {
   struct Storage {
     std::map<std::string, std::string> files;
     static bool final(const char* path) { return std::strcmp(path, "/.papyrix/apps/clock.txt") == 0; }
-    Result exists(const char* path) { return {final(path) ? settingsExists : files.count(path) != 0, true}; }
+    Result exists(const char* path) {
+      if (failSettingsExists && (!failSettingsPath || !std::strcmp(path, failSettingsPath))) return {0, false};
+      if (falseSettingsExists && (!failSettingsPath || !std::strcmp(path, failSettingsPath))) return {0, true};
+      return {final(path) ? settingsExists : files.count(path) != 0, true};
+    }
     Result mkdir(const char*) { return {}; }
+    Result readToBuffer(const char* path, char* out, size_t capacity) {
+      if (!exists(path).value) return {0, false};
+      const auto& data = files.at(path);
+      const size_t length = std::min(capacity, data.size());
+      std::memcpy(out, data.data(), length);
+      return {length, true};
+    }
+    Result openDir(const char* path, FsFile& file) {
+      file.files = &files;
+      file.path = path;
+      file.directory = true;
+      return {};
+    }
     Result openRead(const char* path, FsFile& file) {
+      if (failSettingsOpen && (!failSettingsPath || !std::strcmp(path, failSettingsPath))) return {0, false};
       if (!exists(path).value) return {0, false};
       file.data = final(path) ? &settingsFile : &files.at(path);
+      file.path = path;
       return {};
     }
     Result openWrite(const char* path, FsFile& file) {
+      if (std::strstr(path, "image-viewer")) ++destructiveOps;
       files[path].clear();
       file.data = &files.at(path);
+      file.path = path;
+      return {};
+    }
+    Result openUpdate(const char* path, FsFile& file) {
+      ++updateOpens;
+      if (failSettingsOpen && (!failSettingsPath || !std::strcmp(path, failSettingsPath))) return {0, false};
+      file.data = &files[path];
+      file.path = path;
       return {};
     }
     Result remove(const char* path) {
+      if (std::strstr(path, "image-viewer")) ++destructiveOps;
+      if (failSettingsRemove && (!failSettingsPath || !std::strcmp(path, failSettingsPath))) return {0, false};
       if (final(path)) settingsExists = false;
       else files.erase(path);
       return {};
     }
     Result rename(const char* from, const char* to) {
+      if (std::strstr(from, "image-viewer") || std::strstr(to, "image-viewer")) ++destructiveOps;
       if (!exists(from).value || exists(to).value) return {0, false};
       const auto contents = final(from) ? settingsFile : files.at(from);
       if (final(to)) { settingsFile = contents; settingsExists = true; ++writes; }
@@ -476,6 +573,25 @@ static void renderMenu(Core&);
 StandbyResult enterStandby(Core&) { return StandbyResult::TimeRequired; }
 const char* standbyErrorMessage(StandbyResult) { return "Clock error"; }
 }
+namespace pomodoro = papyrix::pomodoro;
+namespace pomodoro_app {
+@POMODORO_STATE@
+void loadSettings(Core&) {}
+void saveSettings(Core&) {}
+@POMODORO_ENTER@
+@POMODORO_EXIT@
+}
+namespace imageviewer_app {
+@IMAGE_CONSTANTS@
+static constexpr uint32_t SLIDESHOW_INTERVALS[] = {0, 30000, 60000, 300000};
+static constexpr int SLIDESHOW_COUNT = 4;
+@IMAGE_STATE@
+@IMAGE_PERSISTENCE@
+@IMAGE_MENU@
+void scanImages() { state->files.emplace_back(256, 'x'); }
+@IMAGE_ENTER@
+@IMAGE_EXIT@
+}
 const miniapps::App<Core, Event> APPS[] = {
     {"Clock", clock_app::enter, clock_app::update, clock_app::handleEvent, clock_app::render,
      clock_app::exit, clock_app::prepareExit},
@@ -487,6 +603,7 @@ class AppLauncherState {
   Renderer& renderer_ = renderer;
   miniapps::Host<Core, Event> app_;
   bool goNetwork_ = false;
+  bool launchFailed_ = false;
   ui::AppMenuView menuView_;
   explicit AppLauncherState(bool open = true) {
     menuView_.selected = ui::AppMenuView::EXTRA_COUNT;
@@ -533,13 +650,310 @@ int main(int argc, char** argv) {
   Core core;
   harnessCore = &core;
   using namespace clock_app;
-  state.nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state.ntpSyncSetting]);
+  assert(state.create());
+  state->nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[state->ntpSyncSetting]);
   const std::string scenario = argv[1];
+  if (scenario == "sync-hostnames") {
+    core.wifi.connected_ = true;
+    core.wifi.initialized_ = true;
+    std::strcpy(state->ntpServers, " first.example, second.example , third.example ");
+    barrierFailures = 1;
+    assert(synchronize(core, *state, false) == SyncResult::Success);
+    assert((stoppedServers == std::vector<std::string>{"first.example", "second.example", "third.example"}));
+    assert(stopBarriers == 2 && !sntpActive);
+    for (const char* server : sntpServers) assert(server == nullptr);
+    return 0;
+  }
+  if (scenario == "utility-lifecycle") {
+    heapAvailable = 0;
+    assert(!pomodoro_app::enter(core));
+    pomodoro_app::exit(core);
+    assert(!imageviewer_app::enter(core));
+    imageviewer_app::exit(core);
+    heapAvailable = SIZE_MAX;
+    assert(pomodoro_app::enter(core));
+    pomodoro_app::state->timer.remainingMs = 42;
+    pomodoro_app::exit(core);
+    assert(!pomodoro_app::state);
+    assert(pomodoro_app::enter(core));
+    assert(pomodoro_app::state->timer.remainingMs == pomodoro::kFocusMs);
+    pomodoro_app::exit(core);
+    assert(imageviewer_app::enter(core));
+    watchedAllocation = imageviewer_app::state->files.data();
+    watchedHeapAllocation = imageviewer_app::state.get();
+    imageviewer_app::exit(core);
+    assert(!imageviewer_app::state && watchedFreed && watchedHeapFreed);
+    watchedAllocation = nullptr;
+    watchedHeapAllocation = nullptr;
+    assert(imageviewer_app::enter(core));
+    assert(imageviewer_app::state->files.size() == 1);
+    imageviewer_app::exit(core);
+    return 0;
+  }
+  if (scenario == "clock-entry-failure") {
+    state.reset();
+    miniapps::Host<Core, Event> host;
+    core.wifi.connected_ = core.wifi.initialized_ = true;
+    heapAvailable = 0;
+    assert(!host.start(core, APPS[APP_CLOCK]));
+    assert(!host.active() && !state && !core.wifi.isInitialized());
+    heapAvailable = SIZE_MAX;
+    settingsExists = true;
+    settingsFile = "utcOffset=5\nface=7\n";
+    const auto original = settingsFile;
+    core.wifi.connected_ = core.wifi.initialized_ = true;
+    shortSettingsRead = true;
+    assert(!host.start(core, APPS[APP_CLOCK]));
+    assert(!host.active() && !state && !core.wifi.isInitialized());
+    assert(settingsFile == original);
+    shortSettingsRead = false;
+    assert(host.start(core, APPS[APP_CLOCK]));
+    assert(state->utcOffset == 5 && state->face == clock_faces::Face::DayNight);
+    host.stop(core);
+    assert(settingsFile == original);
+    return 0;
+  }
+  if (scenario == "launcher-entry-errors") {
+    state.reset();
+    for (int failure = 0; failure < 3; ++failure) {
+      AppLauncherState app(false);
+      core.buf.text[0] = '\0';
+      if (failure == 0) {
+        heapAvailable = 0;
+        app.launchApp(core, APP_CLOCK);
+      } else if (failure == 1) {
+        heapAvailable = SIZE_MAX;
+        settingsExists = true;
+        settingsFile = "utcOffset=5\n";
+        shortSettingsRead = true;
+        app.launchApp(core, APP_CLOCK);
+      } else {
+        shortSettingsRead = false;
+        heapAvailable = 0;
+        ResumeRecord record;
+        app.resumeClock(core, record);
+      }
+      auto transition = app.update(core);
+      assert(transition.next == StateId::Error && core.buf.text[0] && !app.app_.active());
+      shortSettingsRead = false;
+      heapAvailable = SIZE_MAX;
+    }
+    return 0;
+  }
+  if (scenario == "image-persistence") {
+    using namespace imageviewer_app;
+    const auto reopen = [&] {
+      imageviewer_app::exit(core);
+      assert(imageviewer_app::enter(core));
+    };
+    const auto change = [&] { imageviewer_app::onMenuButton(core, Button::Right); };
+    core.storage.files[SETTINGS_PATH] = "slideshowInterval=2\n";
+    core.storage.files[SETTINGS_BACKUP_PATH] = "slideshowInterval=1\n";
+    assert(imageviewer_app::enter(core));
+    assert(imageviewer_app::state->slideshowSetting == 1);
+    change();
+    assert(imageviewer_app::state->slideshowSetting == 2 && !imageviewer_app::state->saveFailed);
+    assert(core.storage.files.at(SETTINGS_PATH) == "slideshowInterval=2\n");
+    assert(core.storage.files.at(SETTINGS_BACKUP_PATH) == "slideshowInterval=1\n");
+    const auto first = core.storage.files.at(SETTINGS_RECORDS[0]);
+    reopen();
+    assert(imageviewer_app::state->slideshowSetting == 2);
+    change();
+    assert(imageviewer_app::state->slideshowSetting == 3);
+    assert(core.storage.files.at(SETTINGS_RECORDS[0]) == first);
+    reopen();
+    assert(imageviewer_app::state->slideshowSetting == 3);
+    core.storage.files[SETTINGS_RECORDS[0]][9] ^= 1;
+    reopen();
+    assert(imageviewer_app::state->slideshowSetting == 3);
+    core.storage.files[SETTINGS_RECORDS[0]].append("extra");
+    reopen();
+    change();
+    assert(imageviewer_app::state->saveFailed && imageviewer_app::state->slideshowSetting == 3);
+    assert(destructiveOps == 0);
+    imageviewer_app::exit(core);
+    return 0;
+  }
+  if (scenario == "image-write-errors") {
+    using namespace imageviewer_app;
+    for (int existing = 0; existing < 2; ++existing) {
+      for (int failure = 0; failure < 5; ++failure) {
+        core.storage.files.clear();
+        core.storage.files[SETTINGS_PATH] = "slideshowInterval=1\n";
+        assert(imageviewer_app::enter(core));
+        if (existing) {
+          imageviewer_app::onMenuButton(core, Button::Right);
+          assert(imageviewer_app::state->slideshowSetting == 2);
+          imageviewer_app::onMenuButton(core, Button::Right);
+          assert(imageviewer_app::state->slideshowSetting == 3);
+        }
+        const int previous = imageviewer_app::state->slideshowSetting;
+        const int active = imageviewer_app::state->activeSlot;
+        const std::string saved = active < 0 ? "" : core.storage.files.at(SETTINGS_RECORDS[active]);
+        failSettingsPath = SETTINGS_RECORDS[active == 0 ? 1 : 0];
+        if (failure == 0) failSettingsOpen = true;
+        if (failure == 1) failSettingsWrite = true;
+        if (failure == 2) settingsWriteLimit = 5;
+        if (failure == 3) failSettingsSync = true;
+        if (failure == 4) failSettingsClose = true;
+        imageviewer_app::onMenuButton(core, Button::Right);
+        assert(imageviewer_app::state->slideshowSetting == previous && imageviewer_app::state->saveFailed);
+        if (active >= 0) assert(core.storage.files.at(SETTINGS_RECORDS[active]) == saved);
+        const int opens = updateOpens;
+        failSettingsOpen = failSettingsWrite = failSettingsSync = failSettingsClose = false;
+        settingsWriteLimit = SIZE_MAX;
+        imageviewer_app::onMenuButton(core, Button::Right);
+        assert(updateOpens == opens && imageviewer_app::state->slideshowSetting == previous);
+        failSettingsPath = nullptr;
+        imageviewer_app::exit(core);
+        assert(imageviewer_app::enter(core));
+        const int recovered = failure >= 3 ? (previous + 1) % 4 : previous;
+        assert(imageviewer_app::state->slideshowSetting == recovered);
+        imageviewer_app::onMenuButton(core, Button::Right);
+        assert(!imageviewer_app::state->saveFailed);
+        const int next = (recovered + 1) % 4;
+        imageviewer_app::exit(core);
+        assert(imageviewer_app::enter(core));
+        assert(imageviewer_app::state->slideshowSetting == next);
+        imageviewer_app::exit(core);
+      }
+    }
+    assert(destructiveOps == 0);
+    return 0;
+  }
+  if (scenario == "image-interruption") {
+    using namespace imageviewer_app;
+    for (int existing = 0; existing < 2; ++existing) {
+      core.storage.files.clear();
+      assert(imageviewer_app::enter(core));
+      if (existing) imageviewer_app::onMenuButton(core, Button::Right);
+      const int previous = imageviewer_app::state->slideshowSetting;
+      const int active = imageviewer_app::state->activeSlot;
+      const std::string saved = active < 0 ? "" : core.storage.files.at(SETTINGS_RECORDS[active]);
+      cutSettingsPath = SETTINGS_RECORDS[active == 0 ? 1 : 0];
+      bool interrupted = false;
+      try {
+        imageviewer_app::onMenuButton(core, Button::Right);
+      } catch (const SettingsPowerCut&) {
+        interrupted = true;
+      }
+      assert(interrupted);
+      if (active >= 0) assert(core.storage.files.at(SETTINGS_RECORDS[active]) == saved);
+      cutSettingsPath = nullptr;
+      imageviewer_app::exit(core);
+      assert(imageviewer_app::enter(core));
+      assert(imageviewer_app::state->slideshowSetting == (previous + 1) % 4);
+      imageviewer_app::exit(core);
+    }
+    assert(destructiveOps == 0);
+    return 0;
+  }
+  if (scenario == "image-read-errors") {
+    using namespace imageviewer_app;
+    assert(imageviewer_app::enter(core));
+    imageviewer_app::onMenuButton(core, Button::Right);
+    imageviewer_app::exit(core);
+    const auto onlyRecord = core.storage.files;
+    const int opensBeforeProbe = updateOpens;
+    failSettingsPath = SETTINGS_RECORDS[0];
+    falseSettingsExists = true;
+    const auto hidden = core.storage.exists(SETTINGS_RECORDS[0]);
+    assert(hidden.ok() && !hidden.value);
+    assert(!imageviewer_app::enter(core));
+    imageviewer_app::exit(core);
+    assert(core.storage.files == onlyRecord && updateOpens == opensBeforeProbe);
+    falseSettingsExists = false;
+    failSettingsPath = nullptr;
+    assert(imageviewer_app::enter(core));
+    assert(imageviewer_app::state->slideshowSetting == 1);
+    imageviewer_app::onMenuButton(core, Button::Right);
+    imageviewer_app::exit(core);
+    for (const char* path : SETTINGS_RECORDS) {
+      for (int failure = 0; failure < 5; ++failure) {
+        failSettingsPath = path;
+        if (failure == 0) failSettingsExists = true;
+        if (failure == 1) failSettingsOpen = true;
+        if (failure == 2) failSettingsRead = true;
+        if (failure == 3) shortSettingsRead = true;
+        if (failure == 4) failSettingsClose = true;
+        const auto before = core.storage.files;
+        const int opens = updateOpens;
+        assert(!imageviewer_app::enter(core));
+        imageviewer_app::exit(core);
+        assert(core.storage.files == before && updateOpens == opens);
+        failSettingsExists = failSettingsOpen = failSettingsRead = shortSettingsRead = failSettingsClose = false;
+      }
+    }
+    core.storage.files.clear();
+    core.storage.files[SETTINGS_PATH] = "slideshowInterval=1\n";
+    core.storage.files[SETTINGS_BACKUP_PATH] = "slideshowInterval=2\n";
+    for (const char* path : {SETTINGS_PATH, SETTINGS_BACKUP_PATH}) {
+      failSettingsPath = path;
+      failSettingsRead = true;
+      const int opens = updateOpens;
+      assert(!imageviewer_app::enter(core));
+      imageviewer_app::exit(core);
+      assert(updateOpens == opens);
+      failSettingsRead = false;
+    }
+    failSettingsPath = nullptr;
+    assert(imageviewer_app::enter(core));
+    assert(imageviewer_app::state->slideshowSetting == 2);
+    imageviewer_app::exit(core);
+    return 0;
+  }
+  if (scenario == "image-generation") {
+    using namespace imageviewer_app;
+    const auto record = [](uint32_t generation, int setting) {
+      uint8_t bytes[13] = {'I', 'V', 'S', '1'};
+      for (int i = 0; i < 4; ++i) bytes[4 + i] = generation >> (8 * i);
+      bytes[8] = setting;
+      uint32_t hash = 2166136261u;
+      for (int i = 0; i < 9; ++i) hash = (hash ^ bytes[i]) * 16777619u;
+      for (int i = 0; i < 4; ++i) bytes[9 + i] = hash >> (8 * i);
+      return std::string(reinterpret_cast<char*>(bytes), sizeof(bytes));
+    };
+    for (const auto& generations : {std::pair<uint32_t, uint32_t>{8, 9}, {0xffffffffu, 0}, {0, 0xffffffffu}}) {
+      core.storage.files[SETTINGS_RECORDS[0]] = record(generations.first, 1);
+      core.storage.files[SETTINGS_RECORDS[1]] = record(generations.second, 2);
+      assert(imageviewer_app::enter(core));
+      assert(imageviewer_app::state->slideshowSetting == (generations.first == 0 ? 1 : 2));
+      imageviewer_app::exit(core);
+    }
+    return 0;
+  }
+  if (scenario == "lifecycle") {
+    state.reset();
+    heapAvailable = 0;
+    miniapps::Host<Core, Event> host;
+    assert(!host.start(core, APPS[APP_CLOCK]));
+    assert(!host.active() && !state);
+    assert(!enter(core));
+    exit(core);
+    ResumeRecord record;
+    assert(!resumeInteractive(core, &record));
+    exit(core);
+    heapAvailable = SIZE_MAX;
+    assert(!resumeInteractive(core, nullptr));
+    assert(resumeInteractive(core, &record));
+    state->utcOffset = 5;
+    state->settingsChanged = true;
+    assert(resumeInteractive(core, nullptr));
+    assert(state->utcOffset == 5 && state->settingsChanged);
+    assert(prepareExit(core, miniapps::ExitTarget::Navigation) == miniapps::ExitResult::Ready);
+    exit(core);
+    assert(!state);
+    assert(enter(core));
+    assert(state->utcOffset == 5 && !state->settingsChanged);
+    exit(core);
+    assert(!state);
+    return 0;
+  }
   if (scenario == "time-failure-route") {
     seedCredential("home", "secret");
-    state.powerMode = PowerMode::Normal;
-    state.ntpSyncSetting = NTP_SYNC_COUNT - 1;
-    state.menuSelected = static_cast<int8_t>(MenuItem::PowerMode);
+    state->powerMode = PowerMode::Normal;
+    state->ntpSyncSetting = NTP_SYNC_COUNT - 1;
+    state->menuSelected = static_cast<int8_t>(MenuItem::PowerMode);
     core.clock.updateSucceeds = false;
     AppLauncherState app;
     core.events.push(Event::buttonPress(Button::Right));
@@ -564,7 +978,7 @@ int main(int argc, char** argv) {
       const auto original = settingsFile;
       loadSettings(core);
       AppLauncherState app;
-      state.menuSelected = static_cast<int8_t>(MenuItem::PowerMode);
+      state->menuSelected = static_cast<int8_t>(MenuItem::PowerMode);
       core.events.push(Event::buttonPress(Button::Right));
       app.update(core);
       failSettingsWrite = true;
@@ -599,9 +1013,9 @@ int main(int argc, char** argv) {
         renderer.width = width;
         renderer.height = height;
         core.settings.frontButtonLayout = layout;
-        state.powerMode = PowerMode::Normal;
-        state.settingsChanged = false;
-        state.menuSelected = 0;
+        state->powerMode = PowerMode::Normal;
+        state->settingsChanged = false;
+        state->menuSelected = 0;
         AppLauncherState app;
         app.app_.closeMenu();
         const auto tap = [&](int x, int y) {
@@ -623,19 +1037,19 @@ int main(int argc, char** argv) {
           renderer.clearScreen(THEME.backgroundColor);
           renderMenu(core);
           tap(width / 2, 20);
-          assert(state.menuSelected == 0);
+          assert(state->menuSelected == 0);
           tap(width / 2, ui::SettingsListHit::LIST_START_Y + MENU_ITEM_COUNT * THEME.itemHeight + 10);
-          assert(state.menuSelected == 0);
+          assert(state->menuSelected == 0);
           nowMs += 14900;
           tapText("Mode");
-          assert(state.menuSelected == static_cast<int8_t>(MenuItem::PowerMode));
+          assert(state->menuSelected == static_cast<int8_t>(MenuItem::PowerMode));
           assert(app.app_.needsRender());
           renderer.clearScreen(THEME.backgroundColor);
           renderMenu(core);
           assert(std::any_of(renderer.draws.begin(), renderer.draws.end(), [](const auto& draw) {
             return draw.kind == 'T' && draw.text == "Mode" && draw.black == THEME.selectionTextBlack;
           }));
-          if (state.powerMode == PowerMode::PowerSaving) {
+          if (state->powerMode == PowerMode::PowerSaving) {
             core.input.lastActivityMs = 0;
             nowMs += 14999;
             assert(!standbyDue(core, millis(), false));
@@ -646,24 +1060,24 @@ int main(int argc, char** argv) {
         const int syncsBefore = syncs;
         selectMode();
         tapText(">");
-        assert(state.powerMode == PowerMode::PowerSaving);
+        assert(state->powerMode == PowerMode::PowerSaving);
         assert(!standbyDue(core, millis(), false));
         tapText("Back");
         assert(app.app_.active() && !app.app_.menuOpen());
         assert(settingsFile.find("powerMode=1\n") != std::string::npos);
 
         ResumeRecord retained;
-        retained.settings = state;
-        retained.nextNtpUtc = state.nextNtpUtc;
+        retained.settings = *state;
+        retained.nextNtpUtc = state->nextNtpUtc;
         retained.lastFrame = captureFrame(core, std::time(nullptr), false);
-        state.powerMode = PowerMode::Normal;
+        state->powerMode = PowerMode::Normal;
         nowMs = 0;
         app.app_.stop(core);
         app.resumeClock(core, retained);
-        assert(app.app_.active() && !app.app_.menuOpen() && state.powerMode == PowerMode::PowerSaving);
+        assert(app.app_.active() && !app.app_.menuOpen() && state->powerMode == PowerMode::PowerSaving);
         selectMode();
         tapText(">");
-        assert(state.powerMode == PowerMode::Normal);
+        assert(state->powerMode == PowerMode::Normal);
         tapText("Back");
         assert(app.app_.active() && !app.app_.menuOpen());
         assert(settingsFile.find("powerMode=0\n") != std::string::npos);
@@ -674,7 +1088,7 @@ int main(int argc, char** argv) {
   }
   if (scenario == "overlay") {
     AppLauncherState app;
-    state.lastRenderedMin = -1;
+    state->lastRenderedMin = -1;
     app.poll(core);
     assert(!app.app_.needsRender());
     assert(!core.cpu.throttled);
@@ -697,9 +1111,9 @@ int main(int argc, char** argv) {
     applyTimezone(0);
     std::tm before{};
     core.clock.localTime(before);
-    state.lastRenderedMin = before.tm_min;
-    state.nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[0]);
-    state.menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
+    state->lastRenderedMin = before.tm_min;
+    state->nextNtpUtc = nextSyncUtc(std::time(nullptr), NTP_SYNC_SECONDS[0]);
+    state->menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
     for (int i = 0; i < 3; ++i) app.press(core, Button::Right);
     assert(writes == 0 && syncs == 0);
     app.app_.render(core);
@@ -716,9 +1130,10 @@ int main(int argc, char** argv) {
     nowMs = 0;
     core.clock.localTime(after);
     assert(after.tm_hour == (before.tm_hour + 3) % 24);
-    state.menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
+    state->menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
     app.press(core, Button::Center);
     app.press(core, Button::Left);
+    assert(prepareExit(core, miniapps::ExitTarget::Navigation) == miniapps::ExitResult::Ready);
     clock_app::exit(core);
     assert(writes == 2 && settingsFile.find("utcOffset=2\n") != std::string::npos);
   } else if (scenario == "startup") {
@@ -733,7 +1148,7 @@ int main(int argc, char** argv) {
     clock_app::update(core);
     assert(syncs == 1);
     assert(!core.wifi.isConnected() && !core.wifi.isInitialized());
-    state.ntpSyncSetting = NTP_SYNC_COUNT - 1;
+    state->ntpSyncSetting = NTP_SYNC_COUNT - 1;
     nowMs += 86400000;
     clock_app::update(core);
     assert(syncs == 1);
@@ -772,12 +1187,12 @@ int main(int argc, char** argv) {
     assert(syncs == 0 && core.wifi.connects == 0);
   } else if (scenario == "timeout" || scenario == "sync-failure") {
     seedCredential("home", "secret");
-    state.utcOffset = 3;
-    applyTimezone(state.utcOffset);
+    state->utcOffset = 3;
+    applyTimezone(state->utcOffset);
     nowMs = NTP_SYNC_SECONDS[0] * 1000;
     std::tm before{};
     core.clock.localTime(before);
-    state.menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
+    state->menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
     handleEvent(core, Event::buttonPress(Button::Right), true);
     ntpSynced = scenario != "timeout";
     core.clock.updateSucceeds = scenario != "sync-failure";
@@ -827,14 +1242,14 @@ int main(int argc, char** argv) {
       return draw.kind == 'L' && !draw.black;
     }) == 3);
   } else if (scenario == "layout") {
-    state.utcOffset = -12;
-    state.ntpSyncSetting = 2;
+    state->utcOffset = -12;
+    state->ntpSyncSetting = 2;
     core.battery.status = {true, 100};
     for (const int width : {480, 528}) {
       renderer.width = width;
       renderer.height = width == 528 ? 792 : 800;
       for (int selected = 0; selected < MENU_ITEM_COUNT; ++selected) {
-        state.menuSelected = selected;
+        state->menuSelected = selected;
         renderer.clearScreen(THEME.backgroundColor);
         renderMenu(core);
         bool fullWidthSelection = false, visibleBattery = false;
@@ -882,11 +1297,11 @@ int main(int argc, char** argv) {
     clock_app::update(core);
     assert(syncs == 1 && core.wifi.connects == 1 && writes == 0);
   } else if (scenario == "power-mode") {
-    state.menuSelected = static_cast<int8_t>(MenuItem::PowerMode);
-    assert(state.powerMode == PowerMode::Normal);
+    state->menuSelected = static_cast<int8_t>(MenuItem::PowerMode);
+    assert(state->powerMode == PowerMode::Normal);
     handleEvent(core, Event::buttonPress(Button::Right), true);
-    assert(state.powerMode == PowerMode::PowerSaving);
-    state.interactionStartedMs = 0;
+    assert(state->powerMode == PowerMode::PowerSaving);
+    state->interactionStartedMs = 0;
     nowMs = 14999;
     assert(!standbyDue(core, millis(), false));
     nowMs = 15000;
@@ -898,7 +1313,7 @@ int main(int argc, char** argv) {
     prepareExit(core, miniapps::ExitTarget::Menu);
     assert(settingsFile.find("powerMode=1\n") != std::string::npos);
     handleEvent(core, Event::buttonPress(Button::Left), true);
-    assert(state.powerMode == PowerMode::Normal);
+    assert(state->powerMode == PowerMode::Normal);
     nowMs += 15000;
     assert(!standbyDue(core, millis(), false));
     prepareExit(core, miniapps::ExitTarget::Menu);
@@ -921,7 +1336,7 @@ int main(int argc, char** argv) {
     if (scenario == "manual-sync") seedCredential("home", "secret");
     core.clock.valid = true;
     systemEpoch = 1577836800;
-    state.ntpSyncSetting = NTP_SYNC_COUNT - 1;
+    state->ntpSyncSetting = NTP_SYNC_COUNT - 1;
     enter(core);
     AppLauncherState app;
     for (int i = 0; i < static_cast<int>(MenuItem::SyncNow); ++i) app.press(core, Button::Down);
@@ -947,8 +1362,8 @@ int main(int argc, char** argv) {
     seedCredential("home", "secret");
     core.clock.valid = true;
     applyTimezone(0);
-    state.ntpSyncSetting = NTP_SYNC_COUNT - 1;
-    state.menuSelected = static_cast<int8_t>(MenuItem::DateFormat);
+    state->ntpSyncSetting = NTP_SYNC_COUNT - 1;
+    state->menuSelected = static_cast<int8_t>(MenuItem::DateFormat);
     handleEvent(core, Event::buttonPress(Button::Right), true);
     prepareExit(core, miniapps::ExitTarget::Menu);
     assert(writes == 1);
@@ -963,7 +1378,7 @@ int main(int argc, char** argv) {
     std::tm before{};
     core.clock.localTime(before);
     const std::time_t epochBefore = 1780000000 + nowMs / 1000;
-    state.menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
+    state->menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
     handleEvent(core, Event::buttonPress(Button::Right), true);
     prepareExit(core, miniapps::ExitTarget::Menu);
     assert(writes == 1 && settingsFile.find("utcOffset=1\n") != std::string::npos);
@@ -994,7 +1409,7 @@ int main(int argc, char** argv) {
     assert(syncs == 2 && frames == 1);
     assert(!core.wifi.isConnected() && !core.wifi.isInitialized());
     assert(core.cpu.performanceLocks == 0);
-    state.ntpSyncSetting = NTP_SYNC_COUNT - 1;
+    state->ntpSyncSetting = NTP_SYNC_COUNT - 1;
     for (int i = 0; i < (10800000 + 60000) / 50; ++i) {
       nowMs += 50;
       assert(!clock_app::update(core));
@@ -1029,8 +1444,8 @@ int main(int argc, char** argv) {
     seedCredential("home", "secret");
     core.clock.valid = true;
     applyTimezone(0);
-    state.ntpSyncSetting = 0;
-    const auto due = state.nextNtpUtc;
+    state->ntpSyncSetting = 0;
+    const auto due = state->nextNtpUtc;
     nowMs = 4294967290u;
     systemEpoch = due - 1 - nowMs / 1000;
     clock_app::update(core);
@@ -1040,19 +1455,19 @@ int main(int argc, char** argv) {
     clock_app::update(core);
     assert(syncs == 1);
     assert(!core.wifi.isConnected() && !core.wifi.isInitialized());
-    systemEpoch = state.nextNtpUtc;
+    systemEpoch = state->nextNtpUtc;
     clock_app::update(core);
     assert(syncs == 2);
   } else if (scenario == "retry-baseline") {
     seedCredential("home", "secret");
     ntpSynced = false;
-    state.ntpSyncSetting = 0;
+    state->ntpSyncSetting = 0;
     core.clock.valid = true;
     applyTimezone(0);
     nowMs = NTP_SYNC_SECONDS[0] * 1000;
     clock_app::update(core);
     assert(syncs == 1);
-    const int64_t nextAttempt = state.nextNtpUtc;
+    const int64_t nextAttempt = state->nextNtpUtc;
     delay(1);
     assert(!sntpActive);
     nowMs = 0;
@@ -1090,8 +1505,8 @@ int main(int argc, char** argv) {
     assert(syncs == 1 && core.wifi.connects == expectedConnections);
     assert(!core.wifi.isConnected() && !core.wifi.isInitialized());
     assert(core.cpu.performanceLocks == 0);
-    delay(5000);
-    assert(!sntpActive);
+    assert(!sntpActive && stopBarriers == 1);
+    for (const char* server : sntpServers) assert(server == nullptr);
     core.clock.valid = true;
     std::tm before{};
     core.clock.localTime(before);
@@ -1112,7 +1527,7 @@ int main(int argc, char** argv) {
     assert(!sntpActive);
     assert(statusFrames == 0 && nowMs == 0);
     AppLauncherState app;
-    state.menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
+    state->menuSelected = static_cast<int8_t>(MenuItem::UtcOffset);
     app.press(core, Button::Right);
     nowMs = NTP_SYNC_SECONDS[0] * 1000;
     app.poll(core);
@@ -1143,7 +1558,7 @@ int main(int argc, char** argv) {
     radioDelayMs = 5000;
     cancelPower = scenario == "sync-cancel";
     cancelAtMs = 250;
-    const auto result = synchronize(core, state, false);
+    const auto result = synchronize(core, *state, false);
     assert(result == (cancelPower ? SyncResult::Cancelled : SyncResult::Failed));
     assert(nowMs <= (cancelPower ? 270u : 15000u));
     assert(core.wifi.connects == 1 && syncs == 0 && statusFrames == 0);
@@ -1159,38 +1574,38 @@ int main(int argc, char** argv) {
     assert(core.wifi.isConnected() && nowMs < 500);
   } else if (scenario == "face-migration") {
     settingsExists = false;
-    state.face = clock_faces::Face::DayNight;
+    state->face = clock_faces::Face::DayNight;
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Big);
+    assert(state->face == clock_faces::Face::Big);
 
     settingsExists = true;
     settingsFile = "utcOffset=0\nuse24h=1\n";
-    state.face = clock_faces::Face::Big;
+    state->face = clock_faces::Face::Big;
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Retro);
+    assert(state->face == clock_faces::Face::Retro);
 
     settingsFile += "face=7\n";
     loadSettings(core);
-    assert(state.face == clock_faces::Face::DayNight);
+    assert(state->face == clock_faces::Face::DayNight);
 
     settingsFile = "face=1\n";
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Retro);
+    assert(state->face == clock_faces::Face::Retro);
     settingsFile = "face=99\n";
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Retro);
+    assert(state->face == clock_faces::Face::Retro);
     settingsFile = "face=\n";
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Retro);
+    assert(state->face == clock_faces::Face::Retro);
     settingsFile = "face=garbage\n";
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Retro);
+    assert(state->face == clock_faces::Face::Retro);
     settingsFile = "face=7junk\n";
     loadSettings(core);
-    assert(state.face == clock_faces::Face::Retro);
+    assert(state->face == clock_faces::Face::Retro);
   } else if (scenario == "face-selection") {
-    state.menuSelected = static_cast<int8_t>(MenuItem::Face);
-    state.face = clock_faces::Face::Big;
+    state->menuSelected = static_cast<int8_t>(MenuItem::Face);
+    state->face = clock_faces::Face::Big;
     const clock_faces::Face expected[] = {
         clock_faces::Face::Analog,
         clock_faces::Face::Retro,
@@ -1200,18 +1615,18 @@ int main(int argc, char** argv) {
     };
     for (clock_faces::Face face : expected) {
       handleEvent(core, Event::buttonPress(Button::Right), true);
-      assert(state.face == face);
+      assert(state->face == face);
     }
     handleEvent(core, Event::buttonPress(Button::Left), true);
-    assert(state.face == clock_faces::Face::DayNight);
+    assert(state->face == clock_faces::Face::DayNight);
     prepareExit(core, miniapps::ExitTarget::Menu);
     assert(settingsFile.find("face=7\n") != std::string::npos);
   } else if (scenario == "face-render") {
     core.battery.reads = 0;
     clock_faces::renderCalls = 0;
-    state.face = clock_faces::Face::Flip;
-    state.use24h = false;
-    state.dateFormat = 3;
+    state->face = clock_faces::Face::Flip;
+    state->use24h = false;
+    state->dateFormat = 3;
     render(core, false);
     assert(clock_faces::renderCalls == 1);
     assert(clock_faces::lastFace == clock_faces::Face::Flip);
@@ -1229,6 +1644,8 @@ int main(int argc, char** argv) {
 
 def main():
     clock = (ROOT / "src/apps/ClockApp.cpp").read_text()
+    pomodoro = (ROOT / "src/apps/PomodoroApp.cpp").read_text()
+    image = (ROOT / "src/apps/ImageViewerApp.cpp").read_text()
     launcher = (ROOT / "src/states/AppLauncherState.cpp").read_text()
     network = (ROOT / "src/states/NetworkState.cpp").read_text()
     wifi = (ROOT / "src/hal/WifiRadio.h").read_text()
@@ -1279,16 +1696,26 @@ def main():
         "NEXT_SYNC": block(power_source, "int64_t nextSyncUtc("),
         "INTERACTION_EXPIRED": block(power_source, "bool interactionExpired("),
         "STANDBY_DUE": block(clock, "bool standbyDue("),
-        "RESUME_INTERACTIVE": block(clock, "void resumeInteractive("),
+        "RESUME_INTERACTIVE": block(clock, "bool resumeInteractive("),
         "SYNC_RESULT": block(clock_header, "enum class SyncResult"),
         "STATE": state,
+        "POMODORO_STATE": block(pomodoro, "struct State") + ";\nRuntimeState<State> state;",
+        "POMODORO_ENTER": block(pomodoro, "bool enter("),
+        "POMODORO_EXIT": block(pomodoro, "void exit("),
+        "IMAGE_CONSTANTS": image[image.index("static constexpr const char* SETTINGS_PATH"):
+                                 image.index("static constexpr uint32_t SLIDESHOW_INTERVALS")],
+        "IMAGE_STATE": block(image, "struct State") + ";\nRuntimeState<State> state;",
+        "IMAGE_PERSISTENCE": image[image.index("enum class SettingsRead"):image.index("static void scanImages(")],
+        "IMAGE_ENTER": block(image, "bool enter("),
+        "IMAGE_EXIT": block(image, "void exit("),
+        "IMAGE_MENU": block(image, "static void onMenuButton("),
         "TIMEZONE": block(clock, "static void applyTimezone("),
-        "LOAD": block(clock, "static void loadSettings("),
+        "LOAD": block(clock, "static bool loadSettings("),
         "SAVE": block(clock, "bool saveSettings("),
         "PARSE_NTP": block(clock, "static int parseNtpServers("),
         "SYNC_MESSAGE": block(clock, "static void showSyncMessage("),
         "SYNCHRONIZE": block(clock, "SyncResult synchronize("),
-        "ENTER": block(clock, "void enter("),
+        "ENTER": block(clock, "bool enter("),
         "UPDATE": block(clock, "bool update("),
         "RENDER": block(clock, "miniapps::Frame render("),
         "RENDER_MENU": block(clock, "static void renderMenu(Core& core) {"),
@@ -1307,6 +1734,15 @@ def main():
         harness = harness.replace(f"@{marker}@", code)
     with tempfile.TemporaryDirectory(prefix="papyrix-clock-") as directory:
         path = Path(directory)
+        (path / "esp_heap_caps.h").write_text(
+            "#pragma once\n#include <cstddef>\n#include <cstdint>\n#include <cstdlib>\n"
+            "inline size_t heapAvailable = SIZE_MAX;\n#define MALLOC_CAP_8BIT 1\n"
+            "inline size_t heap_caps_get_largest_free_block(int) { return heapAvailable; }\n"
+            "inline void* watchedHeapAllocation = nullptr;\ninline bool watchedHeapFreed = false;\n"
+            "inline void* heap_caps_aligned_alloc(size_t alignment, size_t size, int) { "
+            "if (size > heapAvailable) return nullptr; void* p = nullptr; "
+            "return posix_memalign(&p, alignment < sizeof(void*) ? sizeof(void*) : alignment, size) ? nullptr : p; }\n"
+            "inline void heap_caps_free(void* p) { if (p == watchedHeapAllocation) watchedHeapFreed = true; free(p); }\n")
         (path / "Arduino.h").write_text("#pragma once\n#include <cstdint>\n#define PROGMEM\n")
         source = path / "clock.cpp"
         source.write_text(harness)
@@ -1314,7 +1750,7 @@ def main():
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++17", f"-I{path}",
             f"-I{ROOT / 'lib/EpdFont/src'}", f"-I{ROOT / 'lib/Utf8/src'}", f"-I{ROOT / 'src'}",
-            f"-I{ROOT / 'lib/MiniApps/src'}",
+            f"-I{ROOT / 'lib/MiniApps/src'}", f"-I{ROOT / 'lib/Memory/src'}",
             str(source), str(ROOT / "lib/EpdFont/src/EpdFont.cpp"), str(ROOT / "lib/Utf8/src/Utf8.cpp"),
             str(ROOT / "src/ui/TouchLayout.cpp"), "-o", str(binary),
         ], check=True)
@@ -1331,6 +1767,11 @@ def main():
             "layout", "power-mode", "power-resume", "touch-power-mode",
             "time-failure-route",
             "save-failure",
+            "lifecycle",
+            "utility-lifecycle",
+            "clock-entry-failure", "launcher-entry-errors", "image-persistence", "image-write-errors",
+            "image-read-errors", "image-generation", "image-interruption",
+            "sync-hostnames",
         )
         for scenario in scenarios:
             result = subprocess.run([str(binary), scenario])

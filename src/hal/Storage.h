@@ -21,6 +21,7 @@ class Storage {
   // File operations
   Result<void> openRead(const char* path, FsFile& out);
   Result<void> openWrite(const char* path, FsFile& out);
+  Result<void> openUpdate(const char* path, FsFile& out);
   Result<bool> exists(const char* path);
   Result<bool> isDirectory(const char* path);
   Result<void> remove(const char* path);

@@ -44,10 +44,12 @@ HARNESS = r'''
 #include <SPI.h>
 #include <EpdFontFamily.h>
 #include <apps/MiniApp.h>
+#include <RuntimeState.h>
 #include <core/EventQueue.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <memory>
@@ -237,12 +239,13 @@ constexpr int64_t kValidTime = 946684800;
 @NEXT_SYNC@
 @SYNC_RESULT@;
 @NTP_CONSTANTS@
-struct : ClockSettings {
-  int lastRenderedMin, menuSelected;
+struct ClockState : ClockSettings {
+  int lastRenderedMin = -1, menuSelected = 0;
   PowerMode powerMode = PowerMode::Normal;
   int64_t nextNtpUtc = 0;
   uint32_t interactionStartedMs = 0;
-} state;
+};
+RuntimeState<ClockState> state;
 struct {
   struct Credential { const char* ssid = "home"; const char* password = "secret"; } creds[2];
   int count = 1;
@@ -259,13 +262,19 @@ struct {
   }
 } credentialStore;
 #define WIFI_STORE credentialStore
-void loadSettings(Core&) {}
+bool loadSettings(Core&) { return true; }
 void applyTimezone(int) {}
 bool powerWakeRequested() { return false; }
 void delay(unsigned long ms) { if (statusFrames) checkClockWait(); ::delay(ms); }
 constexpr int SNTP_SYNC_STATUS_COMPLETED = 1;
 int esp_sntp_get_sync_status() { return SNTP_SYNC_STATUS_COMPLETED; }
-void esp_sntp_stop() {}
+constexpr int ERR_OK = 0;
+void sntp_stop() {}
+void sntp_setservername(int, const char*) {}
+int tcpip_callback_wait(void (*callback)(void*), void* context) {
+  callback(context);
+  return ERR_OK;
+}
 void configTime(long, int, const char*, const char*, const char*) {
   if (statusFrames) checkClockWait();
   ++syncAttempts;
@@ -293,7 +302,7 @@ void exit(Core&) {}
 #undef renderer
 }
 namespace imageviewer_app {
-void enter(Core&) {}
+bool enter(Core&) { return true; }
 bool update(Core&) { return false; }
 miniapps::Action handleEvent(Core&, const Event& event, bool menuOpen) {
   if (event.type != EventType::ButtonPress) return miniapps::Action::None;
@@ -310,7 +319,7 @@ static void renderMenu(Core& core) {
 void exit(Core&) {}
 }
 namespace printer_app {
-void enter(Core&) {}
+bool enter(Core&) { return true; }
 bool update(Core&) { return false; }
 miniapps::Action handleEvent(Core&, const Event&, bool) { return miniapps::Action::None; }
 miniapps::Frame render(Core& core, bool) {
@@ -319,7 +328,7 @@ miniapps::Frame render(Core& core, bool) {
 void exit(Core&) {}
 }
 namespace localsend_app {
-void enter(Core&) {}
+bool enter(Core&) { return true; }
 bool update(Core&) { return false; }
 miniapps::Action handleEvent(Core&, const Event&, bool) { return miniapps::Action::None; }
 miniapps::Frame render(Core& core, bool) {
@@ -328,7 +337,7 @@ miniapps::Frame render(Core& core, bool) {
 void exit(Core&) {}
 }
 namespace pomodoro_app {
-void enter(Core&) {}
+bool enter(Core&) { return true; }
 bool update(Core&) { return false; }
 miniapps::Action handleEvent(Core&, const Event&, bool) { return miniapps::Action::None; }
 miniapps::Frame render(Core& core, bool) {
@@ -338,7 +347,7 @@ miniapps::ExitResult prepareExit(Core&, miniapps::ExitTarget) { return miniapps:
 void exit(Core&) {}
 }
 namespace game2048_app {
-void enter(Core&) { std::abort(); }
+bool enter(Core&) { std::abort(); }
 bool update(Core&) { std::abort(); }
 miniapps::Action handleEvent(Core&, const Event&, bool) { std::abort(); }
 miniapps::Frame render(Core&, bool) { std::abort(); }
@@ -346,13 +355,15 @@ miniapps::ExitResult prepareExit(Core&, miniapps::ExitTarget) { std::abort(); }
 void exit(Core&) { std::abort(); }
 }
 namespace go_app {
-void enter(Core&) { std::abort(); }
+bool enter(Core&) { std::abort(); }
 bool update(Core&) { std::abort(); }
 miniapps::Action handleEvent(Core&, const Event&, bool) { std::abort(); }
 miniapps::Frame render(Core&, bool) { std::abort(); }
 miniapps::ExitResult prepareExit(Core&, miniapps::ExitTarget) { std::abort(); }
 void exit(Core&) { std::abort(); }
 }
+namespace lightsout_app = go_app;
+namespace sokoban_app = go_app;
 @REGISTRY@
 
 class AppLauncherState {
@@ -510,6 +521,9 @@ int main(int argc, char** argv) {
     const std::string scenario = argv[2];
     statusCore = &core;
     clock_app::clockRenderer = &renderer;
+    if (scenario.rfind("status-", 0) != 0 || scenario == "status-auto") {
+      check(clock_app::state.create(), "Clock state allocates for direct render and sync tests");
+    }
     if (scenario == "resume") {
       paint(core);
       display.displayBuffer(Display::FULL_REFRESH, true);
@@ -670,8 +684,8 @@ int main(int argc, char** argv) {
       core.wifi.succeeds = scenario != "status-failed";
       clock_app::credentialStore.count = scenario == "status-missing" ? 0 : 2;
       commands.clear();
-      if (scenario == "status-auto") clock_app::synchronize(core, clock_app::state, false);
-      else clock_app::enter(core);
+      if (scenario == "status-auto") clock_app::synchronize(core, *clock_app::state, false);
+      else check(clock_app::enter(core), "Clock stays available after interactive synchronization");
       if (scenario == "status-missing" || scenario == "status-auto") {
         check(statusFrames == 0 && commands.empty(), "automatic sync and missing credentials preserve the Clock display");
       } else {
@@ -782,8 +796,8 @@ def main():
         "PARSE_NTP": block(clock, "static int parseNtpServers("),
         "NEXT_SYNC": block(power, "int64_t nextSyncUtc("),
         "SYNC_RESULT": block(clock_header, "enum class SyncResult"),
-        "NTP_CONSTANTS": clock[clock.index("static constexpr int NTP_SERVER_MAX"):clock.index("static struct")],
-        "CLOCK_ENTER": block(clock, "void enter("),
+        "NTP_CONSTANTS": clock[clock.index("static constexpr int NTP_SERVER_MAX"):clock.index("struct State")],
+        "CLOCK_ENTER": block(clock, "bool enter("),
         "CLOCK_RENDER": block(clock, "miniapps::Frame render("),
         "IMAGE_RENDER": block(image, "miniapps::Frame render("),
         "REGISTRY": registry[registry.index("const MiniApp APPS[]"):registry.rindex("\n}")],
@@ -800,7 +814,7 @@ def main():
             subprocess.run([
                 os.environ.get("CXX", "c++"), "-std=c++17", "-DTEST_BUILD",
                 "-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1", f"-D{target}=1",
-                *(f"-I{ROOT / include}" for include in INCLUDES),
+                f"-I{ROOT / 'lib/Memory/src'}", *(f"-I{ROOT / include}" for include in INCLUDES),
                 str(source), *(str(ROOT / item) for item in SOURCES), "-o", str(binary),
             ], check=True)
             for panel in panels:

@@ -1,6 +1,7 @@
 #include "JpegToBmpConverter.h"
 
 #include <Logging.h>
+#include <RuntimeState.h>
 
 #define TAG "JPEG"
 #include <SdFat.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "BitmapHelpers.h"
 
@@ -208,9 +210,13 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
       .aborted = false,
   };
 
+  RuntimeState<pjpeg_decoder_t> decoder;
+  if (!decoder.create()) return false;
+
   // Initialize picojpeg decoder
   pjpeg_image_info_t imageInfo;
-  const unsigned char status = pjpeg_decode_init(&imageInfo, jpegReadCallback, &context, PJPG_GRAYSCALE_ONLY);
+  const unsigned char status =
+      pjpeg_decode_init(decoder.get(), &imageInfo, jpegReadCallback, &context, PJPG_GRAYSCALE_ONLY);
   if (status != 0 || context.aborted) {
     LOG_ERR(TAG, "JPEG decode init failed with error code: %d", status);
     return false;
@@ -271,7 +277,8 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   }
 
   // Allocate row buffer
-  auto* rowBuffer = static_cast<uint8_t*>(malloc(bytesPerRow));
+  std::unique_ptr<uint8_t, decltype(&free)> rowBufferOwner(static_cast<uint8_t*>(malloc(bytesPerRow)), &free);
+  auto* rowBuffer = rowBufferOwner.get();
   if (!rowBuffer) {
     LOG_ERR(TAG, "Failed to allocate row buffer");
     return false;
@@ -285,7 +292,6 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   // Validate MCU row buffer size before allocation
   if (mcuRowPixels > MAX_MCU_ROW_BYTES) {
     LOG_ERR(TAG, "MCU row buffer too large (%d bytes), max: %d", mcuRowPixels, MAX_MCU_ROW_BYTES);
-    free(rowBuffer);
     return false;
   }
 
@@ -295,43 +301,46 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   if (totalWorkingSet + HEAP_RESERVE > availableHeap) {
     LOG_ERR(TAG, "Insufficient heap for JPEG decode: need %zu + %zuK reserve, have %zu", totalWorkingSet,
             HEAP_RESERVE / 1024, availableHeap);
-    free(rowBuffer);
     return false;
   }
 
-  auto* mcuRowBuffer = static_cast<uint8_t*>(malloc(mcuRowPixels));
+  std::unique_ptr<uint8_t, decltype(&free)> mcuRowBufferOwner(static_cast<uint8_t*>(malloc(mcuRowPixels)), &free);
+  auto* mcuRowBuffer = mcuRowBufferOwner.get();
   if (!mcuRowBuffer) {
     LOG_ERR(TAG, "Failed to allocate MCU row buffer (%d bytes)", mcuRowPixels);
-    free(rowBuffer);
     return false;
   }
 
+  std::unique_ptr<AtkinsonDitherer> atkinsonOwner;
+  std::unique_ptr<FloydSteinbergDitherer> fsOwner;
+  std::unique_ptr<Atkinson1BitDitherer> atkinson1BitOwner;
   AtkinsonDitherer* atkinsonDitherer = nullptr;
   FloydSteinbergDitherer* fsDitherer = nullptr;
   Atkinson1BitDitherer* atkinson1BitDitherer = nullptr;
 
   if (oneBit) {
-    atkinson1BitDitherer = new (std::nothrow) Atkinson1BitDitherer(outWidth);
+    atkinson1BitOwner.reset(new (std::nothrow) Atkinson1BitDitherer(outWidth));
+    atkinson1BitDitherer = atkinson1BitOwner.get();
     if (atkinson1BitDitherer && !atkinson1BitDitherer->valid()) {
-      delete atkinson1BitDitherer;
+      atkinson1BitOwner.reset();
       atkinson1BitDitherer = nullptr;
     }
     if (requireDithering && !atkinson1BitDitherer) {
-      free(mcuRowBuffer);
-      free(rowBuffer);
       return false;
     }
   } else if (!USE_8BIT_OUTPUT) {
     if (USE_ATKINSON) {
-      atkinsonDitherer = new (std::nothrow) AtkinsonDitherer(outWidth);
+      atkinsonOwner.reset(new (std::nothrow) AtkinsonDitherer(outWidth));
+      atkinsonDitherer = atkinsonOwner.get();
       if (atkinsonDitherer && !atkinsonDitherer->valid()) {
-        delete atkinsonDitherer;
+        atkinsonOwner.reset();
         atkinsonDitherer = nullptr;
       }
     } else if (USE_FLOYD_STEINBERG) {
-      fsDitherer = new (std::nothrow) FloydSteinbergDitherer(outWidth);
+      fsOwner.reset(new (std::nothrow) FloydSteinbergDitherer(outWidth));
+      fsDitherer = fsOwner.get();
       if (fsDitherer && !fsDitherer->valid()) {
-        delete fsDitherer;
+        fsOwner.reset();
         fsDitherer = nullptr;
       }
     }
@@ -340,22 +349,19 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   // For scaling: accumulate source rows into scaled output rows
   // We need to track which source Y maps to which output Y
   // Using fixed-point: srcY_fp = outY * scaleY_fp (gives source Y in 16.16 format)
+  std::unique_ptr<uint32_t[]> rowAccumOwner;
+  std::unique_ptr<uint32_t[]> rowCountOwner;
   uint32_t* rowAccum = nullptr;  // Accumulator for each output X (32-bit for larger sums)
   uint32_t* rowCount = nullptr;
   int currentOutY = 0;             // Current output row being accumulated
   uint32_t nextOutY_srcStart = 0;  // Source Y where next output row starts (16.16 fixed point)
 
   if (needsScaling) {
-    rowAccum = new (std::nothrow) uint32_t[outWidth]();
-    rowCount = new (std::nothrow) uint32_t[outWidth]();
+    rowAccumOwner.reset(new (std::nothrow) uint32_t[outWidth]());
+    rowCountOwner.reset(new (std::nothrow) uint32_t[outWidth]());
+    rowAccum = rowAccumOwner.get();
+    rowCount = rowCountOwner.get();
     if (!rowAccum || !rowCount) {
-      delete[] rowAccum;
-      delete[] rowCount;
-      delete atkinsonDitherer;
-      delete fsDitherer;
-      delete atkinson1BitDitherer;
-      free(mcuRowBuffer);
-      free(rowBuffer);
       return false;
     }
     nextOutY_srcStart = scaleY_fp;  // First boundary is at scaleY_fp (source Y for outY=1)
@@ -368,13 +374,6 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   for (int mcuY = 0; mcuY < imageInfo.m_MCUSPerCol && writeOk; mcuY++) {
     if (shouldAbort && shouldAbort()) {
       LOG_INF(TAG, "Abort requested during JPEG conversion");
-      if (rowAccum) delete[] rowAccum;
-      if (rowCount) delete[] rowCount;
-      if (atkinsonDitherer) delete atkinsonDitherer;
-      if (fsDitherer) delete fsDitherer;
-      if (atkinson1BitDitherer) delete atkinson1BitDitherer;
-      free(mcuRowBuffer);
-      free(rowBuffer);
       return false;
     }
 
@@ -383,20 +382,13 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
 
     // Decode one row of MCUs
     for (int mcuX = 0; mcuX < imageInfo.m_MCUSPerRow; mcuX++) {
-      const unsigned char mcuStatus = pjpeg_decode_mcu();
+      const unsigned char mcuStatus = pjpeg_decode_mcu(decoder.get());
       if (mcuStatus != 0) {
         if (mcuStatus == PJPG_NO_MORE_BLOCKS) {
           LOG_ERR(TAG, "Unexpected end of blocks at MCU (%d, %d)", mcuX, mcuY);
         } else {
           LOG_ERR(TAG, "JPEG decode MCU failed at (%d, %d) with error code: %d", mcuX, mcuY, mcuStatus);
         }
-        free(mcuRowBuffer);
-        free(rowBuffer);
-        delete[] rowAccum;
-        delete[] rowCount;
-        delete atkinsonDitherer;
-        delete fsDitherer;
-        delete atkinson1BitDitherer;
         return false;
       }
 
@@ -424,13 +416,6 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
 
       if (shouldAbort && (mcuX & 3) == 3 && shouldAbort()) {
         LOG_INF(TAG, "Abort requested during JPEG decode (MCU %d,%d)", mcuX, mcuY);
-        if (rowAccum) delete[] rowAccum;
-        if (rowCount) delete[] rowCount;
-        delete atkinsonDitherer;
-        delete fsDitherer;
-        delete atkinson1BitDitherer;
-        free(mcuRowBuffer);
-        free(rowBuffer);
         return false;
       }
     }
@@ -576,25 +561,6 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
       }
     }
   }
-
-  // Clean up
-  if (rowAccum) {
-    delete[] rowAccum;
-  }
-  if (rowCount) {
-    delete[] rowCount;
-  }
-  if (atkinsonDitherer) {
-    delete atkinsonDitherer;
-  }
-  if (fsDitherer) {
-    delete fsDitherer;
-  }
-  if (atkinson1BitDitherer) {
-    delete atkinson1BitDitherer;
-  }
-  free(mcuRowBuffer);
-  free(rowBuffer);
 
   if (!writeOk || context.aborted || (shouldAbort && shouldAbort())) return false;
   LOG_INF(TAG, "Successfully converted JPEG to BMP");

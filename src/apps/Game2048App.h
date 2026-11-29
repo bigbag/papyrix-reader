@@ -3,7 +3,7 @@
 #include "MiniApp.h"
 
 namespace papyrix::game2048_app {
-void enter(Core& core);
+bool enter(Core& core);
 bool update(Core& core);
 miniapps::Frame render(Core& core, bool menuOpen);
 void exit(Core& core);

@@ -2,9 +2,9 @@
 #include <HardwareIdentity.h>
 #include <PowerPolicy.h>
 #include <SPI.h>
+#include <esp_heap_caps.h>
 
 #include <algorithm>
-#include <cstdlib>
 
 #include "test_utils.h"
 
@@ -119,6 +119,6 @@ int main() {
   }
   testSetDigitalReadHook(nullptr);
   testManualMillisEnabled = false;
-  std::free(display.getFrameBuffer());
+  heap_caps_free(display.getFrameBuffer());
   return runner.allPassed() ? 0 : 1;
 }

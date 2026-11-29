@@ -24,6 +24,18 @@ int main() {
   TestUtils::TestRunner runner("2048 app lifecycle");
   renderer.begin();
   game2048Fonts(renderer);
+  miniapps::Host<Core, Event> host;
+  testSetLargestFreeBlock(0);
+  runner.expectFalse(host.start(core, APPS[APP_2048]), "allocation failure rejects app start");
+  runner.expectTrue(host.active() == nullptr, "failed start leaves no active app");
+  testResetLargestFreeBlock();
+  runner.expectTrue(host.start(core, APPS[APP_2048]), "app starts when memory returns");
+  testSetLargestFreeBlock(0);
+  runner.expectTrue(APPS[APP_2048].enter(core), "reentry reuses the allocated state");
+  host.stop(core);
+  runner.expectFalse(host.start(core, APPS[APP_2048]), "exit releases the state");
+  testResetLargestFreeBlock();
+  reset();
   core.pendingAppId = APP_2048;
   AppLauncherState launcher(renderer);
   launcher.enter(core);
@@ -295,6 +307,24 @@ int main() {
   send(footer(0));
   runner.expectEqual("invalid", files.at(finalPath)->c_str(), "leaving load error preserves unreadable save");
   runner.expectEq(0, writes, "load error cannot silently replace save");
+  launcher.exit(core);
+
+  reset();
+  const game2048::Game retrySeed{{4, 4, 3, 2}, 128, false};
+  assert(game2048::save(core.storage, retrySeed));
+  const auto checkpoint = *files.at(finalPath);
+  put(finalPath, "invalid");
+  core.pendingAppId = APP_2048;
+  launcher.enter(core);
+  put(finalPath, checkpoint);
+  testSetLargestFreeBlock(0);
+  send(row(0));
+  send(Event::buttonPress(Button::Left));
+  runner.expectTrue(launcher.requestSleep(core), "load retry permits a move and save without allocating state");
+  testResetLargestFreeBlock();
+  assert(game2048::load(core.storage, reopened) == game2048::LoadResult::Loaded);
+  runner.expectEq(uint8_t{5}, reopened.cells[0], "Left merges the repaired checkpoint after Retry");
+  runner.expectEq(uint32_t{160}, reopened.score, "Retry restores the score before the next move");
   launcher.exit(core);
   return runner.allPassed() ? 0 : 1;
 }

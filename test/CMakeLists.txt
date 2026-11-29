@@ -79,6 +79,16 @@ set(PNGLE_DIR "${pngle_SOURCE_DIR}/src")
 foreach(TEST_SRC ${TEST_SOURCES})
   get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
 
+  if(TEST_NAME STREQUAL "PicojpegWorkspaceTest")
+    add_executable(${TEST_NAME} ${TEST_SRC}
+      ${PROJECT_ROOT}/lib/picojpeg/src/picojpeg.c
+      ${TEST_HELPERS})
+    target_include_directories(${TEST_NAME} BEFORE PRIVATE ${PROJECT_ROOT}/lib/picojpeg/src)
+    target_compile_definitions(${TEST_NAME} PRIVATE
+      PROGRESSIVE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/progressive-jpeg")
+    set_target_properties(${TEST_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    continue()
+  endif()
   if(TEST_NAME STREQUAL "ProgressiveJpegFactoryTest")
     foreach(IMAGE_TARGET X4PRO X4CLASSIC XTEINK_C3 STICKY MURPHY_M4)
       set(IMAGE_TEST ProgressiveJpegFactory${IMAGE_TARGET}Test)

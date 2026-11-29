@@ -3,6 +3,7 @@
 #include <GfxRenderer.h>
 #include <HardwareIdentity.h>
 #include <I18n.h>
+#include <RuntimeState.h>
 #include <ThemeManager.h>
 
 #include <algorithm>
@@ -32,7 +33,8 @@ struct State {
   bool loaded = false;
   bool dirty = false;
   bool confirmPending = false;
-} state;
+};
+RuntimeState<State> state;
 constexpr int kRowsTop = 60;
 constexpr int kPageSize = 4;
 
@@ -43,7 +45,7 @@ int rowHeight() {
 }
 
 void cancelInput(Core& core) {
-  state.confirmPending = false;
+  state->confirmPending = false;
   core.input.cancelTouchGesture();
   const size_t count = core.events.size();
   for (size_t i = 0; i < count; ++i) {
@@ -57,14 +59,14 @@ void cancelInput(Core& core) {
 }
 
 void prompt(Core& core, Prompt value, int selected = 0) {
-  state.prompt = value;
-  state.selected = selected;
+  state->prompt = value;
+  state->selected = selected;
   cancelInput(core);
 }
 
 void picker(Core& core, Prompt returnPrompt) {
-  state.returnPrompt = returnPrompt;
-  state.page = state.loaded ? state.game.level / kPageSize : 0;
+  state->returnPrompt = returnPrompt;
+  state->page = state->loaded ? state->game.level / kPageSize : 0;
   prompt(core, Prompt::Picker);
 }
 
@@ -73,48 +75,48 @@ Action startLevel(Core& core) {
     prompt(core, Prompt::ClearError);
     return Action::Redraw;
   }
-  sokoban::start(state.game, state.target);
-  state.loaded = true;
-  state.dirty = true;
-  state.menuSelected = 0;
+  sokoban::start(state->game, state->target);
+  state->loaded = true;
+  state->dirty = true;
+  state->menuSelected = 0;
   prompt(core, Prompt::None);
   return Action::CloseMenu;
 }
 
 Action nextLevel(Core& core) {
-  if (state.game.level + 1 >= sokoban::kLevelCount) {
+  if (state->game.level + 1 >= sokoban::kLevelCount) {
     picker(core, Prompt::None);
     return Action::Redraw;
   }
-  state.target = state.game.level + 1;
-  state.targetReturn = Prompt::None;
+  state->target = state->game.level + 1;
+  state->targetReturn = Prompt::None;
   return startLevel(core);
 }
 
 int options(const char** labels, const char*& title) {
   title = tr(SOKOBAN);
-  if (state.prompt == Prompt::Picker) {
+  if (state->prompt == Prompt::Picker) {
     static const char* levels[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"};
     title = tr(SOKOBAN_LEVELS);
-    for (int i = 0; i < kPageSize; ++i) labels[i] = levels[state.page * kPageSize + i];
+    for (int i = 0; i < kPageSize; ++i) labels[i] = levels[state->page * kPageSize + i];
     labels[4] = "<";
     labels[5] = ">";
     return 6;
   }
-  if (state.prompt == Prompt::LoadError) {
+  if (state->prompt == Prompt::LoadError) {
     title = tr(GAME_LOAD_ERROR);
     labels[0] = tr(RETRY);
     labels[1] = tr(SOKOBAN_LEVELS);
     labels[2] = tr(BACK);
     return 3;
   }
-  if (state.prompt == Prompt::ClearError) {
+  if (state->prompt == Prompt::ClearError) {
     title = tr(GAME_CLEAR_ERROR);
     labels[0] = tr(RETRY);
     labels[1] = tr(BACK);
     return 2;
   }
-  if (state.prompt == Prompt::ExitError) {
+  if (state->prompt == Prompt::ExitError) {
     title = tr(SAVE_FAILED);
     labels[0] = tr(RETRY);
     labels[1] = tr(CANCEL);
@@ -130,14 +132,14 @@ int options(const char** labels, const char*& title) {
 }
 
 Action choose(Core& core, int choice) {
-  switch (state.prompt) {
+  switch (state->prompt) {
     case Prompt::Confirm:
       if (choice == 0) return startLevel(core);
-      prompt(core, state.targetReturn);
+      prompt(core, state->targetReturn);
       return Action::Redraw;
     case Prompt::ClearError:
       if (choice == 0) return startLevel(core);
-      prompt(core, state.targetReturn);
+      prompt(core, state->targetReturn);
       return Action::Redraw;
     case Prompt::LoadError:
       if (choice == 0) {
@@ -152,19 +154,19 @@ Action choose(Core& core, int choice) {
     case Prompt::Picker:
       if (choice >= kPageSize) {
         const int pages = (sokoban::kLevelCount + kPageSize - 1) / kPageSize;
-        state.page = (state.page + (choice == kPageSize ? pages - 1 : 1)) % pages;
-        state.selected = 0;
+        state->page = (state->page + (choice == kPageSize ? pages - 1 : 1)) % pages;
+        state->selected = 0;
         return Action::Redraw;
       }
-      state.target = state.page * kPageSize + choice;
-      state.targetReturn = Prompt::Picker;
-      if (state.loaded && sokoban::isWon(state.game)) return startLevel(core);
+      state->target = state->page * kPageSize + choice;
+      state->targetReturn = Prompt::Picker;
+      if (state->loaded && sokoban::isWon(state->game)) return startLevel(core);
       prompt(core, Prompt::Confirm, 1);
       return Action::Redraw;
     case Prompt::None:
       if (choice == 0) return Action::CloseMenu;
       if (choice == 1) {
-        if (sokoban::undo(state.game)) state.dirty = true;
+        if (sokoban::undo(state->game)) state->dirty = true;
         return Action::CloseMenu;
       }
       if (choice == 4) return Action::Exit;
@@ -172,8 +174,8 @@ Action choose(Core& core, int choice) {
         picker(core, Prompt::None);
         return Action::Redraw;
       }
-      state.target = state.game.level;
-      state.targetReturn = Prompt::None;
+      state->target = state->game.level;
+      state->targetReturn = Prompt::None;
       prompt(core, Prompt::Confirm, 1);
       return Action::Redraw;
   }
@@ -181,34 +183,34 @@ Action choose(Core& core, int choice) {
 }
 
 Action handleInput(Core& core, const Event& event, bool menuOpen) {
-  const bool modal = state.prompt != Prompt::None;
+  const bool modal = state->prompt != Prompt::None;
   Button button = Button::Count;
   if (event.type == EventType::ButtonCancel && event.button == Button::Center) {
-    state.confirmPending = false;
+    state->confirmPending = false;
     return Action::None;
   }
   if (event.type == EventType::ButtonLongPress && event.button == Button::Center) {
-    if (!state.confirmPending) return Action::None;
-    state.confirmPending = false;
-    state.menuSelected = 0;
+    if (!state->confirmPending) return Action::None;
+    state->confirmPending = false;
+    state->menuSelected = 0;
     return Action::OpenMenu;
   }
   if (event.type == EventType::ButtonRelease && event.button == Button::Center) {
-    if (!state.confirmPending) return Action::None;
-    state.confirmPending = false;
-    if (modal || menuOpen || !state.loaded) return Action::None;
+    if (!state->confirmPending) return Action::None;
+    state->confirmPending = false;
+    if (modal || menuOpen || !state->loaded) return Action::None;
     button = Button::Center;
   } else if (event.type == EventType::ButtonPress) {
     button = event.button;
-    if (button == Button::Center && !modal && !menuOpen && state.loaded) {
-      state.confirmPending = true;
+    if (button == Button::Center && !modal && !menuOpen && state->loaded) {
+      state->confirmPending = true;
       return Action::None;
     }
   } else if (event.type == EventType::Tap && hasTouch()) {
-    state.confirmPending = false;
+    state->confirmPending = false;
     const ui::touch::Point point{event.touch.x, event.touch.y};
     int choice = -1;
-    if (state.prompt == Prompt::Confirm) {
+    if (state->prompt == Prompt::Confirm) {
       choice = ui::touch::dialogChoiceAt(point, ui::confirmationDialogBounds(renderer, THEME, tr(GAME_RESTART)));
     } else if (modal || menuOpen) {
       const char* labels[6];
@@ -216,10 +218,10 @@ Action handleInput(Core& core, const Event& event, bool menuOpen) {
       const int count = options(labels, title);
       choice = ui::touch::rowAt(point, {0, kRowsTop, int16_t(renderer.getScreenWidth()), int16_t(count * rowHeight())},
                                 rowHeight(), count);
-    } else if (state.loaded) {
-      const auto layout = ui::sokobanLayout(renderer.getScreenWidth(), renderer.getScreenHeight(), state.game, true);
+    } else if (state->loaded) {
+      const auto layout = ui::sokobanLayout(renderer.getScreenWidth(), renderer.getScreenHeight(), state->game, true);
       if (layout.menu.contains(point)) {
-        state.menuSelected = 0;
+        state->menuSelected = 0;
         return Action::OpenMenu;
       }
       if (layout.back.contains(point))
@@ -229,8 +231,8 @@ Action handleInput(Core& core, const Event& event, bool menuOpen) {
       else {
         for (int i = 0; i < 4; ++i) {
           if (layout.directions[i].contains(point)) {
-            if (!sokoban::isWon(state.game) && sokoban::move(state.game, static_cast<sokoban::Direction>(i))) {
-              state.dirty = true;
+            if (!sokoban::isWon(state->game) && sokoban::move(state->game, static_cast<sokoban::Direction>(i))) {
+              state->dirty = true;
               return Action::Redraw;
             }
             return Action::None;
@@ -248,20 +250,20 @@ Action handleInput(Core& core, const Event& event, bool menuOpen) {
   }
   if (button == Button::Power || button == Button::Count) return Action::None;
   if (button == Button::Back) {
-    if (state.prompt == Prompt::ExitError) return Action::CancelExit;
-    if (state.prompt == Prompt::Confirm || state.prompt == Prompt::ClearError) return choose(core, 1);
-    if (state.prompt == Prompt::Picker) {
-      prompt(core, state.returnPrompt);
+    if (state->prompt == Prompt::ExitError) return Action::CancelExit;
+    if (state->prompt == Prompt::Confirm || state->prompt == Prompt::ClearError) return choose(core, 1);
+    if (state->prompt == Prompt::Picker) {
+      prompt(core, state->returnPrompt);
       return Action::Redraw;
     }
-    if (state.prompt == Prompt::LoadError) return Action::Exit;
+    if (state->prompt == Prompt::LoadError) return Action::Exit;
     return menuOpen ? Action::CloseMenu : Action::Exit;
   }
   if (modal || menuOpen) {
     const char* labels[6];
     const char* title;
-    const int count = state.prompt == Prompt::Confirm ? 2 : options(labels, title);
-    int& selected = modal ? state.selected : state.menuSelected;
+    const int count = state->prompt == Prompt::Confirm ? 2 : options(labels, title);
+    int& selected = modal ? state->selected : state->menuSelected;
     if (button == Button::Center) return choose(core, selected);
     if (button == Button::Up || button == Button::Left)
       selected = (selected + count - 1) % count;
@@ -271,12 +273,12 @@ Action handleInput(Core& core, const Event& event, bool menuOpen) {
       return Action::None;
     return Action::Redraw;
   }
-  if (!state.loaded) return Action::None;
+  if (!state->loaded) return Action::None;
   if (button == Button::Center) {
-    if (sokoban::isWon(state.game)) return nextLevel(core);
-    if (!sokoban::undo(state.game)) return Action::None;
+    if (sokoban::isWon(state->game)) return nextLevel(core);
+    if (!sokoban::undo(state->game)) return Action::None;
   } else {
-    if (sokoban::isWon(state.game)) return Action::None;
+    if (sokoban::isWon(state->game)) return Action::None;
     sokoban::Direction direction;
     if (button == Button::Up)
       direction = sokoban::Direction::Up;
@@ -288,26 +290,28 @@ Action handleInput(Core& core, const Event& event, bool menuOpen) {
       direction = sokoban::Direction::Right;
     else
       return Action::None;
-    if (!sokoban::move(state.game, direction)) return Action::None;
+    if (!sokoban::move(state->game, direction)) return Action::None;
   }
-  state.dirty = true;
+  state->dirty = true;
   return Action::Redraw;
 }
 }  // namespace
 
-void enter(Core& core) {
-  state = {};
+bool enter(Core& core) {
+  if (!state.create()) return false;
+  *state = {};
   cancelInput(core);
-  const auto result = sokoban::load(core.storage, state.game);
+  const auto result = sokoban::load(core.storage, state->game);
   if (result == sokoban::LoadResult::Missing) {
-    sokoban::start(state.game, 0);
-    state.loaded = true;
-    state.dirty = true;
+    sokoban::start(state->game, 0);
+    state->loaded = true;
+    state->dirty = true;
   } else if (result == sokoban::LoadResult::Loaded) {
-    state.loaded = true;
+    state->loaded = true;
   } else {
     prompt(core, Prompt::LoadError);
   }
+  return true;
 }
 
 bool update(Core& core) {
@@ -316,35 +320,35 @@ bool update(Core& core) {
 }
 
 miniapps::Frame render(Core&, bool menuOpen) {
-  if (state.prompt == Prompt::Confirm && state.loaded) {
-    ui::renderSokoban(renderer, THEME, state.game, hasTouch());
-  } else if (menuOpen || state.prompt != Prompt::None) {
+  if (state->prompt == Prompt::Confirm && state->loaded) {
+    ui::renderSokoban(renderer, THEME, state->game, hasTouch());
+  } else if (menuOpen || state->prompt != Prompt::None) {
     const char* labels[6];
     const char* title;
     const int count = options(labels, title);
     renderer.clearScreen(THEME.backgroundColor);
     ui::title(renderer, THEME, THEME.screenMarginTop, title);
-    const int selected = state.prompt == Prompt::None ? state.menuSelected : state.selected;
+    const int selected = state->prompt == Prompt::None ? state->menuSelected : state->selected;
     for (int i = 0; i < count; ++i)
       ui::enumValue(renderer, THEME, kRowsTop + i * rowHeight(), labels[i], "", i == selected, rowHeight());
-    if (state.prompt == Prompt::ExitError)
+    if (state->prompt == Prompt::ExitError)
       renderer.drawCenteredText(THEME.smallFontId, kRowsTop + count * rowHeight() + 24, tr(GAME_KEEP_SAVE),
                                 THEME.primaryTextBlack);
     ui::buttonBar(renderer, THEME, ui::ButtonBar(tr(BACK), tr(OPEN)));
   } else {
-    ui::renderSokoban(renderer, THEME, state.game, hasTouch());
+    ui::renderSokoban(renderer, THEME, state->game, hasTouch());
   }
-  if (state.prompt == Prompt::Confirm) ui::dialog(renderer, THEME, tr(SOKOBAN), tr(GAME_RESTART), state.selected);
+  if (state->prompt == Prompt::Confirm) ui::dialog(renderer, THEME, tr(SOKOBAN), tr(GAME_RESTART), state->selected);
   return {miniapps::Refresh::Fast, true};
 }
 
 miniapps::ExitResult prepareExit(Core& core, miniapps::ExitTarget target) {
   if (target == miniapps::ExitTarget::Menu) return miniapps::ExitResult::Ready;
-  if (!state.loaded || !state.dirty || sokoban::save(core.storage, state.game)) {
-    state.dirty = false;
+  if (!state->loaded || !state->dirty || sokoban::save(core.storage, state->game)) {
+    state->dirty = false;
     return miniapps::ExitResult::Ready;
   }
-  if (state.prompt != Prompt::ExitError) state.previousPrompt = state.prompt;
+  if (state->prompt != Prompt::ExitError) state->previousPrompt = state->prompt;
   prompt(core, Prompt::ExitError, 1);
   return miniapps::ExitResult::Blocked;
 }
@@ -352,8 +356,8 @@ miniapps::ExitResult prepareExit(Core& core, miniapps::ExitTarget target) {
 miniapps::Action handleEvent(Core& core, const Event& event, bool menuOpen) {
   const auto action = handleInput(core, event, menuOpen);
   if (action == Action::CancelExit) {
-    state.prompt = state.previousPrompt;
-    state.selected = state.prompt == Prompt::Confirm ? 1 : 0;
+    state->prompt = state->previousPrompt;
+    state->selected = state->prompt == Prompt::Confirm ? 1 : 0;
     core.input.resetIdleTimer();
   }
   if (action == Action::OpenMenu || action == Action::CloseMenu || action == Action::CancelExit) cancelInput(core);
@@ -361,8 +365,9 @@ miniapps::Action handleEvent(Core& core, const Event& event, bool menuOpen) {
 }
 
 void exit(Core& core) {
+  if (!state) return;
   cancelInput(core);
-  state = {};
   core.cpu.unthrottle();
+  state.reset();
 }
 }  // namespace papyrix::sokoban_app

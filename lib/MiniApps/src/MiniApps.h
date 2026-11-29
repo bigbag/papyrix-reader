@@ -18,7 +18,7 @@ struct Frame {
 template <typename Context, typename Event>
 struct App {
   const char* name;
-  void (*enter)(Context&);
+  bool (*enter)(Context&);
   bool (*update)(Context&);
   Action (*onEvent)(Context&, const Event&, bool menuOpen);
   Frame (*render)(Context&, bool menuOpen);
@@ -49,7 +49,10 @@ class Host {
   bool start(Context& context, const Application& app) {
     if (active_ && requestExit(context, ExitTarget::Apps) == ExitTarget::None) return false;
     restore(app);
-    if (active_->enter) active_->enter(context);
+    if (active_->enter && !active_->enter(context)) {
+      stop(context);
+      return false;
+    }
     return true;
   }
 

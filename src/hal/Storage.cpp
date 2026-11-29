@@ -47,6 +47,12 @@ Result<void> Storage::openWrite(const char* path, FsFile& out) {
   return Ok();
 }
 
+Result<void> Storage::openUpdate(const char* path, FsFile& out) {
+  if (!mounted_) return ErrVoid(Error::SdCardNotFound);
+  out = SdMan.open(path, O_RDWR | O_CREAT);
+  return out ? Ok() : ErrVoid(Error::FileNotFound);
+}
+
 Result<bool> Storage::exists(const char* path) {
   if (!mounted_) {
     return Err<bool>(Error::SdCardNotFound);

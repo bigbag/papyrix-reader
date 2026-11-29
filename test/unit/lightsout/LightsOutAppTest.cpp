@@ -22,6 +22,18 @@ int main() {
   TestUtils::TestRunner runner("Lights Out app lifecycle");
   renderer.begin();
   game2048Fonts(renderer);
+  miniapps::Host<Core, Event> host;
+  testSetLargestFreeBlock(0);
+  runner.expectFalse(host.start(core, APPS[APP_LIGHTS_OUT]), "allocation failure rejects app start");
+  runner.expectTrue(host.active() == nullptr, "failed start leaves no active app");
+  testResetLargestFreeBlock();
+  runner.expectTrue(host.start(core, APPS[APP_LIGHTS_OUT]), "app starts when memory returns");
+  testSetLargestFreeBlock(0);
+  runner.expectTrue(APPS[APP_LIGHTS_OUT].enter(core), "reentry reuses the allocated state");
+  host.stop(core);
+  runner.expectFalse(host.start(core, APPS[APP_LIGHTS_OUT]), "exit releases the state");
+  testResetLargestFreeBlock();
+  reset();
   AppLauncherState launcher(renderer);
   auto send = [&](Event event) {
     core.events.push(event);
@@ -205,6 +217,23 @@ int main() {
   launcher.enter(core);
   send(row(2));
   runner.expectEqual(std::string("invalid"), *files.at(finalPath), "leaving load error preserves unreadable save");
+  core.pendingAppId = APP_LIGHTS_OUT;
+  launcher.enter(core);
+  auto retrySeed = seed;
+  retrySeed.cursor = 0;
+  retrySeed.moves = 5;
+  files.erase(finalPath);
+  assert(lightsout::save(core.storage, retrySeed));
+  testSetLargestFreeBlock(0);
+  send(row(0));
+  confirm();
+  runner.expectTrue(launcher.requestSleep(core), "load retry permits a toggle and save without allocating state");
+  testResetLargestFreeBlock();
+  assert(lightsout::load(core.storage, saved) == lightsout::LoadResult::Loaded);
+  runner.expectTrue(saved.lights == (retrySeed.lights ^ uint32_t{35}) && saved.moves == 6 && saved.cursor == 0,
+                    "Retry restores the checkpoint before toggling");
+  launcher.exit(core);
+  put(finalPath, "invalid");
   core.pendingAppId = APP_LIGHTS_OUT;
   launcher.enter(core);
   send(row(1));

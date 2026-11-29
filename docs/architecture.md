@@ -110,6 +110,8 @@ Image converters decode supported images and scale them to the viewport. The cac
 
 The host manages app and menu state, redraw requests, and checked exits. All registered apps use this interface. The app descriptor remains valid while the app runs. Add an app through `src/apps/AppRegistry.cpp`.
 
+`RuntimeState<T>` in `lib/Memory` owns app working data. It checks the largest free heap block before allocation. Apps create this data on entry and release it on exit. An entry callback returns `false` if allocation or settings loading fails. The host cleans up the failed entry. The launcher shows an error screen.
+
 App IDs follow the registry order. `appIdForMenuItem()` in `src/ui/views/AppLauncherViews.h` sets the menu order separately. Update this mapping when you add an app. `AppMenuView::rowPitch()` limits rows to the space above the footer. Rendering and touch input use this pitch with `rowY()`. Separator gaps do not accept input.
 
 Apps return a `Frame` with the refresh mode and panel power-off policy. Return `Refresh::None` when the app already refreshes the panel. The launcher uses the existing renderer and a CPU performance lock.
@@ -122,7 +124,7 @@ The launcher restores active CPU speed before app event handling. An exit action
 
 `CheckedFile.h` checks temporary writes, sync, and close before publication. It retains the previous file through a backup rename. Clock, 2048, Go, Lights Out, and Sokoban keep their own file formats, validation, and load rules.
 
-Clock keeps board-specific standby and recovery in the firmware. After hardware recovery invalidates an app context, `Host::abandon` clears host state without calling the app exit callback.
+Clock keeps board-specific standby and recovery in the firmware. A failed standby recovery stops the app and releases its state. Clock cleanup does not access storage or refresh the display. The RTC resume record stays available across deep sleep.
 
 `lib/GoGame` provides the 9 by 9 Tromp–Taylor rules and a bounded Monte Carlo opponent. `GoStore` keeps the full position history on the SD card. `GoApp` runs the opponent through `lib/AsyncTask`. The task reads an immutable position. Only the main thread commits a move.
 

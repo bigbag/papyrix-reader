@@ -9,8 +9,8 @@
 #include "apps/SokobanStore.h"
 #include "core/Core.h"
 #include "game2048_fonts.h"
-#include "sokoban_storage.h"
 #include "sokoban_solutions.h"
+#include "sokoban_storage.h"
 #include "states/AppLauncherState.h"
 #include "test_utils.h"
 #include "ui/Elements.h"
@@ -24,6 +24,18 @@ int main() {
   TestUtils::TestRunner runner("Sokoban app lifecycle");
   renderer.begin();
   game2048Fonts(renderer);
+  miniapps::Host<Core, Event> host;
+  testSetLargestFreeBlock(0);
+  runner.expectFalse(host.start(core, APPS[APP_SOKOBAN]), "allocation failure rejects app start");
+  runner.expectTrue(host.active() == nullptr, "failed start leaves no active app");
+  testResetLargestFreeBlock();
+  runner.expectTrue(host.start(core, APPS[APP_SOKOBAN]), "app starts when memory returns");
+  testSetLargestFreeBlock(0);
+  runner.expectTrue(APPS[APP_SOKOBAN].enter(core), "reentry reuses the allocated state");
+  host.stop(core);
+  runner.expectFalse(host.start(core, APPS[APP_SOKOBAN]), "exit releases the state");
+  testResetLargestFreeBlock();
+  reset();
   AppLauncherState launcher(renderer);
   auto send = [&](Event event) {
     core.events.push(event);
@@ -100,10 +112,7 @@ int main() {
 
   open(seed);
   for (const char* p = kSolutions[0]; *p; ++p) {
-    const auto button = *p == 'L'   ? Button::Left
-                        : *p == 'R' ? Button::Right
-                        : *p == 'U' ? Button::Up
-                                    : Button::Down;
+    const auto button = *p == 'L' ? Button::Left : *p == 'R' ? Button::Right : *p == 'U' ? Button::Up : Button::Down;
     send(Event::buttonPress(button));
   }
   saved = snapshot();
@@ -242,8 +251,22 @@ int main() {
   runner.expectEqual(std::string("invalid"), *files.at(finalPath), "Back preserves corrupt save");
   core.pendingAppId = APP_SOKOBAN;
   launcher.enter(core);
+  auto retrySeed = seed;
+  assert(sokoban::move(retrySeed, sokoban::Direction::Right));
+  files.erase(finalPath);
+  assert(sokoban::save(core.storage, retrySeed));
+  testSetLargestFreeBlock(0);
   send(row(0));
-  runner.expectEqual(std::string("invalid"), *files.at(finalPath), "Retry preserves corrupt save");
+  send(Event::buttonPress(Button::Left));
+  runner.expectTrue(launcher.requestSleep(core), "load retry permits a move and save without allocating state");
+  testResetLargestFreeBlock();
+  assert(sokoban::load(core.storage, saved) == sokoban::LoadResult::Loaded);
+  runner.expectTrue(saved.player == seed.player && saved.boxes == retrySeed.boxes && saved.moves == 2,
+                    "Retry restores the checkpoint before moving");
+  launcher.exit(core);
+  put(finalPath, "invalid");
+  core.pendingAppId = APP_SOKOBAN;
+  launcher.enter(core);
   send(row(1));
   send(row(0));
   failure = Failure::Clear;

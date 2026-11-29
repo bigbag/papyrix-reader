@@ -8,7 +8,7 @@ class GfxRenderer;
 namespace papyrix {
 namespace clock_app {
 
-void enter(Core& core);
+bool enter(Core& core);
 bool update(Core& core);
 miniapps::Frame render(Core& core, bool menuOpen);
 miniapps::Action handleEvent(Core& core, const Event& event, bool menuOpen);
@@ -20,7 +20,7 @@ enum class SyncResult : uint8_t { Success, Unavailable, Failed, Cancelled, TimeE
 SyncResult synchronize(Core& core, const ClockSettings& settings, bool interactive);
 bool prepareStandby(Core& core, ResumeRecord& record);
 bool standbyDue(Core& core, uint32_t nowMs, bool operationPending);
-void resumeInteractive(Core& core, const ResumeRecord* record);
+bool resumeInteractive(Core& core, const ResumeRecord* record);
 
 }  // namespace clock_app
 }  // namespace papyrix

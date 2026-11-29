@@ -28,18 +28,18 @@ typedef unsigned char (*pjpeg_need_bytes_callback_t)(unsigned char*, unsigned ch
 
 #define PJPG_GRAYSCALE_ONLY 2
 
-namespace fake_picojpeg {
-inline pjpeg_need_bytes_callback_t callback = nullptr;
-inline void* callbackData = nullptr;
-inline unsigned char pixels[64] = {};
-inline int mcu = 0;
-}  // namespace fake_picojpeg
+struct pjpeg_decoder_t {
+  pjpeg_need_bytes_callback_t callback;
+  void* callbackData;
+  unsigned char pixels[64];
+  int mcu;
+};
 
-inline unsigned char pjpeg_decode_init(pjpeg_image_info_t* info, pjpeg_need_bytes_callback_t callback,
-                                       void* callbackData, unsigned char) {
-  fake_picojpeg::callback = callback;
-  fake_picojpeg::callbackData = callbackData;
-  fake_picojpeg::mcu = 0;
+inline unsigned char pjpeg_decode_init(pjpeg_decoder_t* decoder, pjpeg_image_info_t* info,
+                                       pjpeg_need_bytes_callback_t callback, void* callbackData, unsigned char) {
+  decoder->callback = callback;
+  decoder->callbackData = callbackData;
+  decoder->mcu = 0;
   unsigned char input[8] = {};
   unsigned char read = 0;
   const unsigned char status = callback(input, sizeof(input), &read, callbackData);
@@ -53,21 +53,21 @@ inline unsigned char pjpeg_decode_init(pjpeg_image_info_t* info, pjpeg_need_byte
   info->m_scanType = PJPG_GRAYSCALE;
   info->m_MCUWidth = 8;
   info->m_MCUHeight = 8;
-  info->m_pMCUBufR = fake_picojpeg::pixels;
+  info->m_pMCUBufR = decoder->pixels;
   info->m_pMCUBufG = nullptr;
   info->m_pMCUBufB = nullptr;
   return 0;
 }
 
-inline unsigned char pjpeg_decode_mcu() {
-  if (fake_picojpeg::mcu >= 2) return PJPG_NO_MORE_BLOCKS;
+inline unsigned char pjpeg_decode_mcu(pjpeg_decoder_t* decoder) {
+  if (decoder->mcu >= 2) return PJPG_NO_MORE_BLOCKS;
   unsigned char input[32] = {};
   unsigned char read = 0;
-  const unsigned char status = fake_picojpeg::callback(input, sizeof(input), &read, fake_picojpeg::callbackData);
+  const unsigned char status = decoder->callback(input, sizeof(input), &read, decoder->callbackData);
   if (status != 0) return status;
   for (int i = 0; i < 64; ++i) {
-    fake_picojpeg::pixels[i] = static_cast<unsigned char>((i * 4 + fake_picojpeg::mcu * 32) & 0xFF);
+    decoder->pixels[i] = static_cast<unsigned char>((i * 4 + decoder->mcu * 32) & 0xFF);
   }
-  ++fake_picojpeg::mcu;
+  ++decoder->mcu;
   return 0;
 }

@@ -29,6 +29,18 @@ int main() {
   TestUtils::TestRunner runner("Go app lifecycle");
   renderer.begin();
   game2048Fonts(renderer);
+  miniapps::Host<Core, Event> host;
+  testSetLargestFreeBlock(0);
+  runner.expectFalse(host.start(core, APPS[APP_GO]), "state allocation failure rejects app start");
+  runner.expectTrue(host.active() == nullptr, "failed start leaves no active app");
+  testResetLargestFreeBlock();
+  runner.expectTrue(host.start(core, APPS[APP_GO]), "app starts when memory returns");
+  testSetLargestFreeBlock(0);
+  runner.expectTrue(APPS[APP_GO].enter(core), "reentry reuses the allocated state");
+  host.stop(core);
+  runner.expectFalse(host.start(core, APPS[APP_GO]), "exit releases the state");
+  testResetLargestFreeBlock();
+  reset();
   for (const int width : {0, 1, 20, GfxRenderer::BUTTON_HINT_MAX_TEXT_WIDTH}) {
     const auto label = renderer.truncatedText(THEME.uiFontId, "New game", width);
     runner.expectTrue(renderer.getTextWidth(THEME.uiFontId, label.c_str()) <= width,
@@ -249,7 +261,7 @@ int main() {
 
   launcher.exit(core);
   reset();
-  testSetLargestFreeBlock(0);
+  testSetLargestFreeBlock(512);
   core.pendingAppId = APP_GO;
   launcher.enter(core);
   launcher.render(core);

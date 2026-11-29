@@ -11,6 +11,7 @@
 #include <IppPrintService.h>
 #include <IppTransport.h>
 #include <Logging.h>
+#include <RuntimeState.h>
 #include <SDCardManager.h>
 #include <SdFat.h>
 #include <WiFi.h>
@@ -51,7 +52,7 @@ uint32_t upTimeSeconds() { return millis() / 1000; }
 
 enum class Screen : uint8_t { Connecting, Waiting, PageShowing, Failed };
 
-static struct {
+struct State {
   Screen screen = Screen::Connecting;
   bool needsRender = true;
   bool serverStarted = false;
@@ -66,7 +67,8 @@ static struct {
   char printerUuidUrn[51] = {0};  // urn:uuid: form for IPP
   std::vector<std::string> queue;
   int queueIndex = -1;
-} state;
+};
+RuntimeState<State> state;
 
 Core* s_core = nullptr;
 std::unique_ptr<hal::WifiSession> wifiSession;
@@ -152,8 +154,8 @@ void requestWifiPicker() {
 }
 
 void drawPageHints() {
-  const bool hasPrev = state.queueIndex > 0;
-  const bool hasNext = state.queueIndex >= 0 && state.queueIndex < static_cast<int>(state.queue.size()) - 1;
+  const bool hasPrev = state->queueIndex > 0;
+  const bool hasNext = state->queueIndex >= 0 && state->queueIndex < static_cast<int>(state->queue.size()) - 1;
   ui::ButtonBar buttons("Back", "", hasPrev ? "<" : "", hasNext ? ">" : "");
   const int btnY = renderer.getScreenHeight() - 50;
   renderer.clearArea(0, btnY, renderer.getScreenWidth(), 50, THEME.backgroundColor);
@@ -285,19 +287,19 @@ void savePrintout() {
     snprintf(full, sizeof(full), "%s/%s", QUEUE_DIR, n);
     return SdMan.exists(full);
   };
-  if (!allocatePrintName(state.nextPrintSeq, 64, nameTaken, chosenName, sizeof(chosenName), nextSeq)) {
+  if (!allocatePrintName(state->nextPrintSeq, 64, nameTaken, chosenName, sizeof(chosenName), nextSeq)) {
     LOG_ERR(TAG, "No free printout name");
     return;
   }
-  state.nextPrintSeq = nextSeq;
+  state->nextPrintSeq = nextSeq;
   snprintf(path, sizeof(path), "%s/%s", QUEUE_DIR, chosenName);
   const uint32_t startMs = millis();
   // The exclusive create can fail when the exists hint was wrong. Retry
   // from the next name before giving up on the page.
   bool saved = saveFramebufferAsBmp(path);
   for (int retry = 0; !saved && retry < 8; retry++) {
-    if (!allocatePrintName(state.nextPrintSeq, 64, nameTaken, chosenName, sizeof(chosenName), nextSeq)) break;
-    state.nextPrintSeq = nextSeq;
+    if (!allocatePrintName(state->nextPrintSeq, 64, nameTaken, chosenName, sizeof(chosenName), nextSeq)) break;
+    state->nextPrintSeq = nextSeq;
     snprintf(path, sizeof(path), "%s/%s", QUEUE_DIR, chosenName);
     saved = saveFramebufferAsBmp(path);
   }
@@ -308,8 +310,8 @@ void savePrintout() {
   LOG_INF(TAG, "Saved %s in %lu ms", path, static_cast<unsigned long>(millis() - startMs));
   const char* slash = strrchr(path, '/');
   const char* name = slash ? slash + 1 : path;
-  const int index = retainNewestName(state.queue, MAX_QUEUE_ENTRIES, name);
-  if (index >= 0) state.queueIndex = index;
+  const int index = retainNewestName(state->queue, MAX_QUEUE_ENTRIES, name);
+  if (index >= 0) state->queueIndex = index;
 }
 
 // Sink: rows accumulate silently in the framebuffer; the finished page is
@@ -335,18 +337,18 @@ class PrinterSink final : public ScaledPageSink {
   void onScaledPageEnd(bool ok, uint32_t) override {
     if (!ok) {
       LOG_ERR(TAG, "Print job failed");
-      state.screen = Screen::Waiting;
-      state.needsRender = true;
+      state->screen = Screen::Waiting;
+      state->needsRender = true;
     }
     // A successful page end is provisional. The service may still reject the
     // job on the remaining body, so the commit waits for onJobAccepted().
   }
 
   void onJobAccepted() override {
-    state.jobsPrinted++;
+    state->jobsPrinted++;
     // Persist before stamping hints so the stored page stays clean.
     savePrintout();
-    state.screen = Screen::PageShowing;
+    state->screen = Screen::PageShowing;
     drawPageHints();
     renderer.displayBuffer(papyrix::hal::Display::FULL_REFRESH);
     LOG_INF(TAG, "Page complete in %lu ms, free heap: %d", static_cast<unsigned long>(millis() - pageStartMs_),
@@ -358,10 +360,10 @@ class PrinterSink final : public ScaledPageSink {
 };
 
 void loadQueue() {
-  state.queue.clear();
+  state->queue.clear();
   FsFile dir = SdMan.open(QUEUE_DIR);
   if (!dir) {
-    state.queueIndex = -1;
+    state->queueIndex = -1;
     return;
   }
   if (dir.isDirectory()) {
@@ -373,24 +375,24 @@ void loadQueue() {
       file.getName(name, sizeof(name));
       uint32_t parsedSeq = 0;
       if (name[0] == '.' || !parsePrintSequence(name, parsedSeq)) continue;
-      retainNewestName(state.queue, MAX_QUEUE_ENTRIES, name);
+      retainNewestName(state->queue, MAX_QUEUE_ENTRIES, name);
     }
   }
   dir.close();
   // New names continue past the greatest stored sequence number. Only
   // fully numeric print-<digits>.bmp names count.
-  state.nextPrintSeq = nextPrintSequence(state.queue);
+  state->nextPrintSeq = nextPrintSequence(state->queue);
   // ponytail: entries beyond the cap stay on the SD card, reachable via USB
   // or pruning. Browse the directory on demand if the cap ever matters.
-  state.queueIndex = state.queue.empty() ? -1 : static_cast<int>(state.queue.size()) - 1;
+  state->queueIndex = state->queue.empty() ? -1 : static_cast<int>(state->queue.size()) - 1;
 }
 
 void showQueueEntry(int index) {
-  if (index < 0 || index >= static_cast<int>(state.queue.size())) return;
-  state.queueIndex = index;
+  if (index < 0 || index >= static_cast<int>(state->queue.size())) return;
+  state->queueIndex = index;
 
   FsFile file;
-  const std::string path = std::string(QUEUE_DIR) + "/" + state.queue[index];
+  const std::string path = std::string(QUEUE_DIR) + "/" + state->queue[index];
   if (!SdMan.openFileForRead(TAG, path.c_str(), file)) {
     LOG_ERR(TAG, "Cannot open %s", path.c_str());
     return;
@@ -410,7 +412,7 @@ void showQueueEntry(int index) {
   }
   file.close();
 
-  state.screen = Screen::PageShowing;
+  state->screen = Screen::PageShowing;
   drawPageHints();
   renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
 }
@@ -437,7 +439,7 @@ bool startMdns() {
       {"Duplex", "F"},
   };
   for (const auto& row : txt) MDNS.addServiceTxt("ipp", "tcp", row.key, row.value);
-  MDNS.addServiceTxt("ipp", "tcp", "UUID", static_cast<const char*>(state.printerUuid));
+  MDNS.addServiceTxt("ipp", "tcp", "UUID", static_cast<const char*>(state->printerUuid));
 
   // AirPrint clients only treat an _ipp._tcp service as a driverless printer
   // when it also advertises the "_universal" subtype; without it macOS lists
@@ -455,15 +457,15 @@ bool startMdns() {
 }
 
 void startServices() {
-  state.apMode = s_core->wifi.isAPMode();
-  if (state.apMode) {
-    s_core->wifi.getAPIP(state.ip, sizeof(state.ip));
-    strncpy(state.ssid, AP_SSID, sizeof(state.ssid) - 1);
-    state.ssid[sizeof(state.ssid) - 1] = '\0';
+  state->apMode = s_core->wifi.isAPMode();
+  if (state->apMode) {
+    s_core->wifi.getAPIP(state->ip, sizeof(state->ip));
+    strncpy(state->ssid, AP_SSID, sizeof(state->ssid) - 1);
+    state->ssid[sizeof(state->ssid) - 1] = '\0';
   } else {
-    s_core->wifi.getIpAddress(state.ip, sizeof(state.ip));
+    s_core->wifi.getIpAddress(state->ip, sizeof(state->ip));
   }
-  snprintf(state.printerUri, sizeof(state.printerUri), "ipp://%s:%u/ipp/print", state.ip, IPP_PORT);
+  snprintf(state->printerUri, sizeof(state->printerUri), "ipp://%s:%u/ipp/print", state->ip, IPP_PORT);
   // One stable UUID per device: two readers on one network must not share an
   // identity. The radio MAC supplies the bytes; the version and variant
   // nibbles keep the RFC 4122 shape.
@@ -472,15 +474,15 @@ void startServices() {
     const uint8_t b[6] = {static_cast<uint8_t>(mac >> 40), static_cast<uint8_t>(mac >> 32),
                           static_cast<uint8_t>(mac >> 24), static_cast<uint8_t>(mac >> 16),
                           static_cast<uint8_t>(mac >> 8),  static_cast<uint8_t>(mac)};
-    snprintf(state.printerUuid, sizeof(state.printerUuid), "5c01d2%02x-41%02x-4a%02x-8b%02x-%02x%02x9c3af00d", b[0],
+    snprintf(state->printerUuid, sizeof(state->printerUuid), "5c01d2%02x-41%02x-4a%02x-8b%02x-%02x%02x9c3af00d", b[0],
              b[1], b[2], b[3], b[4], b[5]);
   }
-  snprintf(state.printerUuidUrn, sizeof(state.printerUuidUrn), "urn:uuid:%s", state.printerUuid);
+  snprintf(state->printerUuidUrn, sizeof(state->printerUuidUrn), "urn:uuid:%s", state->printerUuid);
   IppServiceConfig cfg;
   cfg.printerName = PRINTER_NAME;
   cfg.makeAndModel = "PapyriX E-Reader";
-  cfg.printerUri = state.printerUri;
-  cfg.uuidUri = state.printerUuidUrn;             // must match the DNS-SD UUID TXT record
+  cfg.printerUri = state->printerUri;
+  cfg.uuidUri = state->printerUuidUrn;            // must match the DNS-SD UUID TXT record
   cfg.moreInfoUrl = "http://papyrix.local:631/";  // the IPP socket answers GET
 
   sink.reset(new (std::nothrow) PrinterSink());
@@ -491,8 +493,8 @@ void startServices() {
   server.reset(new (std::nothrow) WiFiServer(IPP_PORT));
   if (!connection || !server) {
     LOG_ERR(TAG, "OOM allocating IPP service");
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return;
   }
 
@@ -503,8 +505,8 @@ void startServices() {
     service.reset();
     sink.reset();
     server.reset();
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return;
   }
   server->setNoDelay(true);
@@ -517,14 +519,14 @@ void startServices() {
     service.reset();
     sink.reset();
     server.reset();
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return;
   }
-  state.serverStarted = true;
-  state.screen = Screen::Waiting;
-  state.needsRender = true;
-  LOG_INF(TAG, "IPP printer at %s, free heap: %d", state.printerUri, static_cast<int>(ESP.getFreeHeap()));
+  state->serverStarted = true;
+  state->screen = Screen::Waiting;
+  state->needsRender = true;
+  LOG_INF(TAG, "IPP printer at %s, free heap: %d", state->printerUri, static_cast<int>(ESP.getFreeHeap()));
 }
 
 // Clock-app pattern: silently try stored credentials; if none work, hand off
@@ -545,9 +547,9 @@ void connectAndServe() {
   for (int i = 0; i < count; i++) {
     LOG_INF(TAG, "Trying WiFi: %s", creds[i].ssid);
     if (s_core->wifi.connect(creds[i].ssid, creds[i].password, 15000, nullptr).ok()) {
-      strncpy(state.ssid, creds[i].ssid, sizeof(state.ssid) - 1);
-      state.ssid[sizeof(state.ssid) - 1] = '\0';
-      if (!WIFI_STORE.promoteCredential(state.ssid)) LOG_ERR(TAG, "Could not save WiFi priority");
+      strncpy(state->ssid, creds[i].ssid, sizeof(state->ssid) - 1);
+      state->ssid[sizeof(state->ssid) - 1] = '\0';
+      if (!WIFI_STORE.promoteCredential(state->ssid)) LOG_ERR(TAG, "Could not save WiFi priority");
       startServices();
       return;
     }
@@ -558,30 +560,35 @@ void connectAndServe() {
 }
 
 }  // namespace
-void enter(Core& core) {
+bool enter(Core& core) {
   LOG_INF(TAG, "Printer app enter, free heap: %d", static_cast<int>(ESP.getFreeHeap()));
+  state.reset();
+  if (!state.create()) {
+    core.wifi.shutdown();
+    return false;
+  }
   s_core = &core;
-  state = {};
   wifiSession.reset(new (std::nothrow) hal::WifiSession(core.wifi, core.cpu));
   if (!wifiSession) {
     core.wifi.shutdown();  // the relaunch left the radio on
-    state.screen = Screen::Failed;
-    state.needsRender = true;
-    return;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
+    return true;
   }
 
   if (core.wifi.isConnected() || core.wifi.isAPMode()) {
     startServices();
-    return;
+    return true;
   }
   connectAndServe();
+  return true;
 }
 
 bool update(Core& core) {
   // WifiRadio::isConnected() caches the ownership flag; WiFi.status()
   // observes the live station link.
-  const bool linkUp = state.apMode || (core.wifi.isConnected() && WiFi.status() == WL_CONNECTED);
-  if (state.serverStarted && !linkUp) {
+  const bool linkUp = state->apMode || (core.wifi.isConnected() && WiFi.status() == WL_CONNECTED);
+  if (state->serverStarted && !linkUp) {
     // The station link died. Stop serving; Back leaves the app.
     LOG_ERR(TAG, "WiFi connection lost");
     if (server) server->end();
@@ -591,13 +598,13 @@ bool update(Core& core) {
     sink.reset();
     server.reset();
     wifiSession.reset();  // shuts the radio down and frees the WiFi heap
-    state.serverStarted = false;
-    state.wifiLost = true;
-    state.screen = Screen::Failed;
-    state.needsRender = true;
+    state->serverStarted = false;
+    state->wifiLost = true;
+    state->screen = Screen::Failed;
+    state->needsRender = true;
     return true;
   }
-  if ((state.screen == Screen::Waiting || state.screen == Screen::PageShowing) && state.serverStarted) {
+  if ((state->screen == Screen::Waiting || state->screen == Screen::PageShowing) && state->serverStarted) {
     WiFiClient client = server->accept();
     if (client) {
       const uint32_t startMs = millis();
@@ -622,11 +629,11 @@ bool update(Core& core) {
       }
     }
   }
-  return state.needsRender;
+  return state->needsRender;
 }
 
 static void onButton(Core& core, Button btn) {
-  if (state.screen == Screen::Waiting && btn == Button::Right) {
+  if (state->screen == Screen::Waiting && btn == Button::Right) {
     // Open the printout directory in the file manager. Back stops the app.
     SdMan.ensureDirectoryExists(QUEUE_DIR);
     strncpy(core.pendingDirectory, QUEUE_DIR, sizeof(core.pendingDirectory) - 1);
@@ -635,14 +642,14 @@ static void onButton(Core& core, Button btn) {
   }
   const bool prev = btn == Button::Left || btn == Button::Up;
   const bool next = btn == Button::Right || btn == Button::Down;
-  if (state.queue.empty() || (!prev && !next)) return;
-  if (state.screen == Screen::Waiting) {
-    showQueueEntry(state.queueIndex < 0 ? static_cast<int>(state.queue.size()) - 1 : state.queueIndex);
-  } else if (state.screen == Screen::PageShowing && prev && state.queueIndex > 0) {
-    showQueueEntry(state.queueIndex - 1);
-  } else if (state.screen == Screen::PageShowing && next &&
-             state.queueIndex < static_cast<int>(state.queue.size()) - 1) {
-    showQueueEntry(state.queueIndex + 1);
+  if (state->queue.empty() || (!prev && !next)) return;
+  if (state->screen == Screen::Waiting) {
+    showQueueEntry(state->queueIndex < 0 ? static_cast<int>(state->queue.size()) - 1 : state->queueIndex);
+  } else if (state->screen == Screen::PageShowing && prev && state->queueIndex > 0) {
+    showQueueEntry(state->queueIndex - 1);
+  } else if (state->screen == Screen::PageShowing && next &&
+             state->queueIndex < static_cast<int>(state->queue.size()) - 1) {
+    showQueueEntry(state->queueIndex + 1);
   }
 }
 
@@ -651,22 +658,22 @@ miniapps::Action handleEvent(Core& core, const Event& event, bool menuOpen) {
 }
 
 miniapps::Frame render(Core& core, bool) {
-  state.needsRender = false;
-  if (state.screen == Screen::PageShowing) {
+  state->needsRender = false;
+  if (state->screen == Screen::PageShowing) {
     // The page is drawn straight into the framebuffer as rows decode.
     return {};
   }
 
   renderer.clearScreen(THEME.backgroundColor);
   const bool ink = THEME.primaryTextBlack;
-  if (state.screen == Screen::Connecting) {
+  if (state->screen == Screen::Connecting) {
     renderer.drawCenteredText(THEME.uiFontId, renderer.getScreenHeight() / 2, "Connecting...", ink);
     renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
     return {};
   }
-  if (state.screen == Screen::Failed) {
+  if (state->screen == Screen::Failed) {
     renderer.drawCenteredText(THEME.uiFontId, renderer.getScreenHeight() / 2,
-                              state.wifiLost ? "WiFi connection lost" : "Printer start failed", ink);
+                              state->wifiLost ? "WiFi connection lost" : "Printer start failed", ink);
     ui::ButtonBar buttons("Back", "", "", "");
     ui::buttonBar(renderer, THEME, buttons);
     renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
@@ -677,23 +684,23 @@ miniapps::Frame render(Core& core, bool) {
   const int lineH = renderer.getLineHeight(THEME.uiFontId);
   int y = THEME.screenMarginTop + renderer.getLineHeight(THEME.readerFontId) + 16;
   char line[96];
-  snprintf(line, sizeof(line), "WiFi: %s", state.apMode ? AP_SSID : (state.ssid[0] ? state.ssid : "connected"));
+  snprintf(line, sizeof(line), "WiFi: %s", state->apMode ? AP_SSID : (state->ssid[0] ? state->ssid : "connected"));
   ui::text(renderer, THEME, y, line);
   y += lineH + 6;
-  snprintf(line, sizeof(line), "IP: %s", state.ip);
+  snprintf(line, sizeof(line), "IP: %s", state->ip);
   ui::text(renderer, THEME, y, line);
   y += lineH + 6;
   ui::text(renderer, THEME, y, "Protocol: IPP");
   y += lineH + 6;
-  snprintf(line, sizeof(line), "URI: %s", state.printerUri);
+  snprintf(line, sizeof(line), "URI: %s", state->printerUri);
   y += ui::textWrapped(renderer, THEME, y, line, 2) * lineH + 16;
 
-  if (state.jobsPrinted > 0) {
-    snprintf(line, sizeof(line), "%lu page(s) printed", static_cast<unsigned long>(state.jobsPrinted));
+  if (state->jobsPrinted > 0) {
+    snprintf(line, sizeof(line), "%lu page(s) printed", static_cast<unsigned long>(state->jobsPrinted));
     ui::text(renderer, THEME, y, line);
     y += lineH + 6;
   }
-  snprintf(line, sizeof(line), "%d printout(s) in %s", static_cast<int>(state.queue.size()), QUEUE_DIR);
+  snprintf(line, sizeof(line), "%d printout(s) in %s", static_cast<int>(state->queue.size()), QUEUE_DIR);
   ui::text(renderer, THEME, y, line);
   y += lineH + 6;
   renderer.drawText(THEME.uiFontId, THEME.screenMarginSide + THEME.itemPaddingX, y, "Waiting for print...", ink,
@@ -702,7 +709,7 @@ miniapps::Frame render(Core& core, bool) {
   const int factsBottom = THEME.screenMarginTop + renderer.getLineHeight(THEME.readerFontId) + 16 + 7 * (lineH + 6);
   const int barTop = renderer.getScreenHeight() - 50;
   ui::printerLogo(renderer, THEME, renderer.getScreenWidth() / 2, (factsBottom + barTop) / 2);
-  ui::ButtonBar buttons("Exit", "", state.queue.empty() ? "" : "<", "Files");
+  ui::ButtonBar buttons("Exit", "", state->queue.empty() ? "" : "<", "Files");
   ui::buttonBar(renderer, THEME, buttons);
   renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
   return {};
@@ -710,15 +717,15 @@ miniapps::Frame render(Core& core, bool) {
 
 void exit(Core& core) {
   LOG_INF(TAG, "Printer app exit");
-  if (state.serverStarted && server) server->end();
+  if (!state) return;
+  if (state->serverStarted && server) server->end();
   MDNS.end();
   connection.reset();
   service.reset();
   sink.reset();
   server.reset();
-  state.serverStarted = false;
-  std::vector<std::string>().swap(state.queue);  // free the printout list's heap
-  wifiSession.reset();                           // shuts the radio down and frees the WiFi heap
+  wifiSession.reset();  // shuts the radio down and frees the WiFi heap
+  state.reset();
   s_core = nullptr;
 }
 

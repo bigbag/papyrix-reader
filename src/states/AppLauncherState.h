@@ -30,6 +30,7 @@ class AppLauncherState : public State {
   GfxRenderer& renderer_;
   miniapps::Host<Core, Event> app_;
   bool goNetwork_;
+  bool launchFailed_ = false;
 
   ui::AppMenuView menuView_;
 

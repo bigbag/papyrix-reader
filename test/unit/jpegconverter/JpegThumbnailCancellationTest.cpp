@@ -1,12 +1,14 @@
-#include "test_utils.h"
-
 #include <ImageConverter.h>
+#include <JpegToBmpConverter.h>
 #include <SDCardManager.h>
 #include <platform_stubs.h>
+#include <picojpeg.h>
 
 #include <cstdint>
 #include <cstring>
 #include <string>
+
+#include "test_utils.h"
 
 namespace {
 
@@ -57,7 +59,6 @@ int main() {
   runner.expectEq(8, read32Signed(output, 18), "small JPEG width is not upscaled");
   runner.expectEq(-16, read32Signed(output, 22), "JPEG output is top-down at native height");
 
-
   SdMan.remove("/cover.bmp");
   int checks = 0;
   config.shouldAbort = [&checks]() { return ++checks >= 5; };
@@ -72,11 +73,22 @@ int main() {
   runner.expectFalse(SdMan.exists("/scan-cancelled.bmp"), "scan-cancelled JPEG is not published");
 
   config.shouldAbort = nullptr;
+  FsFile input;
+  input.setBuffer(makeBaselineJpeg());
+  FsFile outputFile;
   testSetLargestFreeBlock(1);
+  runner.expectFalse(JpegToBmpConverter::jpegFileToBmpStream(input, outputFile),
+                     "decoder workspace allocation failure stops conversion");
+  runner.expectTrue(outputFile.getBuffer().empty(), "decoder workspace allocation failure writes no output");
+  testResetLargestFreeBlock();
+
+  testSetLargestFreeBlock(sizeof(pjpeg_decoder_t));
   runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/oom.bmp", config),
                      "unsafe JPEG working set is refused");
   testResetLargestFreeBlock();
   runner.expectFalse(SdMan.exists("/oom.bmp"), "OOM JPEG is not published");
+  runner.expectTrue(ImageConverterFactory::convertToBmp("/cover.img", "/after-oom.bmp", config),
+                    "JPEG conversion recovers after workspace allocation failure");
 
   return runner.allPassed() ? 0 : 1;
 }

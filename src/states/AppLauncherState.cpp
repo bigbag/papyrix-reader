@@ -29,6 +29,7 @@ void AppLauncherState::enter(Core& core) {
   LOG_INF(TAG, "Entering");
   app_.stop(core);
   goNetwork_ = false;
+  launchFailed_ = false;
 
   menuView_.appCount = APP_COUNT;
   menuView_.itemCount = APP_COUNT + ui::AppMenuView::EXTRA_COUNT;
@@ -52,9 +53,15 @@ void AppLauncherState::exit(Core& core) {
 }
 
 void AppLauncherState::resumeClock(Core& core, const clock_app::ResumeRecord& record) {
+  if (!clock_app::resumeInteractive(core, &record)) {
+    clock_app::clearResume();
+    LOG_ERR(TAG, "Could not resume Clock");
+    snprintf(core.buf.text, sizeof(core.buf.text), "Could not resume Clock. Check the SD card or restart.");
+    launchFailed_ = true;
+    return;
+  }
   app_.restore(APPS[APP_CLOCK]);
   menuView_.needsRender = false;
-  clock_app::resumeInteractive(core, &record);
 }
 
 void AppLauncherState::activateMenuItem(Core& core) {
@@ -76,7 +83,7 @@ void AppLauncherState::activateMenuItem(Core& core) {
 
 StateTransition AppLauncherState::update(Core& core) {
   Event e;
-  while (core.events.pop(e)) {
+  while (!launchFailed_ && core.events.pop(e)) {
     if (e.type == EventType::ButtonLongPress && e.button == Button::Power) {
       if (!requestSleep(core)) continue;
       return StateTransition::to(StateId::Sleep);
@@ -130,6 +137,11 @@ StateTransition AppLauncherState::update(Core& core) {
     }
   }
 
+  if (launchFailed_) {
+    core.events.clear();
+    return StateTransition::to(StateId::Error);
+  }
+
   if (app_.active()) {
     if (app_.keepAwake()) core.input.resetIdleTimer();
     app_.update(core);
@@ -180,11 +192,10 @@ StateTransition AppLauncherState::update(Core& core) {
     if (result != clock_app::StandbyResult::DisplayError && core.display.recover() != hal::Display::InitResult::Ok) {
       result = clock_app::StandbyResult::DisplayError;
     }
-    if (result == clock_app::StandbyResult::Interactive) {
-      clock_app::resumeInteractive(core, nullptr);
+    if (result == clock_app::StandbyResult::Interactive && clock_app::resumeInteractive(core, nullptr)) {
       app_.closeMenu();
     } else {
-      app_.abandon();
+      app_.stop(core);
       menuView_.needsRender = true;
       if (result == clock_app::StandbyResult::TimeRequired) {
         core.pendingSync = SyncMode::NtpSync;
@@ -218,7 +229,16 @@ void AppLauncherState::render(Core& core) {
 void AppLauncherState::launchApp(Core& core, int8_t appId) {
   if (appId < 0 || static_cast<unsigned>(appId) >= APP_COUNT) return;
   LOG_INF(TAG, "Launching app: %s", APPS[appId].name);
-  if (app_.start(core, APPS[appId])) menuView_.needsRender = false;
+  if (app_.start(core, APPS[appId])) {
+    menuView_.needsRender = false;
+  } else {
+    LOG_ERR(TAG, "Could not launch %s", APPS[appId].name);
+    if (!app_.active()) {
+      snprintf(core.buf.text, sizeof(core.buf.text), "Could not open %s. Check the SD card or restart.",
+               APPS[appId].name);
+      launchFailed_ = true;
+    }
+  }
 }
 
 bool AppLauncherState::requestSleep(Core& core) {
