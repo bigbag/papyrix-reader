@@ -189,6 +189,7 @@ test-tools: ## Host-tool tests (packaging, HTML, clock simulators)
 	@python3 test/scripts/test_webserver_build.py
 	@python3 test/scripts/test_webserver_smoke.py
 	@python3 test/scripts/test_esp_netif_timer_patch.py
+	@python3 test/scripts/test_esp_event_worker.py
 	@python3 scripts/test_select_usb_upload_port.py
 	@python3 scripts/test_capture_serial.py
 

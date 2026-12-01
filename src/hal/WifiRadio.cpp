@@ -12,6 +12,13 @@
 
 #define TAG "NETWORK"
 
+#if PAPYRIX_C3_WIFI_EVENT_WORKER
+#include <esp_err.h>
+
+extern "C" esp_err_t papyrix_start_default_event_worker();
+extern "C" esp_err_t papyrix_stop_default_event_worker();
+#endif
+
 namespace papyrix::hal {
 
 namespace {
@@ -30,6 +37,9 @@ Result<void> WifiRadio::init() {
   if (initialized_) {
     return Ok();
   }
+#if PAPYRIX_C3_WIFI_EVENT_WORKER
+  if (papyrix_start_default_event_worker() != ESP_OK) return ErrVoid(Error::NetworkFailed);
+#endif
 
   if (!WiFi.mode(WIFI_STA)) {
     LOG_ERR(TAG, "Could not enable STA mode");
@@ -58,6 +68,11 @@ void WifiRadio::shutdown() {
   connected_ = false;
   apMode_ = false;
   scanInProgress_ = false;
+#if PAPYRIX_C3_WIFI_EVENT_WORKER
+  if (const auto result = papyrix_stop_default_event_worker(); result != ESP_OK) {
+    LOG_ERR(TAG, "Could not stop WiFi event worker: %s", esp_err_to_name(result));
+  }
+#endif
   LOG_INF(TAG, "WiFi shut down");
 }
 
@@ -244,6 +259,9 @@ int WifiRadio::getScanResults(WifiNetwork* out, int maxCount) {
 Result<void> WifiRadio::startAP(const char* ssid, const char* password) {
   shutdown();
   if (WiFi.getMode() != WIFI_OFF) return ErrVoid(Error::NetworkFailed);
+#if PAPYRIX_C3_WIFI_EVENT_WORKER
+  if (papyrix_start_default_event_worker() != ESP_OK) return ErrVoid(Error::NetworkFailed);
+#endif
   WiFi.persistent(false);
   LOG_INF(TAG, "Starting AP: %s", ssid);
   if (!WiFi.mode(WIFI_AP)) {
