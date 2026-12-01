@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the C3 event worker queue, stop, and restart on the host."""
+"""Check the default Wi-Fi event worker queue, stop, and restart on the host."""
 
 import argparse
 import os
@@ -220,7 +220,7 @@ def main():
         case = work / 'test.c'
         exe = work / ('test.exe' if os.name == 'nt' else 'test')
         case.write_text(SCENARIO)
-        subprocess.run([os.environ.get('CC', 'cc'), '-std=c17', '-DPAPYRIX_C3_WIFI_EVENT_WORKER=1',
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c17', '-DPAPYRIX_COOPERATIVE_WIFI_EVENT_WORKER=1',
                         '-I', str(work), '-I', str(ROOT / 'src/hal'), '-I', env.includes[1],
                         str(case), '-o', str(exe)], check=True)
         return subprocess.run([str(exe)], cwd=work).returncode

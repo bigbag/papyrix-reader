@@ -1,4 +1,4 @@
-#if PAPYRIX_C3_WIFI_EVENT_WORKER
+#if PAPYRIX_COOPERATIVE_WIFI_EVENT_WORKER
 #include <esp_attr.h>
 #include <sdkconfig.h>
 

@@ -142,6 +142,8 @@ Clock keeps board-specific standby and recovery in the firmware. A failed standb
 
 Wi-Fi starts on demand. The web server provides file management and upload functions. Calibre provides wireless book transfer. RTC and NTP services maintain system time where available.
 
+On X3, X4, and X4 Pro, the default Wi-Fi event task stops when the radio turns off. The event queue and registrations stay in memory. The next Wi-Fi session starts the task again.
+
 Firmware updates validate a PapyriX board tag before flash erase when one is present. The combined X3/X4 image is one compatibility class. Pro, Classic, Sticky, and M4 use separate tags. Images without a PapyriX tag can pass the MCU, integrity, and slot-size checks. The tag check helps prevent accidental wrong-board updates. It does not authenticate firmware.
 
 `lib/Ipp` is the IPP print server core. It parses the IPP wire protocol (RFC 8010/8011). It decodes Apple raster and PWG raster streams row by row. It scales each page onto the 1-bit panel framebuffer with box downsample and Floyd-Steinberg dither. The core has no Arduino types.

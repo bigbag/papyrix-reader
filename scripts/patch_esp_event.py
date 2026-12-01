@@ -1,4 +1,4 @@
-"""Make the default C3 event worker stop after a queue marker."""
+"""Stop the default Wi-Fi event worker after a queue marker."""
 
 import hashlib
 from pathlib import Path
@@ -15,7 +15,7 @@ def prepare(env):
     if (hashlib.sha256(source.encode()).hexdigest(), hashlib.sha256(default.encode()).hexdigest()) != (
         EVENT_SOURCE_SHA256, DEFAULT_SOURCE_SHA256
     ):
-        raise RuntimeError("ESP-IDF event source changed; review the C3 default loop lifecycle")
+        raise RuntimeError("ESP-IDF event source changed; review the default loop lifecycle")
 
     source = source.replace(
         "        err = esp_event_loop_run(event_loop, portMAX_DELAY);\n",
