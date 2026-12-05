@@ -120,6 +120,8 @@ bool failSettingsRemove = false;
 bool failSettingsOpen = false, failSettingsRead = false, failSettingsExists = false;
 bool falseSettingsExists = false;
 size_t settingsWriteLimit = SIZE_MAX;
+const char* sizeOverridePath = nullptr;
+uint64_t fileSizeOverride = 0;
 int updateOpens = 0, destructiveOps = 0;
 const char* cutSettingsPath = nullptr;
 struct SettingsPowerCut {};
@@ -147,7 +149,9 @@ struct FsFile {
     data = &found->second;
     return true;
   }
-  size_t fileSize() const { return data->size(); }
+  uint64_t fileSize() const {
+    return sizeOverridePath && path == sizeOverridePath ? fileSizeOverride : data->size();
+  }
   int read(uint8_t* out, size_t length) {
     if (failSettingsRead && failureApplies()) return -1;
     const size_t count = std::min(length, data->size()) -
@@ -582,6 +586,8 @@ void saveSettings(Core&) {}
 @POMODORO_EXIT@
 }
 namespace imageviewer_app {
+// Match the ESP32 size width in the extracted settings code.
+using size_t = uint32_t;
 @IMAGE_CONSTANTS@
 static constexpr uint32_t SLIDESHOW_INTERVALS[] = {0, 30000, 60000, 300000};
 static constexpr int SLIDESHOW_COUNT = 4;
@@ -900,6 +906,21 @@ int main(int argc, char** argv) {
     assert(imageviewer_app::enter(core));
     assert(imageviewer_app::state->slideshowSetting == 2);
     imageviewer_app::exit(core);
+    return 0;
+  }
+  if (scenario == "image-file-size") {
+    using namespace imageviewer_app;
+    assert(imageviewer_app::enter(core));
+    imageviewer_app::onMenuButton(core, Button::Right);
+    imageviewer_app::onMenuButton(core, Button::Right);
+    imageviewer_app::exit(core);
+    sizeOverridePath = SETTINGS_RECORDS[1];
+    for (uint64_t length : {UINT64_C(13), UINT64_C(14), UINT64_C(0x10000000d)}) {
+      fileSizeOverride = length;
+      assert(imageviewer_app::enter(core));
+      assert(imageviewer_app::state->slideshowSetting == (length == 13 ? 2 : 1));
+      imageviewer_app::exit(core);
+    }
     return 0;
   }
   if (scenario == "image-generation") {
@@ -1770,7 +1791,7 @@ def main():
             "lifecycle",
             "utility-lifecycle",
             "clock-entry-failure", "launcher-entry-errors", "image-persistence", "image-write-errors",
-            "image-read-errors", "image-generation", "image-interruption",
+            "image-read-errors", "image-generation", "image-interruption", "image-file-size",
             "sync-hostnames",
         )
         for scenario in scenarios:

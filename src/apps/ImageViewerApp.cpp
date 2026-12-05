@@ -76,8 +76,9 @@ static SettingsRead readSettingsFile(Core& core, const char* path, uint8_t* buf,
     if (!opened) return SettingsRead::Missing;
     file = std::move(next);
   }
-  length = file.fileSize();
-  if (length > capacity) return file.close() ? SettingsRead::Invalid : SettingsRead::IOError;
+  const uint64_t fileSize = file.fileSize();
+  if (fileSize > capacity) return file.close() ? SettingsRead::Invalid : SettingsRead::IOError;
+  length = fileSize;
   const int read = file.read(buf, length);
   const bool closed = file.close();
   return read < 0 || static_cast<size_t>(read) != length || !closed ? SettingsRead::IOError : SettingsRead::Valid;

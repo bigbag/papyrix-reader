@@ -64,6 +64,9 @@ static TaskHandle_t current;
 static jmp_buf scheduler;
 static TickType_t ticks;
 static bool runOnDelay;
+static size_t largestFreeBlock = ESP_TASKD_EVENT_STACK;
+static bool failTaskCreation;
+static size_t heap_caps_get_largest_free_block(unsigned caps) { (void)caps; return largestFreeBlock; }
 static const char eventBase[] = "payload", cleanupBase[] = "cleanup";
 static const char* const esp_event_handler_cleanup = cleanupBase;
 static void esp_event_loop_run_task(void* args);
@@ -93,6 +96,7 @@ static int xTaskCreatePinnedToCore(void (*entry)(void*), const char* name, int s
                                    int priority, TaskHandle_t* out, int core) {
     (void)name; (void)stack; (void)priority; (void)core;
     assert(!task.live);
+    if (failTaskCreation) return 0;
     task = (struct Task){entry, arg, true};
     *out = &task;
     return pdPASS;
@@ -146,28 +150,49 @@ int main(void) {
     SLIST_INSERT_HEAD(&loop.loop_nodes, &node, next);
     SLIST_INSERT_HEAD(&node.handlers, &handler, next);
     s_default_loop = &loop;
+    largestFreeBlock = ESP_TASKD_EVENT_STACK - 1;
+    assert(papyrix_start_default_event_worker() == ESP_ERR_NO_MEM);
+    assert(!task.live && !loop.task);
+    largestFreeBlock = ESP_TASKD_EVENT_STACK;
+    failTaskCreation = true;
+    assert(papyrix_start_default_event_worker() == ESP_ERR_NO_MEM);
+    assert(!task.live && !loop.task);
+    failTaskCreation = false;
     assert(papyrix_start_default_event_worker() == ESP_OK);
+    largestFreeBlock = 0;
+    assert(papyrix_start_default_event_worker() == ESP_OK);
+    largestFreeBlock = ESP_TASKD_EVENT_STACK;
     enqueue(1);
 
     assert(papyrix_stop_default_event_worker() == ESP_ERR_TIMEOUT);
-    assert(papyrix_start_default_event_worker() == ESP_ERR_INVALID_STATE);
     enqueue(2);
     runOnDelay = true;
-    assert(papyrix_stop_default_event_worker() == ESP_OK);
+    largestFreeBlock = ESP_TASKD_EVENT_STACK - 1;
+    assert(papyrix_start_default_event_worker() == ESP_ERR_NO_MEM);
     assert(!task.live && lastId == 1);
+    largestFreeBlock = ESP_TASKD_EVENT_STACK;
     assert(papyrix_start_default_event_worker() == ESP_OK);
-    assert(lastId == 2);
+    assert(task.live && lastId == 2);
     enqueue(3);
+    runOnDelay = false;
+    assert(papyrix_stop_default_event_worker() == ESP_ERR_TIMEOUT);
+    const TickType_t beforeRestart = xTaskGetTickCount();
+    assert(papyrix_start_default_event_worker() == ESP_ERR_TIMEOUT);
+    assert(xTaskGetTickCount() - beforeRestart == pdMS_TO_TICKS(100));
+    enqueue(4);
+    runOnDelay = true;
+    assert(papyrix_start_default_event_worker() == ESP_OK);
+    assert(task.live && lastId == 4);
     assert(papyrix_stop_default_event_worker() == ESP_OK);
-    assert(!task.live && lastId == 3);
+    assert(!task.live);
 
     assert(papyrix_start_default_event_worker() == ESP_OK);
-    for (int id = 4; id <= 7; ++id) enqueue(id);
+    for (int id = 5; id <= 8; ++id) enqueue(id);
     runOnDelay = false;
     assert(papyrix_stop_default_event_worker() == ESP_ERR_TIMEOUT);
     assert(papyrix_start_default_event_worker() == ESP_OK);
     schedule(esp_event_loop_run_task, &loop);
-    assert(lastId == 7);
+    assert(lastId == 8);
     runOnDelay = true;
     assert(papyrix_stop_default_event_worker() == ESP_OK);
     assert(!task.live);
@@ -216,6 +241,7 @@ def main():
             '#include "esp_event.h"\nstatic esp_event_loop_handle_t s_default_loop;\n')
         (work / 'esp_event.h').write_text(PUBLIC_TYPES)
         (work / 'esp_attr.h').touch()
+        (work / 'esp_heap_caps.h').write_text('#pragma once\n#define MALLOC_CAP_8BIT 1\n')
         (work / 'sdkconfig.h').touch()
         case = work / 'test.c'
         exe = work / ('test.exe' if os.name == 'nt' else 'test')
