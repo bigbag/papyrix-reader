@@ -13,6 +13,7 @@
 #define O_RDWR 0x02
 #define O_CREAT 0x40
 #define O_TRUNC 0x80
+#define O_EXCL 0x100
 
 // FsFile backed by real FILE* I/O (inherits Print for stream compatibility)
 class FsFile : public Print {
@@ -42,13 +43,15 @@ class FsFile : public Print {
   bool open(const char* path, int mode) {
     close();
     const char* fmode;
-    if (mode & O_WRONLY) {
+    if ((mode & O_CREAT) && (mode & O_EXCL)) {
+      fmode = "w+bx";
+    } else if (mode & O_WRONLY) {
       if (mode & O_TRUNC)
         fmode = "wb";
       else
         fmode = "r+b";
     } else if (mode & O_RDWR) {
-      if (mode & O_CREAT)
+      if (mode & O_TRUNC)
         fmode = "w+b";
       else
         fmode = "r+b";
@@ -57,7 +60,7 @@ class FsFile : public Print {
     }
 
     fp_ = fopen(path, fmode);
-    if (!fp_ && (mode & O_CREAT)) {
+    if (!fp_ && (mode & O_CREAT) && !(mode & O_EXCL)) {
       fp_ = fopen(path, "w+b");
     }
     if (!fp_) return false;
@@ -111,9 +114,7 @@ class FsFile : public Print {
   }
 
   // Overload matching SdFat's char* signature (used by Fb2 section file generation).
-  size_t write(const char* buf, size_t len) {
-    return write(reinterpret_cast<const uint8_t*>(buf), len);
-  }
+  size_t write(const char* buf, size_t len) { return write(reinterpret_cast<const uint8_t*>(buf), len); }
 
   bool seek(size_t pos) {
     if (!fp_) return false;

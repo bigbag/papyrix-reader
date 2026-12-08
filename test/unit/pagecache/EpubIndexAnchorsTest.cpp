@@ -182,8 +182,8 @@ int main() {
       }
       return true;
     }, nullptr, "OEBPS/", images,
-    [&](const std::string& href, Print& out, size_t chunk, BuildArena* scratch) {
-      return epub->readItemContentsToStream(href, out, chunk, nullptr, scratch);
+    [&](const std::string& href, Print& out, size_t chunk, BuildArena* scratch) -> StreamReadResult {
+      return epub->readItemContentsToStreamDetailed(href, out, chunk, nullptr, scratch);
     });
     runner.expectTrue(direct.parseAndBuildPages() && !direct.wasAborted(), "Parse complete source XHTML");
     runner.expectEqual(expectedWords, referenceWords, "Every source word survives in order");
@@ -380,7 +380,7 @@ int main() {
     const auto path = epub->getCachePath() + "/pages.bin";
     PageCache cache(path);
     runner.expectTrue(cache.create(initial, config, 1) && cache.isPartial(), "Styled partial cache is created");
-    const auto committedBytes = SdMan.getWrittenData(path);
+    const auto committedBytes = SdMan.getWrittenData(cache.storagePath());
     Snapshot committedPage;
     appendPage(committedPage, *cache.loadPage(0));
     initial.reset();
@@ -390,7 +390,8 @@ int main() {
     EpubChapterParser parser(fresh, 0, renderer, config, "");
     SdMan.remove(bookPath);
     runner.expectFalse(cache.extend(parser, 1), "CSS preparation failure fails cold extension");
-    runner.expectEqual(committedBytes, SdMan.getWrittenData(path), "Failed extension preserves committed bytes");
+    runner.expectEqual(committedBytes, SdMan.getWrittenData(cache.storagePath()),
+                       "Failed extension preserves committed bytes");
     PageCache reopened(path);
     runner.expectTrue(reopened.load(config) && reopened.isPartial(), "Failed extension remains retryable");
     Snapshot restoredPage;

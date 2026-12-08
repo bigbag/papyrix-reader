@@ -22,17 +22,23 @@ enum class BmpReaderError : uint8_t {
   BufferTooSmall,
   OomRowBuffer,
   ShortReadRow,
+  InvalidData,
 };
 
 class Bitmap {
  public:
   static const char* errorToString(BmpReaderError) { return "stub"; }
+  static bool isTransientError(BmpReaderError error) {
+    return error == BmpReaderError::FileInvalid || error == BmpReaderError::SeekStartFailed ||
+           error == BmpReaderError::SeekPixelDataFailed || error == BmpReaderError::ShortReadRow;
+  }
 
   explicit Bitmap(FsFile&, bool = false) {}
   ~Bitmap() = default;
-  BmpReaderError parseHeaders() { return BmpReaderError::FileInvalid; }
+  BmpReaderError parseHeaders() { return BmpReaderError::InvalidData; }
   BmpReaderError readRow(uint8_t*, uint8_t*, int) const { return BmpReaderError::FileInvalid; }
   BmpReaderError rewindToData() const { return BmpReaderError::FileInvalid; }
+  bool hasCompletePixelData() const { return false; }
   int getWidth() const { return 0; }
   int getHeight() const { return 0; }
   bool isTopDown() const { return false; }

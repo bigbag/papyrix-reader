@@ -3,6 +3,7 @@
 #include <PageCache.h>
 #include <RenderConfig.h>
 #include <SDCardManager.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 
 #include <memory>
@@ -52,6 +53,22 @@ int main() {
     runner.expectEq(uint32_t{50}, loaded.pageCount(), "cache retains all source pages");
     runner.expectFalse(loaded.isPartial(), "cache records the end of the book");
     runner.expectTrue(loaded.loadPage(49) != nullptr, "last source page remains readable");
+  }
+  {
+    SdMan.reset();
+    testResetLargestFreeBlock();
+    SlowParser initial;
+    PageCache cache("/cache/low-memory.bin");
+    runner.expectTrue(cache.create(initial, config, 1), "low-memory fixture is created");
+    const std::string committed = cache.storagePath();
+    testSetLargestFreeBlock(0);
+    SlowParser replacement;
+    runner.expectFalse(cache.create(replacement, config, 0), "LUT growth fails without a large enough block");
+    testResetLargestFreeBlock();
+    PageCache reopened("/cache/low-memory.bin");
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 1 && reopened.loadPage(0),
+                      "allocation failure preserves committed pages");
+    runner.expectTrue(reopened.storagePath() == committed, "allocation failure preserves the selected payload");
   }
   return runner.allPassed() ? 0 : 1;
 }

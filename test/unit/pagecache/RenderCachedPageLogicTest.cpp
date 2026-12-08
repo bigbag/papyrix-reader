@@ -211,15 +211,24 @@ struct ReaderCacheState {
       if (needsExtension) {
         createOrExtendCache();
       }
-      return true;
+      return pageCache && pageNum < pageCache->pageCount();
     }
 
     if (!isPartial) return false;
 
-    createOrExtendCache();
+    while (pageCache && pageCache->isPartial() && pageNum >= pageCache->pageCount()) {
+      const uint16_t previousCount = pageCache->pageCount();
+      createOrExtendCache();
+      if (!pageCache || pageCache->pageCount() <= previousCount) break;
+    }
 
-    pageCount = pageCache ? pageCache->pageCount() : 0;
-    return pageNum < pageCount;
+    if (pageCache && !pageCache->isPartial() && pageNum >= pageCache->pageCount()) {
+      const uint16_t completedPages = pageCache->pageCount();
+      currentSectionPage = completedPages > 0 ? static_cast<int>(completedPages - 1) : 0;
+      return currentSectionPage >= 0 && static_cast<uint32_t>(currentSectionPage) < pageCache->pageCount();
+    }
+
+    return pageCache && pageNum < pageCache->pageCount();
   }
 
   // Simulates backgroundCacheImpl failure recovery.
@@ -588,15 +597,25 @@ int main() {
     runner.expectEq(static_cast<uint16_t>(20), state.pageCache->pageCount(), "ensure_extend_new_count");
   }
 
-  // Test 20: Page beyond partial cache - single extension not sufficient
+  // Test 20: A distant page requires repeated extension until it is cached.
   {
     ReaderCacheState state;
     state.totalPagesForChapter = 25;
-    state.createOrExtendCache();  // 10 pages, partial
+    state.createOrExtendCache();
 
-    // Page 22 needs more than one extension (10+10=20, 22 >= 20)
-    runner.expectFalse(state.ensurePageCached(22), "ensure_extend_insufficient");
-    runner.expectEq(static_cast<uint16_t>(20), state.pageCache->pageCount(), "ensure_extend_insufficient_count");
+    runner.expectTrue(state.ensurePageCached(22), "ensure_distant_page_reaches_page");
+    runner.expectEq(static_cast<uint16_t>(25), state.pageCache->pageCount(), "ensure_distant_page_complete");
+  }
+
+  // Test 20b: Completion below the target clamps to the actual last page.
+  {
+    ReaderCacheState state;
+    state.totalPagesForChapter = 15;
+    state.createOrExtendCache();
+
+    runner.expectTrue(state.ensurePageCached(22), "ensure_completed_below_target_uses_last_page");
+    runner.expectEq(static_cast<uint16_t>(15), state.pageCache->pageCount(), "ensure_completed_below_target_count");
+    runner.expectEq(14, state.currentSectionPage, "ensure_completed_below_target_clamps");
   }
 
   // Test 21: First page of cache always available

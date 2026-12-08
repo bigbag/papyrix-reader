@@ -9,6 +9,7 @@
 #include <Page.h>
 #include <SDCardManager.h>
 #include <Utf8.h>
+#include <ZipFile.h>
 #include <core/PerfLog.h>
 #include <esp_heap_caps.h>
 #include <expat.h>
@@ -268,7 +269,8 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
         FsFile bmpFile;
         if (SdMan.openFileForRead("EHP", cachedPath, bmpFile)) {
           Bitmap bitmap(bmpFile, false);
-          if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+          const auto headerResult = bitmap.parseHeaders();
+          if (headerResult == BmpReaderError::Ok && bitmap.hasCompletePixelData()) {
             // Skip tiny decorative images (e.g. 1px-tall line separators) - invisible on e-paper
             if (bitmap.getWidth() < 20 || bitmap.getHeight() < 20) {
               bmpFile.close();
@@ -292,10 +294,17 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
             self->depth += 1;
             return;
           } else {
+            bmpFile.close();
+            if (Bitmap::isTransientError(headerResult)) {
+              self->imageRetryRequired_ = true;
+            } else {
+              SdMan.remove(cachedPath.c_str());
+              self->imageRetryRequired_ = true;
+            }
             LOG_ERR(TAG, "BMP parse failed for cached image");
           }
-          bmpFile.close();
         } else {
+          self->imageRetryRequired_ = true;
           LOG_ERR(TAG, "Failed to open cached BMP: %s", cachedPath.c_str());
         }
       }
@@ -1349,6 +1358,29 @@ void ChapterHtmlSlimParser::makePages() {
   }
 }
 
+namespace {
+enum class ImageMarkerState { Legacy, Permanent, ReadError };
+
+ImageMarkerState readImageMarker(const std::string& path) {
+  FsFile file;
+  if (!SdMan.openFileForRead(TAG, path, file)) return ImageMarkerState::ReadError;
+  uint8_t value = 0;
+  const int count = file.read(&value, 1);
+  file.close();
+  if (count < 0) return ImageMarkerState::ReadError;
+  return count == 1 && value == 1 ? ImageMarkerState::Permanent : ImageMarkerState::Legacy;
+}
+
+bool writePermanentImageMarker(const std::string& path) {
+  FsFile file;
+  if (!SdMan.openFileForWrite(TAG, path, file)) return false;
+  const uint8_t value = 1;
+  const bool written = file.write(&value, 1) == 1 && file.sync();
+  file.close();
+  return written;
+}
+}  // namespace
+
 std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
   // Check abort before starting image processing
   if (externalAbortCallback_ && externalAbortCallback_()) {
@@ -1362,23 +1394,12 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
     return "";
   }
 
-  // Skip remaining images after too many consecutive failures
-  if (consecutiveImageFailures_ >= MAX_CONSECUTIVE_IMAGE_FAILURES) {
-    LOG_DBG(TAG, "Skipping image - too many failures");
-    return "";
-  }
-
   // Resolve relative path from chapter base
   std::string resolvedPath = FsHelpers::normalisePath(chapterBasePath + src);
 
   // Generate cache filename from hash
   size_t srcHash = std::hash<std::string>{}(resolvedPath);
 
-  // Session blacklist: image already failed with timeout/OOM this boot
-  if (sessionFailedImageHashes().count(srcHash)) {
-    LOG_DBG(TAG, "Skipping session-blacklisted image: %s", resolvedPath.c_str());
-    return "";
-  }
   std::string cachedBmpPath = imageCachePath + "/" + std::to_string(srcHash) + ".bmp";
 
   // Check if already cached
@@ -1387,20 +1408,26 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
     return cachedBmpPath;
   }
 
-  // Check for failed marker
-  std::string failedMarker = imageCachePath + "/" + std::to_string(srcHash) + ".failed";
+  const std::string failedMarker = imageCachePath + "/" + std::to_string(srcHash) + ".failed";
   if (SdMan.exists(failedMarker.c_str())) {
-    consecutiveImageFailures_++;
+    const ImageMarkerState marker = readImageMarker(failedMarker);
+    if (marker != ImageMarkerState::Legacy) {
+      if (marker == ImageMarkerState::ReadError) imageRetryRequired_ = true;
+      return "";
+    }
+    SdMan.remove(failedMarker.c_str());
+  }
+
+  // Bound actual extraction and conversion attempts, not cache hits.
+  if (consecutiveImageFailures_ >= MAX_CONSECUTIVE_IMAGE_FAILURES) {
+    LOG_DBG(TAG, "Skipping image - too many failures");
     return "";
   }
 
   // Check if format is supported
   if (!ImageConverterFactory::isSupported(src)) {
     LOG_DBG(TAG, "Unsupported image format: %s", src.c_str());
-    FsFile marker;
-    if (SdMan.openFileForWrite("EHP", failedMarker, marker)) {
-      marker.close();
-    }
+    if (!writePermanentImageMarker(failedMarker)) imageRetryRequired_ = true;
     consecutiveImageFailures_++;
     return "";
   }
@@ -1411,24 +1438,28 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
   FsFile tempFile;
   if (!SdMan.openFileForWrite("EHP", tempPath, tempFile)) {
     LOG_ERR(TAG, "Failed to create temp file for image");
+    imageRetryRequired_ = true;
     return "";
   }
 
-  if (!readItemFn(resolvedPath, tempFile, 1024, buildScratch_)) {
+  const StreamReadResult extractionResult = readItemFn(resolvedPath, tempFile, 1024, buildScratch_);
+  if (extractionResult != StreamReadResult::Success) {
     tempFile.close();
     SdMan.remove(tempPath.c_str());
     const bool externallyAborted = externalAbortCallback_ && externalAbortCallback_();
-    if (!chapter_html::imageFailureShouldPersist(externallyAborted)) {
+    if (externallyAborted || extractionResult == StreamReadResult::Aborted) {
       LOG_DBG(TAG, "Image extraction cancelled: %s", resolvedPath.c_str());
       return "";
     }
 
     LOG_ERR(TAG, "Failed to extract image: %s", resolvedPath.c_str());
-    FsFile marker;
-    if (SdMan.openFileForWrite("EHP", failedMarker, marker)) {
-      marker.close();
+    if (extractionResult == StreamReadResult::UnsupportedMethod || extractionResult == StreamReadResult::SizeMismatch ||
+        extractionResult == StreamReadResult::NotFound || extractionResult == StreamReadResult::InvalidOffset ||
+        extractionResult == StreamReadResult::DecompressionError) {
+      if (!writePermanentImageMarker(failedMarker)) imageRetryRequired_ = true;
+    } else {
+      imageRetryRequired_ = true;
     }
-    blacklistFailedImage(srcHash);
     consecutiveImageFailures_++;
     return "";
   }
@@ -1440,25 +1471,26 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
   convertConfig.maxHeight = maxImageHeight;
   convertConfig.logTag = "EHP";
   convertConfig.shouldAbort = externalAbortCallback_;
+  bool transientFailure = false;
+  convertConfig.transientFailure = &transientFailure;
 
   const bool success = ImageConverterFactory::convertToBmp(tempPath, cachedBmpPath, convertConfig);
   SdMan.remove(tempPath.c_str());
 
   if (!success) {
-    SdMan.remove(cachedBmpPath.c_str());
     SdMan.remove((cachedBmpPath + ".part").c_str());
     const bool externallyAborted = externalAbortCallback_ && externalAbortCallback_();
-    if (!chapter_html::imageFailureShouldPersist(externallyAborted)) {
+    if (externallyAborted) {
       LOG_DBG(TAG, "Image conversion cancelled: %s", resolvedPath.c_str());
       return "";
     }
 
-    LOG_ERR(TAG, "Failed to convert image to BMP: %s", resolvedPath.c_str());
-    FsFile marker;
-    if (SdMan.openFileForWrite("EHP", failedMarker, marker)) {
-      marker.close();
+    if (transientFailure) {
+      imageRetryRequired_ = true;
+    } else {
+      if (!writePermanentImageMarker(failedMarker)) imageRetryRequired_ = true;
     }
-    blacklistFailedImage(srcHash);
+    LOG_ERR(TAG, "Failed to convert image to BMP: %s", resolvedPath.c_str());
     consecutiveImageFailures_++;
     return "";
   }

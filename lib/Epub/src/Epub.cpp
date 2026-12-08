@@ -970,13 +970,20 @@ uint8_t* Epub::readItemContentsToBytes(const std::string& itemHref, size_t* size
 bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, const size_t chunkSize,
                                     uint8_t* dictBuffer, BuildArena* scratch,
                                     const std::function<bool()>& shouldAbort) const {
+  return readItemContentsToStreamDetailed(itemHref, out, chunkSize, dictBuffer, scratch, shouldAbort) ==
+         StreamReadResult::Success;
+}
+
+StreamReadResult Epub::readItemContentsToStreamDetailed(const std::string& itemHref, Print& out, const size_t chunkSize,
+                                                        uint8_t* dictBuffer, BuildArena* scratch,
+                                                        const std::function<bool()>& shouldAbort) const {
   if (itemHref.empty()) {
     LOG_ERR(TAG, "Failed to read item, empty href");
-    return false;
+    return StreamReadResult::NotFound;
   }
 
   const std::string path = FsHelpers::normalisePath(itemHref);
-  return ZipFile(filepath).readFileToStream(path.c_str(), out, chunkSize, dictBuffer, shouldAbort, scratch);
+  return ZipFile(filepath).readFileToStreamDetailed(path.c_str(), out, chunkSize, dictBuffer, shouldAbort, scratch);
 }
 
 bool Epub::getItemSize(const std::string& itemHref, size_t* size) const {

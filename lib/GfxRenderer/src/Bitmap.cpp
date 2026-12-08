@@ -29,6 +29,8 @@ const char* Bitmap::errorToString(BmpReaderError err) {
       return "Ok";
     case BmpReaderError::FileInvalid:
       return "FileInvalid";
+    case BmpReaderError::InvalidData:
+      return "InvalidData";
     case BmpReaderError::SeekStartFailed:
       return "SeekStartFailed";
     case BmpReaderError::NotBMP:
@@ -61,11 +63,17 @@ const char* Bitmap::errorToString(BmpReaderError err) {
   return "Unknown";
 }
 
+bool Bitmap::isTransientError(BmpReaderError err) {
+  return err == BmpReaderError::FileInvalid || err == BmpReaderError::SeekStartFailed ||
+         err == BmpReaderError::SeekPixelDataFailed || err == BmpReaderError::ShortReadRow;
+}
+
 BmpReaderError Bitmap::parseHeaders() {
   if (!file) return BmpReaderError::FileInvalid;
   if (!file.seek(0)) return BmpReaderError::SeekStartFailed;
 
   uint8_t hdr[54];
+  if (file.size() < sizeof(hdr)) return BmpReaderError::InvalidData;
   if (file.read(hdr, sizeof(hdr)) != static_cast<int>(sizeof(hdr))) {
     return BmpReaderError::FileInvalid;
   }
@@ -82,6 +90,7 @@ BmpReaderError Bitmap::parseHeaders() {
 
   width = static_cast<int32_t>(leU32(hdr + 18));
   const auto rawHeight = static_cast<int32_t>(leU32(hdr + 22));
+  if (rawHeight == INT32_MIN) return BmpReaderError::BadDimensions;
   topDown = rawHeight < 0;
   height = topDown ? -rawHeight : rawHeight;
 
@@ -116,13 +125,12 @@ BmpReaderError Bitmap::parseHeaders() {
     paletteLum[2] = 170;
     paletteLum[3] = 255;
   }
+  const uint64_t paletteOffset = 14U + static_cast<uint64_t>(biSize);
+  if (paletteOffset > bfOffBits || bfOffBits > file.size()) return BmpReaderError::InvalidData;
   if (paletteEntries > 0) {
-    const uint64_t paletteOffset = 14U + static_cast<uint64_t>(biSize);
     const uint64_t paletteSize = static_cast<uint64_t>(paletteEntries) * 4U;
-    if (paletteOffset > bfOffBits || paletteSize > static_cast<uint64_t>(bfOffBits) - paletteOffset ||
-        !file.seek(paletteOffset)) {
-      return BmpReaderError::FileInvalid;
-    }
+    if (paletteSize > static_cast<uint64_t>(bfOffBits) - paletteOffset) return BmpReaderError::InvalidData;
+    if (!file.seek(paletteOffset)) return BmpReaderError::FileInvalid;
     for (uint32_t i = 0; i < paletteEntries; i++) {
       uint8_t rgb[4];
       if (file.read(rgb, sizeof(rgb)) != sizeof(rgb)) return BmpReaderError::FileInvalid;

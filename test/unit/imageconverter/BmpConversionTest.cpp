@@ -4,6 +4,7 @@
 #include <ImageConverter.h>
 #include <SDCardManager.h>
 #include <freertos/task.h>
+#include <platform_stubs.h>
 
 #include <cstdint>
 #include <algorithm>
@@ -218,6 +219,70 @@ int main() {
     std::string out;
     runner.expectTrue(convert(build24bpp(32, 16, true), out, 0, 0, false), "2bit: conversion succeeds");
     runner.expectTrue(out.size() >= 70 && static_cast<uint8_t>(out[28]) == 2, "2bit: output is 2-bpp BMP");
+  }
+
+  {
+    SdMan.reset();
+    SdMan.registerFile("/in.bmp", build24bpp(400, 200, true));
+    ImageConvertConfig config;
+    config.maxWidth = 0;
+    config.maxHeight = 0;
+    config.oneBit = true;
+    bool transient = false;
+    config.transientFailure = &transient;
+    testSetLargestFreeBlock(1);
+    runner.expectFalse(ImageConverterFactory::convertToBmp("/in.bmp", "/out.bmp", config),
+                       "BMP memory guard rejects conversion");
+    testResetLargestFreeBlock();
+    runner.expectTrue(transient, "BMP memory guard reports a transient failure");
+  }
+
+  {
+    const std::string source = build24bpp(8, 4, true);
+    for (int fault = 0; fault < 8; ++fault) {
+      const std::string input = fault >= 5 ? build1bpp(8, 4) : source;
+      SdMan.reset();
+      SdMan.registerFile("/in.bmp", input);
+      if (fault == 0) SdMan.setFailSeekAfter(2);
+      if (fault == 1) SdMan.setReadLimit(20);
+      if (fault == 2) SdMan.setFailSeekAfter(3);
+      if (fault == 3) SdMan.setReadLimit(8 + 54 + 3);
+      if (fault == 4) SdMan.setFailSeekAfter(4);
+      if (fault == 5) SdMan.setFailSeekAfter(3);
+      if (fault == 6) SdMan.setReadLimit(8 + 54 + 2);
+      if (fault == 7) SdMan.setReadLimit(1);
+      bool transient = false;
+      ImageConvertConfig config;
+      config.transientFailure = &transient;
+      runner.expectFalse(ImageConverterFactory::convertToBmp("/in.bmp", "/out.bmp", config),
+                         "BMP input I/O failure stops conversion");
+      runner.expectTrue(transient, "BMP input I/O failure is retryable");
+      runner.expectFalse(SdMan.exists("/out.bmp"), "BMP input I/O failure publishes nothing");
+      SdMan.reset();
+      SdMan.registerFile("/in.bmp", input);
+      runner.expectTrue(ImageConverterFactory::convertToBmp("/in.bmp", "/out.bmp", config),
+                        "BMP conversion recovers after input I/O failure");
+      runner.expectFalse(transient, "successful BMP conversion clears transient failure");
+      runner.expectTrue(SdMan.getWrittenData("/out.bmp").size() > 62, "recovered BMP has pixel data");
+    }
+    for (int invalid = 0; invalid < 7; ++invalid) {
+      std::string bad = invalid >= 3 && invalid <= 5 ? build1bpp(8, 4) : source;
+      if (invalid == 0) bad.resize(20);
+      if (invalid == 1) put16(bad, 28, 16);
+      if (invalid == 2) bad.resize(bad.size() - 1);
+      if (invalid == 3) put32(bad, 10, 58);
+      if (invalid == 4) put32(bad, 10, static_cast<uint32_t>(bad.size() + 4));
+      if (invalid == 5) put32(bad, 14, 100);
+      if (invalid == 6) put32(bad, 22, 0x80000000U);
+      SdMan.reset();
+      SdMan.registerFile("/in.bmp", bad);
+      bool transient = true;
+      ImageConvertConfig config;
+      config.transientFailure = &transient;
+      runner.expectFalse(ImageConverterFactory::convertToBmp("/in.bmp", "/out.bmp", config),
+                         "invalid or truncated BMP is rejected");
+      runner.expectFalse(transient, "provably invalid or truncated BMP is not retryable");
+    }
   }
 
   return runner.allPassed() ? 0 : 1;

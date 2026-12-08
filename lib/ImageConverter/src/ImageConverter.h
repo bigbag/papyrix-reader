@@ -21,6 +21,7 @@ struct ImageConvertConfig {
   bool requireDithering = false;
   const char* logTag = "IMG";
   std::function<bool()> shouldAbort = nullptr;
+  bool* transientFailure = nullptr;
   std::function<bool(const std::string&)> validateOutput = nullptr;
 };
 

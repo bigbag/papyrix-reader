@@ -2,7 +2,12 @@
 
 #include <Logging.h>
 
+#include <cstdint>
+#include <cstring>
+#include <new>
+
 #ifdef ARDUINO
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #endif
 
@@ -21,7 +26,7 @@ bool PageCache::failHeaderCommitOnce_ = false;
 #endif
 
 namespace {
-constexpr uint8_t CACHE_FILE_VERSION = 29;
+constexpr uint8_t CACHE_FILE_VERSION = 30;
 
 // Header layout (offsets are absolute from start of file):
 // - version (1 byte)        @ 0
@@ -40,9 +45,11 @@ constexpr uint8_t CACHE_FILE_VERSION = 29;
 // - bytesConsumed (4)       @ 27
 // - totalBytes (4)          @ 31
 // - sourceFingerprint (4)   @ 35
-// - fontFingerprint (4)     @ 39
+// - fontFingerprint (4)   @ 39
+// - imageRetry (1)        @ 43: transient image failure requires full rebuild
 constexpr uint32_t kPageCountOffset = 18;
-constexpr uint32_t kHeaderSize = 43;
+constexpr uint32_t kImageRetryOffset = 43;
+constexpr uint32_t kHeaderSize = 44;
 
 struct CacheHeader {
   uint8_t version = 0;
@@ -52,6 +59,7 @@ struct CacheHeader {
   uint32_t lutOffset = 0;
   uint32_t bytesConsumed = 0;
   uint32_t totalBytes = 0;
+  uint8_t imageRetry = 0;
 };
 
 bool readCacheHeader(FsFile& file, CacheHeader& header) {
@@ -70,16 +78,133 @@ bool readCacheHeader(FsFile& file, CacheHeader& header) {
          serialization::readPodChecked(file, header.bytesConsumed) &&
          serialization::readPodChecked(file, header.totalBytes) &&
          serialization::readPodChecked(file, header.config.sourceFingerprint) &&
-         serialization::readPodChecked(file, header.config.fontFingerprint);
+         serialization::readPodChecked(file, header.config.fontFingerprint) &&
+         serialization::readPodChecked(file, header.imageRetry) && header.imageRetry <= 1;
 }
 
 bool hasValidLutSpan(const CacheHeader& header, size_t fileSize) {
   if (header.partial > 1 || header.lutOffset < kHeaderSize || header.lutOffset > fileSize) return false;
   return page_cache::lutFitsFile(header.pageCount, fileSize - header.lutOffset);
 }
+
+constexpr uint32_t kLogMagic = 0x474c4350;
+constexpr uint32_t kLogPending = 0x10001;
+constexpr uint32_t kLogCommit = 0x10002;
+constexpr uint32_t kLogClear = 0x10003;
+
+struct LogRecord {
+  uint32_t magic;
+  uint32_t generation;
+  uint32_t type;
+  uint32_t pageCount;
+  uint32_t lutOffset;
+  uint32_t bytesConsumed;
+  uint32_t totalBytes;
+  uint32_t flags;
+  uint32_t checksum;
+};
+static_assert(sizeof(LogRecord) == 36, "publication record layout changed");
+
+uint32_t recordChecksum(const LogRecord& record) {
+  uint32_t hash = 2166136261u;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(&record);
+  for (size_t i = 0; i < sizeof(record) - sizeof(record.checksum); ++i) hash = (hash ^ bytes[i]) * 16777619u;
+  return hash;
+}
+
+std::string generationPath(const std::string& path, uint32_t offset) { return path + ".g" + std::to_string(offset); }
+
+FsFile openWriteRetry(const std::string& path, int flags) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (attempt) delay(50);
+    FsFile file = SdMan.open(path.c_str(), flags);
+    if (file) return file;
+  }
+  return FsFile();
+}
+
+FsFile openOptionalRead(const std::string& path) {
+  FsFile file = SdMan.open(path.c_str(), O_RDONLY);
+  if (!file && SdMan.exists(path.c_str())) SdMan.openFileForRead("CACHE", path, file);
+  return file;
+}
+
+bool appendRecord(const std::string& path, uint32_t type, uint32_t& generation, const CacheHeader* header = nullptr) {
+  FsFile file = openWriteRetry(path, O_RDWR | O_CREAT);
+  if (!file || !file.seekEnd()) return false;
+  const size_t size = file.size();
+  const size_t padding = (sizeof(LogRecord) - size % sizeof(LogRecord)) % sizeof(LogRecord);
+  if (size > UINT32_MAX - padding - sizeof(LogRecord)) return false;
+  const uint8_t zeros[sizeof(LogRecord)] = {};
+  if (padding && file.write(zeros, padding) != padding) return false;
+  const uint32_t offset = static_cast<uint32_t>(size + padding);
+  if (type == kLogPending) generation = offset;
+  LogRecord record{};
+  record.magic = kLogMagic;
+  record.generation = generation;
+  record.type = type;
+  if (header) {
+    record.pageCount = header->pageCount;
+    record.lutOffset = header->lutOffset;
+    record.bytesConsumed = header->bytesConsumed;
+    record.totalBytes = header->totalBytes;
+    record.flags = header->partial | (static_cast<uint32_t>(header->imageRetry) << 1);
+  }
+  record.checksum = recordChecksum(record);
+  const bool written = file.write(reinterpret_cast<const uint8_t*>(&record), sizeof(record)) == sizeof(record);
+  const bool synced = written && file.sync();
+  const bool closed = file.close();
+  return synced && closed;
+}
+
+bool resolveCachePath(const std::string& path, std::string& selected, LogRecord* committed = nullptr) {
+  FsFile file = openOptionalRead(path);
+  if (file) {
+    size_t offset = file.size() - file.size() % sizeof(LogRecord);
+    while (offset >= sizeof(LogRecord)) {
+      offset -= sizeof(LogRecord);
+      LogRecord record{};
+      if (!file.seek(offset) || file.read(&record, sizeof(record)) != sizeof(record)) return false;
+      if (record.magic != kLogMagic || record.checksum != recordChecksum(record)) continue;
+      if (record.type == kLogClear) return false;
+      if (record.type == kLogCommit && record.flags <= 3 && record.generation % sizeof(LogRecord) == 0 &&
+          record.generation < offset) {
+        selected = generationPath(path, record.generation);
+        if (committed) *committed = record;
+        return true;
+      }
+    }
+    CacheHeader header;
+    if (readCacheHeader(file, header) && header.version == CACHE_FILE_VERSION && hasValidLutSpan(header, file.size())) {
+      selected = path;
+      return true;
+    }
+  } else if (SdMan.exists(path.c_str())) {
+    return false;
+  }
+  const std::string backupPath = path + ".bak";
+  FsFile backup = openOptionalRead(backupPath);
+  CacheHeader header;
+  if (backup && readCacheHeader(backup, header) && header.version == CACHE_FILE_VERSION &&
+      hasValidLutSpan(header, backup.size())) {
+    selected = backupPath;
+    return true;
+  }
+  return false;
+}
+
+void applyRecord(const LogRecord& record, CacheHeader& header) {
+  if (record.type != kLogCommit) return;
+  header.pageCount = record.pageCount;
+  header.lutOffset = record.lutOffset;
+  header.bytesConsumed = record.bytesConsumed;
+  header.totalBytes = record.totalBytes;
+  header.partial = record.flags & 1;
+  header.imageRetry = (record.flags >> 1) & 1;
+}
 }  // namespace
 
-PageCache::PageCache(std::string cachePath) : cachePath_(std::move(cachePath)) {}
+PageCache::PageCache(std::string cachePath) : cachePath_(std::move(cachePath)), storagePath_(cachePath_) {}
 
 bool PageCache::writeHeader(bool isPartial) {
   const uint8_t partial = isPartial ? 1 : 0;
@@ -98,11 +223,12 @@ bool PageCache::writeHeader(bool isPartial) {
          serialization::writePodChecked(file_, lutOffset) && serialization::writePodChecked(file_, bytesConsumed_) &&
          serialization::writePodChecked(file_, totalBytes_) &&
          serialization::writePodChecked(file_, config_.sourceFingerprint) &&
-         serialization::writePodChecked(file_, config_.fontFingerprint);
+         serialization::writePodChecked(file_, config_.fontFingerprint) &&
+         serialization::writePodChecked(file_, uint8_t{0});
 }
 
 bool PageCache::writeMutableHeader(uint32_t pageCount, bool isPartial, uint32_t lutOffset, uint32_t bytesConsumed,
-                                   uint32_t totalBytes, bool allowInjectedFailure) {
+                                   uint32_t totalBytes, bool imageRetryRequired, bool allowInjectedFailure) {
   const uint8_t partial = isPartial ? 1 : 0;
   if (!file_.seek(kPageCountOffset) || !serialization::writePodChecked(file_, pageCount)) return false;
 #ifndef ARDUINO
@@ -111,19 +237,23 @@ bool PageCache::writeMutableHeader(uint32_t pageCount, bool isPartial, uint32_t 
     return false;
   }
 #endif
-  return serialization::writePodChecked(file_, partial) && serialization::writePodChecked(file_, lutOffset) &&
-         serialization::writePodChecked(file_, bytesConsumed) && serialization::writePodChecked(file_, totalBytes);
+  const bool mutableFieldsWritten =
+      serialization::writePodChecked(file_, partial) && serialization::writePodChecked(file_, lutOffset) &&
+      serialization::writePodChecked(file_, bytesConsumed) && serialization::writePodChecked(file_, totalBytes);
+  return mutableFieldsWritten && file_.seek(kImageRetryOffset) &&
+         serialization::writePodChecked(file_, static_cast<uint8_t>(imageRetryRequired ? 1 : 0));
 }
 
-bool PageCache::writeLut(const std::vector<uint32_t>& lut) {
-  if (lut.size() != pageCount_) {
-    LOG_ERR(TAG, "LUT size mismatch: %zu entries vs %u pages", lut.size(), pageCount_);
+bool PageCache::writeLut(const uint32_t* lut, size_t count, bool imageRetryRequired) {
+  if (count != pageCount_) {
+    LOG_ERR(TAG, "LUT size mismatch: %zu entries vs %u pages", count, pageCount_);
     return false;
   }
 
   const uint32_t lutOffset = file_.position();
 
-  for (const uint32_t pos : lut) {
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t pos = lut[i];
     if (pos == 0) {
       LOG_ERR(TAG, "Invalid page position in LUT");
       return false;
@@ -131,17 +261,24 @@ bool PageCache::writeLut(const std::vector<uint32_t>& lut) {
     if (!serialization::writePodChecked(file_, pos)) return false;
   }
 
-  return writeMutableHeader(pageCount_, isPartial_, lutOffset, bytesConsumed_, totalBytes_);
+  const bool written =
+      writeMutableHeader(pageCount_, isPartial_, lutOffset, bytesConsumed_, totalBytes_, imageRetryRequired);
+  if (written) lutOffset_ = lutOffset;
+  return written;
 }
 
 bool PageCache::loadRaw() {
-  if (!SdMan.openFileForRead("CACHE", cachePath_, file_)) {
+  std::string selected;
+  LogRecord committed{};
+  if (!resolveCachePath(cachePath_, selected, &committed) || !SdMan.openFileForRead("CACHE", selected, file_)) {
     return false;
   }
 
   const size_t fileSize = file_.size();
   CacheHeader header;
-  if (!readCacheHeader(file_, header) || header.version != CACHE_FILE_VERSION || !hasValidLutSpan(header, fileSize)) {
+  const bool read = readCacheHeader(file_, header);
+  applyRecord(committed, header);
+  if (!read || header.version != CACHE_FILE_VERSION || !hasValidLutSpan(header, fileSize)) {
     file_.close();
     LOG_ERR(TAG, "Invalid cache header");
     return false;
@@ -152,30 +289,36 @@ bool PageCache::loadRaw() {
   lutOffset_ = header.lutOffset;
   bytesConsumed_ = header.bytesConsumed;
   totalBytes_ = header.totalBytes;
+  imageRetryRequired_ = header.imageRetry != 0;
+  storagePath_ = std::move(selected);
+  hasGeneration_ = committed.type == kLogCommit;
+  generation_ = committed.generation;
 
   file_.close();
   return true;
 }
 
 bool PageCache::load(const RenderConfig& config) {
-  if (!SdMan.openFileForRead("CACHE", cachePath_, file_)) {
+  std::string selected;
+  LogRecord committed{};
+  if (!resolveCachePath(cachePath_, selected, &committed) || !SdMan.openFileForRead("CACHE", selected, file_)) {
     return false;
   }
 
   // Read and validate header
   const size_t fileSize = file_.size();
   CacheHeader header;
-  if (!readCacheHeader(file_, header) || header.version != CACHE_FILE_VERSION || !hasValidLutSpan(header, fileSize)) {
+  const bool read = readCacheHeader(file_, header);
+  applyRecord(committed, header);
+  if (!read || header.version != CACHE_FILE_VERSION || !hasValidLutSpan(header, fileSize)) {
     file_.close();
     LOG_ERR(TAG, "Invalid cache header");
-    clear();
     return false;
   }
 
   if (config != header.config) {
     file_.close();
     LOG_INF(TAG, "Config mismatch, invalidating cache");
-    clear();
     return false;
   }
 
@@ -184,7 +327,11 @@ bool PageCache::load(const RenderConfig& config) {
   lutOffset_ = header.lutOffset;
   bytesConsumed_ = header.bytesConsumed;
   totalBytes_ = header.totalBytes;
+  imageRetryRequired_ = header.imageRetry != 0;
   config_ = config;
+  storagePath_ = std::move(selected);
+  hasGeneration_ = committed.type == kLogCommit;
+  generation_ = committed.generation;
 
   file_.close();
   LOG_INF(TAG, "Loaded: %u pages, partial=%d", pageCount_, isPartial_);
@@ -193,6 +340,56 @@ bool PageCache::load(const RenderConfig& config) {
 
 bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32_t maxPages, uint32_t skipPages,
                        const AbortCallback& shouldAbort) {
+  if (skipPages > 0) {
+    if (hasGeneration_) return createInternal(parser, config, maxPages, skipPages, shouldAbort, false);
+    parser.reset();
+  }
+
+  std::string previous;
+  resolveCachePath(cachePath_, previous);
+  uint32_t generation = 0;
+  if (!appendRecord(cachePath_, kLogPending, generation)) return false;
+  const std::string payload = generationPath(cachePath_, generation);
+  PageCache replacement(payload);
+  if (!replacement.createInternal(parser, config, maxPages, 0, shouldAbort, true)) {
+    parser.reset();
+    return false;
+  }
+  if (shouldAbort && shouldAbort()) {
+    parser.reset();
+    SdMan.remove(payload.c_str());
+    return false;
+  }
+  CacheHeader committed;
+  committed.pageCount = replacement.pageCount_;
+  committed.lutOffset = replacement.lutOffset_;
+  committed.bytesConsumed = replacement.bytesConsumed_;
+  committed.totalBytes = replacement.totalBytes_;
+  committed.partial = replacement.isPartial_;
+  committed.imageRetry = replacement.imageRetryRequired_;
+  if (!appendRecord(cachePath_, kLogCommit, generation, &committed)) {
+    parser.reset();
+    return false;
+  }
+  pageCount_ = replacement.pageCount_;
+  isPartial_ = replacement.isPartial_;
+  lutOffset_ = replacement.lutOffset_;
+  bytesConsumed_ = replacement.bytesConsumed_;
+  totalBytes_ = replacement.totalBytes_;
+  imageRetryRequired_ = replacement.imageRetryRequired_;
+  config_ = config;
+  storagePath_ = payload;
+  generation_ = generation;
+  hasGeneration_ = true;
+  if (!previous.empty() && previous.compare(0, cachePath_.size() + 2, cachePath_ + ".g") == 0) {
+    SdMan.remove((previous + ".anchors").c_str());
+    SdMan.remove(previous.c_str());
+  }
+  return true;
+}
+
+bool PageCache::createInternal(ContentParser& parser, const RenderConfig& config, uint32_t maxPages, uint32_t skipPages,
+                               const AbortCallback& shouldAbort, bool requireCompleteParse) {
   const unsigned long startMs = millis();
 
   // For extends with existing pages, track the committed header so any failed
@@ -200,17 +397,28 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
   CacheHeader oldHeader;
   uint32_t oldLutOffset = 0;
   uint32_t oldPageCount = 0;
-  std::vector<uint32_t> lut;
+  std::unique_ptr<uint32_t[]> lut;
+  size_t lutSize = 0;
+  size_t lutCapacity = 0;
 
   if (skipPages > 0) {
     // Read LUT position from header (no vector allocation)
     {
       FsFile hdr;
-      if (!SdMan.openFileForRead("CACHE", cachePath_, hdr)) {
+      if (!SdMan.openFileForRead("CACHE", storagePath_, hdr)) {
         LOG_ERR(TAG, "Failed to read header for extend");
         return false;
       }
-      const bool validHeader = readCacheHeader(hdr, oldHeader) && oldHeader.version == CACHE_FILE_VERSION &&
+      const bool read = readCacheHeader(hdr, oldHeader);
+      if (hasGeneration_) {
+        oldHeader.pageCount = pageCount_;
+        oldHeader.partial = isPartial_;
+        oldHeader.lutOffset = lutOffset_;
+        oldHeader.bytesConsumed = bytesConsumed_;
+        oldHeader.totalBytes = totalBytes_;
+        oldHeader.imageRetry = imageRetryRequired_;
+      }
+      const bool validHeader = read && oldHeader.version == CACHE_FILE_VERSION &&
                                hasValidLutSpan(oldHeader, hdr.size()) && oldHeader.pageCount == skipPages;
       hdr.close();
       if (!validHeader) {
@@ -221,15 +429,19 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
       oldPageCount = oldHeader.pageCount;
     }
 
-    file_ = SdMan.open(cachePath_.c_str(), O_RDWR);
+    file_ = openWriteRetry(storagePath_, O_RDWR);
     if (!file_) {
       LOG_ERR(TAG, "Failed to open cache file for append");
       return false;
     }
-    file_.seekEnd();
+    if (!file_.seekEnd()) {
+      file_.close();
+      return false;
+    }
   } else {
     // Fresh create
-    if (!SdMan.openFileForWrite("CACHE", cachePath_, file_)) {
+    file_ = openWriteRetry(storagePath_, O_WRONLY | O_CREAT | O_EXCL);
+    if (!file_) {
       LOG_ERR(TAG, "Failed to open cache file for writing");
       return false;
     }
@@ -237,11 +449,12 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
     config_ = config;
     pageCount_ = 0;
     isPartial_ = false;
+    imageRetryRequired_ = false;
 
     // Write placeholder header
     if (!writeHeader(false)) {
       file_.close();
-      SdMan.remove(cachePath_.c_str());
+      SdMan.remove(storagePath_.c_str());
       return false;
     }
   }
@@ -249,6 +462,7 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
   // Check for abort before starting expensive parsing
   if (shouldAbort && shouldAbort()) {
     file_.close();
+    if (skipPages == 0) SdMan.remove(storagePath_.c_str());
     LOG_INF(TAG, "Aborted before parsing");
     return false;
   }
@@ -259,7 +473,8 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
   bool serializeFailed = false;
 
   bool success = parser.parsePages(
-      [this, &lut, &hitMaxPages, &serializeFailed, &parsedPages, maxPages, skipPages](std::unique_ptr<Page> page) {
+      [this, &lut, &lutSize, &lutCapacity, &hitMaxPages, &serializeFailed, &parsedPages, maxPages,
+       skipPages](std::unique_ptr<Page> page) {
         if (hitMaxPages) return;
 
         parsedPages++;
@@ -286,7 +501,26 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
           return;
         }
 
-        lut.push_back(position);
+        if (lutSize == lutCapacity) {
+          const size_t next = lutCapacity ? lutCapacity * 2 : 64;
+          if (next < lutCapacity || next > SIZE_MAX / sizeof(uint32_t)
+#ifdef ARDUINO
+              || next * sizeof(uint32_t) > heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)
+#endif
+          ) {
+            serializeFailed = hitMaxPages = true;
+            return;
+          }
+          std::unique_ptr<uint32_t[]> grown(new (std::nothrow) uint32_t[next]);
+          if (!grown) {
+            serializeFailed = hitMaxPages = true;
+            return;
+          }
+          if (lutSize) std::memcpy(grown.get(), lut.get(), lutSize * sizeof(uint32_t));
+          lut = std::move(grown);
+          lutCapacity = next;
+        }
+        lut[lutSize++] = position;
         pageCount_++;
         LOG_DBG(TAG, "Page %u cached", pageCount_ - 1);
 
@@ -314,7 +548,7 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
       isPartial_ = false;
       bytesConsumed_ = 0;
       totalBytes_ = 0;
-      SdMan.remove(cachePath_.c_str());
+      SdMan.remove(storagePath_.c_str());
     } else {
       pageCount_ = oldHeader.pageCount;
       isPartial_ = oldHeader.partial != 0;
@@ -326,7 +560,7 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
     return false;
   }
 
-  if ((!success && pageCount_ == skipPages) || aborted) {
+  if (!success || aborted || (requireCompleteParse && parser.hasMoreContent() && !hitMaxPages && !parser.canResume())) {
     file_.close();
     parser.reset();
     if (skipPages == 0) {
@@ -334,7 +568,7 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
       isPartial_ = false;
       bytesConsumed_ = 0;
       totalBytes_ = 0;
-      SdMan.remove(cachePath_.c_str());
+      SdMan.remove(storagePath_.c_str());
     } else {
       pageCount_ = oldHeader.pageCount;
       isPartial_ = oldHeader.partial != 0;
@@ -349,6 +583,7 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
   isPartial_ = parser.hasMoreContent();
   bytesConsumed_ = parser.bytesConsumed();
   totalBytes_ = parser.totalBytes();
+  const bool imageRetryRequired = parser.requiresImageRebuild();
 
   if (skipPages > 0 && oldPageCount > 0) {
     // Disk-to-disk LUT copy for cold extend: copy old entries then append new
@@ -382,30 +617,42 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
     }
     // Append new entries and update header
     bool writeOk = true;
-    for (const uint32_t pos : lut) {
-      writeOk = writeOk && serialization::writePodChecked(file_, pos);
+    for (size_t i = 0; i < lutSize; ++i) {
+      writeOk = writeOk && serialization::writePodChecked(file_, lut[i]);
     }
-    writeOk = writeOk && writeMutableHeader(pageCount_, isPartial_, newLutOffset, bytesConsumed_, totalBytes_) &&
-              file_.sync();
+    writeOk = writeOk && file_.sync();
+    const bool closed = file_.close();
+    writeOk = writeOk && closed;
+    CacheHeader committed;
+    committed.pageCount = pageCount_;
+    committed.partial = isPartial_;
+    committed.lutOffset = newLutOffset;
+    committed.bytesConsumed = bytesConsumed_;
+    committed.totalBytes = totalBytes_;
+    committed.imageRetry = imageRetryRequired;
+#ifndef ARDUINO
+    if (failHeaderCommitOnce_) {
+      failHeaderCommitOnce_ = false;
+      writeOk = false;
+    }
+#endif
+    writeOk = writeOk && appendRecord(cachePath_, kLogCommit, generation_, &committed);
     if (!writeOk) {
-      const bool rollbackOk = writeMutableHeader(oldHeader.pageCount, oldHeader.partial != 0, oldHeader.lutOffset,
-                                                 oldHeader.bytesConsumed, oldHeader.totalBytes, false) &&
-                              file_.sync();
-      file_.close();
       parser.reset();
       pageCount_ = oldHeader.pageCount;
       isPartial_ = oldHeader.partial != 0;
       lutOffset_ = oldHeader.lutOffset;
       bytesConsumed_ = oldHeader.bytesConsumed;
       totalBytes_ = oldHeader.totalBytes;
-      if (!rollbackOk) SdMan.remove(cachePath_.c_str());
+      imageRetryRequired_ = oldHeader.imageRetry != 0;
       return false;
     }
     lutOffset_ = newLutOffset;
+    imageRetryRequired_ = imageRetryRequired;
     file_.close();
     LOG_INF(TAG, "Created in %lu ms: %u pages, partial=%d", millis() - startMs, pageCount_, isPartial_);
     return true;
-  } else if (!writeLut(lut)) {
+  } else if (!writeLut(lut.get(), lutSize, imageRetryRequired)) {
     file_.close();
     parser.reset();
     if (skipPages == 0) {
@@ -416,17 +663,18 @@ bool PageCache::create(ContentParser& parser, const RenderConfig& config, uint32
     } else {
       pageCount_ = skipPages;
     }
-    SdMan.remove(cachePath_.c_str());
+    if (skipPages == 0) SdMan.remove(storagePath_.c_str());
     return false;
   }
 
   const bool synced = file_.sync();
-  file_.close();
-  if (!synced) {
+  const bool closed = file_.close();
+  if (!synced || !closed) {
     parser.reset();
-    SdMan.remove(cachePath_.c_str());
+    SdMan.remove(storagePath_.c_str());
     return false;
   }
+  imageRetryRequired_ = imageRetryRequired;
   LOG_INF(TAG, "Created in %lu ms: %u pages, partial=%d", millis() - startMs, pageCount_, isPartial_);
   return true;
 }
@@ -444,6 +692,11 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
     return false;
   }
 
+  if (!hasGeneration_) {
+    parser.reset();
+    return create(parser, config_, pageCount_ + chunk, 0, shouldAbort);
+  }
+
   if (parser.canResume()) {
     // HOT PATH: Parser has live session from previous extend, just append new pages.
     // No re-parsing — O(chunk) work instead of O(totalPages).
@@ -454,7 +707,7 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
     bool opened = false;
     for (int attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) delay(50);
-      file_ = SdMan.open(cachePath_.c_str(), O_RDWR);
+      file_ = SdMan.open(storagePath_.c_str(), O_RDWR);
       if (file_) {
         opened = true;
         break;
@@ -467,8 +720,14 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
 
     // Read current LUT position from header
     CacheHeader header;
-    if (!readCacheHeader(file_, header) || header.version != CACHE_FILE_VERSION || header.pageCount != pageCount_ ||
-        !hasValidLutSpan(header, file_.size())) {
+    const bool read = readCacheHeader(file_, header);
+    header.pageCount = pageCount_;
+    header.partial = isPartial_;
+    header.lutOffset = lutOffset_;
+    header.bytesConsumed = bytesConsumed_;
+    header.totalBytes = totalBytes_;
+    header.imageRetry = imageRetryRequired_;
+    if (!read || header.version != CACHE_FILE_VERSION || !hasValidLutSpan(header, file_.size())) {
       LOG_ERR(TAG, "Invalid header for hot extend");
       file_.close();
       return false;
@@ -480,6 +739,7 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
       lutOffset_ = header.lutOffset;
       bytesConsumed_ = header.bytesConsumed;
       totalBytes_ = header.totalBytes;
+      imageRetryRequired_ = header.imageRetry != 0;
     };
 
     if (!file_.seekEnd()) {
@@ -516,6 +776,13 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
         },
         chunk, shouldAbort);
 
+    if (shouldAbort && shouldAbort()) {
+      parser.reset();
+      file_.close();
+      restoreCommittedState();
+      return false;
+    }
+
     if (serializeFailed) {
       parser.reset();
       file_.close();
@@ -534,6 +801,7 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
     isPartial_ = page_cache::hotExtendIsPartial(parseOk, parser.hasMoreContent());
     bytesConsumed_ = parser.bytesConsumed();
     totalBytes_ = parser.totalBytes();
+    const bool imageRetryRequired = imageRetryRequired_ || parser.requiresImageRebuild();
 
     // Copy old LUT entries to after the new pages using a small buffer (no heap alloc)
     const uint32_t newLutOffset = file_.position();
@@ -572,22 +840,38 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
       writeOk = writeOk && serialization::writePodChecked(file_, newOffsets[i]);
     }
 
-    writeOk = writeOk && writeMutableHeader(pageCount_, isPartial_, newLutOffset, bytesConsumed_, totalBytes_) &&
-              file_.sync();
+    writeOk = writeOk && file_.sync();
+    const bool closed = file_.close();
+    writeOk = writeOk && closed;
+    CacheHeader committed;
+    committed.pageCount = pageCount_;
+    committed.partial = isPartial_;
+    committed.lutOffset = newLutOffset;
+    committed.bytesConsumed = bytesConsumed_;
+    committed.totalBytes = totalBytes_;
+    committed.imageRetry = imageRetryRequired;
+#ifndef ARDUINO
+    if (failHeaderCommitOnce_) {
+      failHeaderCommitOnce_ = false;
+      writeOk = false;
+    }
+#endif
+    writeOk = writeOk && appendRecord(cachePath_, kLogCommit, generation_, &committed);
     if (!writeOk) {
-      const bool rollbackOk = writeMutableHeader(header.pageCount, header.partial != 0, header.lutOffset,
-                                                 header.bytesConsumed, header.totalBytes, false) &&
-                              file_.sync();
-      file_.close();
       parser.reset();
       restoreCommittedState();
-      if (!rollbackOk) SdMan.remove(cachePath_.c_str());
       return false;
     }
     lutOffset_ = newLutOffset;
+    imageRetryRequired_ = imageRetryRequired;
     file_.close();
     LOG_INF(TAG, "Hot extend done: %u pages, partial=%d", pageCount_, isPartial_);
     return true;
+  }
+
+  if (imageRetryRequired_) {
+    LOG_INF(TAG, "Cold image retry deferred to the next ordinary cache load");
+    return false;
   }
 
   // COLD PATH: Fresh parser (after exit/reboot) — re-parse from start, skip
@@ -619,14 +903,21 @@ std::unique_ptr<Page> PageCache::loadPage(uint32_t pageNum) {
   for (int attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) delay(50);
 
-    if (!SdMan.openFileForRead("CACHE", cachePath_, file_)) {
+    if (!SdMan.openFileForRead("CACHE", storagePath_, file_)) {
       continue;
     }
 
     const size_t fileSize = file_.size();
 
     CacheHeader header;
-    if (!readCacheHeader(file_, header) || header.version != CACHE_FILE_VERSION || pageNum >= header.pageCount ||
+    const bool read = readCacheHeader(file_, header);
+    if (hasGeneration_) {
+      header.pageCount = pageCount_;
+      header.lutOffset = lutOffset_;
+      header.partial = isPartial_;
+      header.imageRetry = imageRetryRequired_;
+    }
+    if (!read || header.version != CACHE_FILE_VERSION || pageNum >= header.pageCount ||
         !hasValidLutSpan(header, fileSize)) {
       LOG_ERR(TAG, "Invalid cache header while loading page");
       file_.close();
@@ -686,7 +977,9 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
   ProbeResult result;
 
   FsFile file;
-  if (!SdMan.openFileForRead("PROBE", cachePath, file)) {
+  std::string selected;
+  LogRecord committed{};
+  if (!resolveCachePath(cachePath, selected, &committed) || !SdMan.openFileForRead("PROBE", selected, file)) {
     return result;
   }
 
@@ -697,8 +990,9 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
   }
 
   CacheHeader header;
-  if (!readCacheHeader(file, header) || header.version != CACHE_FILE_VERSION || config != header.config ||
-      !hasValidLutSpan(header, fileSize)) {
+  const bool read = readCacheHeader(file, header);
+  applyRecord(committed, header);
+  if (!read || header.version != CACHE_FILE_VERSION || config != header.config || !hasValidLutSpan(header, fileSize)) {
     file.close();
     return result;
   }
@@ -712,8 +1006,6 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
 }
 
 bool PageCache::clear() const {
-  if (!SdMan.exists(cachePath_.c_str())) {
-    return true;
-  }
-  return SdMan.remove(cachePath_.c_str());
+  uint32_t generation = 0;
+  return appendRecord(cachePath_, kLogClear, generation);
 }

@@ -3,12 +3,16 @@
 #include <Epub/parsers/ChapterHtmlSlimParser.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <JpegToBmpConverter.h>
 #include <Page.h>
 #include <SDCardManager.h>
+#include <ZipFile.h>
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -65,7 +69,13 @@ std::string filler(unsigned count, bool inset = false) {
   return result;
 }
 
-bool parse(GfxRenderer& renderer, const RenderConfig& config, const std::string& body, unsigned batch, Pages& pages) {
+using ReadItem = std::function<StreamReadResult(const std::string&, Print&, size_t, BuildArena*)>;
+
+bool parse(GfxRenderer& renderer, const RenderConfig& config, const std::string& body, unsigned batch, Pages& pages,
+           const ReadItem& readItem = [](const std::string&, Print&, size_t, BuildArena*) {
+             return StreamReadResult::NotFound;
+           },
+           bool* retryRequested = nullptr) {
   SdMan.registerFile(CHAPTER, "<html><body>" + body + "</body></html>");
   unsigned created = 0;
   bool full = false;
@@ -77,13 +87,14 @@ bool parse(GfxRenderer& renderer, const RenderConfig& config, const std::string&
         full = batch != 0 && ++created >= batch;
         return !full;
       },
-      nullptr, "/book/", CACHE, [](const std::string&, Print&, size_t, BuildArena*) { return false; });
+      nullptr, "/book/", CACHE, readItem);
   if (!parser.parseAndBuildPages()) return false;
   for (unsigned guard = 0; parser.isSuspended() && guard < 128; ++guard) {
     created = 0;
     full = false;
     if (!parser.resumeParsing()) return false;
   }
+  if (retryRequested) *retryRequested = parser.requiresImageRebuild();
   return !parser.isSuspended() && !parser.wasAborted();
 }
 
@@ -138,6 +149,20 @@ bool centeredPlaceholder(const Pages& pages, const std::string& expected) {
     }
   }
   return false;
+}
+StreamReadResult readStoredFile(const std::string& path, Print& out, size_t, BuildArena*) {
+  FsFile input;
+  if (!SdMan.openFileForRead("TEST", path, input)) return StreamReadResult::OpenFailed;
+  uint8_t buffer[256];
+  int count = 0;
+  while ((count = input.read(buffer, sizeof(buffer))) > 0) {
+    if (out.write(buffer, count) != static_cast<size_t>(count)) {
+      input.close();
+      return StreamReadResult::WriteError;
+    }
+  }
+  input.close();
+  return count == 0 ? StreamReadResult::Success : StreamReadResult::ReadError;
 }
 }  // namespace
 
@@ -268,6 +293,428 @@ int main() {
   runner.expectTrue(parse(renderer, config, body, 1, batched), "multiple images resume through repeated stops");
   runner.expectTrue(snapshot(batched) == snapshot(reference), "repeated stops retain every page and element");
 
+  {
+    std::ifstream fixture(TEST_JPEG_FIXTURE, std::ios::binary);
+    const std::string jpeg((std::istreambuf_iterator<char>(fixture)), std::istreambuf_iterator<char>());
+    runner.expectTrue(!jpeg.empty(), "real JPEG fixture is available");
+    FsFile jpegInput;
+    jpegInput.setBuffer(jpeg);
+    FsFile limitedOutput;
+    limitedOutput.setBuffer("");
+    limitedOutput.setWriteLimit(70);
+    bool writeTransient = false;
+    runner.expectFalse(JpegToBmpConverter::jpegFileToBmpStreamWithSize(jpegInput, limitedOutput, 300, 120, nullptr,
+                                                                       &writeTransient),
+                       "real JPEG short write fails");
+    runner.expectTrue(writeTransient, "real JPEG short write reports a transient failure");
+    jpegInput.setBuffer(jpeg);
+    jpegInput.setFailBufferReadAfter(0);
+    bool readTransient = false;
+    runner.expectFalse(JpegToBmpConverter::jpegFileToBmpStreamWithSize(jpegInput, limitedOutput, 300, 120, nullptr,
+                                                                       &readTransient),
+                       "real JPEG input read error fails");
+    runner.expectTrue(readTransient, "real JPEG input read error reports a transient failure");
+    const auto markerFor = [](const char* source) {
+      const auto path = FsHelpers::normalisePath("/book/" + std::string(source));
+      return std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(path)) + ".failed";
+    };
+    for (bool existing : {true, false}) {
+      for (unsigned fault = 0; fault < 5; ++fault) {
+        const std::string source = "cached-read-" + std::to_string(fault) + (existing ? ".png" : ".jpg");
+        const auto resolved = FsHelpers::normalisePath("/book/" + source);
+        const auto bmpPath =
+            std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + ".bmp";
+        const std::string label = source + " ";
+        if (existing) {
+          cacheImage(source, 40);
+        } else {
+          SdMan.registerFile("book/" + source, jpeg);
+        }
+        unsigned extractions = 0;
+        const auto extract = [&](const std::string& path, Print& out, size_t chunk, BuildArena* scratch) {
+          ++extractions;
+          return readStoredFile(path, out, chunk, scratch);
+        };
+        bool injected = false;
+        SdMan.setReadObserver([&](const char* path) {
+          if (injected || bmpPath != path) return;
+          injected = true;
+          if (fault == 0) {
+            SdMan.setOpenFileForReadFailCount(1);
+          } else if (fault == 1) {
+            SdMan.setFailBufferReadAfter(gMockBufferReadCalls);
+          } else if (fault < 4) {
+            SdMan.setFailSeekAfter(fault - 2);
+          } else {
+            SdMan.setReadLimit(20);
+          }
+        });
+        Pages unreadable;
+        bool readRetry = false;
+        const auto markup = "<p>before</p><img src=\"" + source + "\"/><p>after</p>";
+        const bool parsed = parse(renderer, config, markup, 0, unreadable, extract, &readRetry);
+        SdMan.setReadObserver({});
+        SdMan.setFailBufferReadAfter(SIZE_MAX);
+        SdMan.setFailSeekAfter(SIZE_MAX);
+        SdMan.setReadLimit(SIZE_MAX);
+        runner.expectTrue(parsed, label + "read failure preserves the text parse");
+        runner.expectTrue(markers(unreadable, {"before", "[Image]", "after"}) ==
+                              std::vector<std::string>{"before", "[Image]", "after"},
+                          label + "read failure preserves text and a placeholder");
+        runner.expectTrue(readRetry, label + "read failure requests a section rebuild");
+        runner.expectTrue(SdMan.exists(bmpPath), label + "read failure keeps the cached BMP");
+        runner.expectFalse(SdMan.exists(markerFor(source.c_str())), label + "read failure leaves no permanent marker");
+        Pages readable;
+        readRetry = true;
+        runner.expectTrue(parse(renderer, config, markup, 0, readable, extract, &readRetry),
+                          label + "retries after the read fault clears");
+        runner.expectTrue(markers(readable, {"before", "IMAGE", "after"}) ==
+                              std::vector<std::string>{"before", "IMAGE", "after"},
+                          label + "recovers the cached image in order");
+        runner.expectFalse(readRetry, label + "successful read clears the retry request");
+        runner.expectEq(existing ? 0U : 1U, extractions, label + "recovery reuses the BMP without extraction");
+      }
+    }
+    for (const auto failure : {StreamReadResult::AllocFailed, StreamReadResult::ReadError}) {
+      const std::string source = "extract-" + std::to_string(static_cast<int>(failure)) + ".jpg";
+      SdMan.registerFile("book/" + source, jpeg);
+      bool failExtraction = true;
+      const auto transientExtraction = [&failExtraction, failure](const std::string& path, Print& out, size_t chunk,
+                                                                  BuildArena* scratch) {
+        if (failExtraction) {
+          failExtraction = false;
+          return failure;
+        }
+        return readStoredFile(path, out, chunk, scratch);
+      };
+      Pages extractionFailed;
+      bool extractionRetry = false;
+      runner.expectTrue(parse(renderer, config, "<img src=\"" + source + "\"/>", 0, extractionFailed,
+                              transientExtraction, &extractionRetry),
+                        "transient extraction failure preserves the text parse");
+      runner.expectTrue(extractionRetry, "transient extraction failure requests a rebuild");
+      runner.expectFalse(SdMan.exists(markerFor(source.c_str())),
+                         "transient extraction failure leaves no permanent marker");
+      Pages extractionRecovered;
+      runner.expectTrue(parse(renderer, config, "<img src=\"" + source + "\"/>", 0, extractionRecovered,
+                              transientExtraction),
+                        "extraction retries after a transient failure");
+      runner.expectTrue(markers(extractionRecovered, {"IMAGE"}) == std::vector<std::string>{"IMAGE"},
+                        "valid image recovers without marker deletion");
+    }
+    for (const auto result :
+         {StreamReadResult::UnsupportedMethod, StreamReadResult::SizeMismatch, StreamReadResult::NotFound,
+          StreamReadResult::InvalidOffset, StreamReadResult::DecompressionError}) {
+      const std::string source = "permanent-" + std::to_string(static_cast<int>(result)) + ".jpg";
+      SdMan.registerFile("book/" + source, jpeg);
+      int attempts = 0;
+      const auto permanentFailure = [result, &attempts](const std::string&, Print&, size_t, BuildArena*) {
+        ++attempts;
+        return result;
+      };
+      for (int pass = 0; pass < 2; ++pass) {
+        Pages damagedArchive;
+        bool archiveRetry = true;
+        runner.expectTrue(parse(renderer, config, "<img src=\"" + source + "\"/>", 0, damagedArchive,
+                                permanentFailure, &archiveRetry),
+                          "permanent ZIP failure preserves the text parse");
+        runner.expectFalse(archiveRetry, "proven ZIP damage does not request a rebuild");
+      }
+      runner.expectEq(1, attempts, "permanent ZIP marker prevents another extraction");
+      runner.expectTrue(SdMan.exists(markerFor(source.c_str())), "permanent ZIP failure leaves a marker");
+    }
+    {
+      const std::string source = "zip-damaged.jpg";
+      const std::string entry = "book/" + source;
+      const auto makeZip = [&](bool damaged) {
+        std::string compressed;
+        if (damaged) {
+          compressed = std::string(1, '\x07');
+        } else {
+          const uint16_t length = static_cast<uint16_t>(jpeg.size());
+          compressed = std::string(1, '\x01');
+          compressed.push_back(static_cast<char>(length));
+          compressed.push_back(static_cast<char>(length >> 8));
+          compressed.push_back(static_cast<char>(~length));
+          compressed.push_back(static_cast<char>(~length >> 8));
+          compressed += jpeg;
+        }
+        std::vector<uint8_t> zip;
+        const auto u16 = [&](uint16_t n) {
+          zip.push_back(n);
+          zip.push_back(n >> 8);
+        };
+        const auto u32 = [&](uint32_t n) {
+          u16(n);
+          u16(n >> 16);
+        };
+        u32(0x04034b50);
+        u16(20);
+        u16(0);
+        u16(8);
+        u16(0);
+        u16(0);
+        u32(0);
+        u32(compressed.size());
+        u32(jpeg.size());
+        u16(entry.size());
+        u16(0);
+        zip.insert(zip.end(), entry.begin(), entry.end());
+        zip.insert(zip.end(), compressed.begin(), compressed.end());
+        const uint32_t central = zip.size();
+        u32(0x02014b50);
+        u16(20);
+        u16(20);
+        u16(0);
+        u16(8);
+        u16(0);
+        u16(0);
+        u32(0);
+        u32(compressed.size());
+        u32(jpeg.size());
+        u16(entry.size());
+        u16(0);
+        u16(0);
+        u16(0);
+        u16(0);
+        u32(0);
+        u32(0);
+        zip.insert(zip.end(), entry.begin(), entry.end());
+        const uint32_t centralSize = zip.size() - central;
+        u32(0x06054b50);
+        u16(0);
+        u16(0);
+        u16(1);
+        u16(1);
+        u32(centralSize);
+        u32(central);
+        u16(0);
+        return zip;
+      };
+      const auto markup = "<p>before</p><img src=\"" + source + "\"/><p>after</p>";
+      const auto extract = [](const std::string& path, Print& out, size_t chunk, BuildArena* scratch) {
+        return ZipFile("/image-test.zip").readFileToStreamDetailed(path.c_str(), out, chunk, nullptr, nullptr, scratch);
+      };
+      SdMan.setFileData("/image-test.zip", makeZip(true));
+      Pages damaged;
+      bool retry = true;
+      runner.expectTrue(parse(renderer, config, markup, 0, damaged, extract, &retry), "damaged ZIP preserves chapter");
+      runner.expectTrue(
+          markers(damaged, {"before", "[Image]", "after"}) == std::vector<std::string>{"before", "[Image]", "after"},
+          "damaged deflate keeps text and placeholder in order");
+      runner.expectFalse(retry, "damaged deflate does not request a rebuild");
+      runner.expectTrue(SdMan.exists(markerFor(source.c_str())), "damaged deflate creates permanent marker");
+      SdMan.remove(markerFor(source.c_str()).c_str());
+      SdMan.setFileData("/image-test.zip", makeZip(false));
+      const auto failRead = [&](const std::string& path, Print& out, size_t chunk, BuildArena* scratch) {
+        SdMan.setFailBufferReadAfter(gMockBufferReadCalls + 4);
+        const auto result = extract(path, out, chunk, scratch);
+        SdMan.setFailBufferReadAfter(SIZE_MAX);
+        return result;
+      };
+      Pages unreadable;
+      retry = false;
+      runner.expectTrue(parse(renderer, config, markup, 0, unreadable, failRead, &retry),
+                        "ZIP read error preserves chapter");
+      runner.expectTrue(
+          markers(unreadable, {"before", "[Image]", "after"}) == std::vector<std::string>{"before", "[Image]", "after"},
+          "ZIP read error keeps text and placeholder in order");
+      runner.expectTrue(retry, "ZIP read error requests a rebuild");
+      runner.expectFalse(SdMan.exists(markerFor(source.c_str())), "ZIP read error leaves no permanent marker");
+      Pages recovered;
+      retry = true;
+      runner.expectTrue(parse(renderer, config, markup, 0, recovered, extract, &retry), "ZIP read retry parses");
+      runner.expectTrue(
+          markers(recovered, {"before", "IMAGE", "after"}) == std::vector<std::string>{"before", "IMAGE", "after"},
+          "ZIP read retry recovers the image");
+      runner.expectFalse(retry, "ZIP read retry clears rebuild request");
+    }
+    for (int damage = 0; damage < 2; ++damage) {
+      const std::string source = "corrupt-cache-" + std::to_string(damage) + ".jpg";
+      const auto resolved = FsHelpers::normalisePath("/book/" + source);
+      const auto bmpPath = std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + ".bmp";
+      SdMan.registerFile("book/" + source, jpeg);
+      if (damage == 0) {
+        SdMan.registerFile(bmpPath, "BM");
+      } else {
+        std::string truncated(54, '\0');
+        truncated[0] = 'B';
+        truncated[1] = 'M';
+        truncated[10] = 54;
+        truncated[14] = 40;
+        truncated[18] = 20;
+        truncated[22] = 20;
+        truncated[26] = 1;
+        truncated[28] = 24;
+        SdMan.registerFile(bmpPath, truncated);
+      }
+      Pages damagedCache;
+      bool retry = false;
+      const auto markup = "<p>before</p><img src=\"" + source + "\"/><p>after</p>";
+      runner.expectTrue(parse(renderer, config, markup, 0, damagedCache, readStoredFile, &retry),
+                        "truncated cached BMP preserves text");
+      runner.expectTrue(markers(damagedCache, {"before", "[Image]", "after"}) ==
+                            std::vector<std::string>{"before", "[Image]", "after"},
+                        "truncated cached BMP displays a placeholder");
+      runner.expectTrue(retry, "truncated cached BMP requests a bounded rebuild");
+      runner.expectFalse(SdMan.exists(bmpPath), "truncated cached BMP is removed");
+      Pages recoveredCache;
+      retry = true;
+      runner.expectTrue(parse(renderer, config, markup, 0, recoveredCache, readStoredFile, &retry),
+                        "source replaces a truncated cached BMP");
+      runner.expectTrue(markers(recoveredCache, {"before", "IMAGE", "after"}) ==
+                            std::vector<std::string>{"before", "IMAGE", "after"},
+                        "replacement displays the image and text");
+      runner.expectFalse(retry, "replacement does not request another rebuild");
+    }
+    {
+      std::string malformed(62, '\0');
+      malformed[0] = 'B';
+      malformed[1] = 'M';
+      malformed[10] = 58;
+      malformed[14] = 40;
+      malformed[18] = 20;
+      malformed[22] = 20;
+      malformed[26] = 1;
+      malformed[28] = 1;
+      SdMan.registerFile("book/malformed.bmp", malformed);
+      for (int pass = 0; pass < 2; ++pass) {
+        Pages malformedPages;
+        bool retry = true;
+        runner.expectTrue(parse(renderer, config, "<img src=\"malformed.bmp\"/>", 0, malformedPages,
+                                readStoredFile, &retry),
+                          "malformed source BMP preserves the chapter");
+        runner.expectTrue(centeredPlaceholder(malformedPages, "[Image]"), "malformed BMP keeps a placeholder");
+        runner.expectFalse(retry, "malformed BMP does not request a rebuild");
+      }
+      runner.expectTrue(SdMan.exists(markerFor("malformed.bmp")), "malformed BMP receives a permanent marker");
+    }
+    {
+      SdMan.registerFile("book/after-markers.jpg", jpeg);
+      const std::string markup = "<img src=\"malformed.bmp\"/><img src=\"malformed.bmp\"/>"
+                                 "<img src=\"malformed.bmp\"/><img src=\"small.png\"/>"
+                                 "<img src=\"after-markers.jpg\"/>";
+      Pages pages;
+      bool retry = true;
+      runner.expectTrue(parse(renderer, config, markup, 0, pages, readStoredFile, &retry),
+                        "repeated permanent image failures preserve the chapter");
+      runner.expectTrue(markers(pages, {"[Image]", "IMAGE"}) ==
+                            std::vector<std::string>{"[Image]", "[Image]", "[Image]", "IMAGE", "IMAGE"},
+                        "permanent markers do not suppress cached or new images");
+      runner.expectFalse(retry, "permanent markers do not request a rebuild");
+    }
+    {
+      int attempts = 0;
+      const auto missing = [&attempts](const std::string&, Print&, size_t, BuildArena*) {
+        ++attempts;
+        return StreamReadResult::NotFound;
+      };
+      const std::string markup = "<img src=\"absent-a.jpg\"/><img src=\"absent-b.jpg\"/>"
+                                 "<img src=\"absent-c.jpg\"/><img src=\"absent-d.jpg\"/>"
+                                 "<img src=\"small.png\"/>";
+      Pages pages;
+      runner.expectTrue(parse(renderer, config, markup, 0, pages, missing), "image failures remain bounded");
+      runner.expectEq(3, attempts, "three failed extractions suppress another extraction");
+      runner.expectTrue(markers(pages, {"[Image]", "IMAGE"}) ==
+                            std::vector<std::string>{"[Image]", "[Image]", "[Image]", "[Image]", "IMAGE"},
+                        "a cached image remains visible after the extraction limit");
+    }
+    const std::string body = "<p>before</p><img src=\"recover.jpg\"/><p>after</p>";
+    SdMan.registerFile("book/recover.jpg", jpeg);
+    testSetLargestFreeBlock(8192);
+    Pages failed;
+    bool retryRequested = false;
+    const bool firstParsed = parse(renderer, config, body, 0, failed, readStoredFile, &retryRequested);
+    testResetLargestFreeBlock();
+    runner.expectTrue(firstParsed, "image heap-guard failure preserves the text parse");
+    runner.expectTrue(markers(failed, {"before", "[Image]", "after"}) ==
+                          std::vector<std::string>{"before", "[Image]", "after"},
+                      "temporary image failure retains ordered text and placeholder");
+    runner.expectFalse(SdMan.exists(markerFor("recover.jpg")),
+                       "temporary image conversion failure leaves no durable marker");
+    runner.expectTrue(retryRequested, "temporary image failure requests a section rebuild");
+    Pages recovered;
+    runner.expectTrue(parse(renderer, config, body, 0, recovered, readStoredFile),
+                      "image parse retries after heap recovers");
+    runner.expectTrue(markers(recovered, {"before", "IMAGE", "after"}) ==
+                          std::vector<std::string>{"before", "IMAGE", "after"},
+                      "valid image and surrounding text recover in order");
+
+    SdMan.registerFile("book/temp-open.jpg", jpeg);
+    bool tempOpenRetry = false;
+    Pages tempOpen;
+    SdMan.setOpenFileForWriteFailCount(1);
+    runner.expectTrue(parse(renderer, config,
+                            "<p>before</p><img src=\"temp-open.jpg\"/><p>after</p>", 0, tempOpen, readStoredFile,
+                            &tempOpenRetry),
+                      "temporary image-file creation failure preserves the text parse");
+    runner.expectTrue(tempOpenRetry, "temporary image-file creation requests a rebuild");
+    runner.expectFalse(SdMan.exists(markerFor("temp-open.jpg")),
+                       "temporary image-file creation leaves no permanent marker");
+
+    SdMan.registerFile("book/legacy.jpg", jpeg);
+    SdMan.registerFile(markerFor("legacy.jpg"), "legacy");
+    Pages legacy;
+    runner.expectTrue(parse(renderer, config,
+                            "<p>before</p><img src=\"legacy.jpg\"/><p>after</p>", 0, legacy, readStoredFile),
+                      "chapter with a legacy failure marker parses");
+    runner.expectTrue(markers(legacy, {"before", "IMAGE", "after"}) ==
+                          std::vector<std::string>{"before", "IMAGE", "after"},
+                      "legacy failure marker does not block a valid image");
+
+    SdMan.registerFile("book/broken.jpg", "not a JPEG");
+    const std::string brokenMarker = markerFor("broken.jpg");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      Pages damaged;
+      bool damagedRetry = true;
+      runner.expectTrue(parse(renderer, config,
+                              "<p>before</p><img src=\"broken.jpg\"/><p>after</p>", 0, damaged, readStoredFile,
+                              &damagedRetry),
+                        "damaged JPEG parse remains bounded");
+      runner.expectTrue(centeredPlaceholder(damaged, "[Image]"), "damaged JPEG keeps its placeholder");
+      runner.expectFalse(damagedRetry, "damaged JPEG does not request a rebuild");
+    }
+    runner.expectTrue(SdMan.exists(brokenMarker), "permanent image failure marker bounds later retries");
+
+    SdMan.registerFile("book/marker.jpg", jpeg);
+    const std::string unreadableMarker = markerFor("marker.jpg");
+    SdMan.registerFile(unreadableMarker, std::string(1, '\1'));
+    SdMan.setReadObserver([&unreadableMarker](const char* path) {
+      if (unreadableMarker == path) SdMan.setOpenFileForReadFailCount(1);
+    });
+    Pages markerReadFailed;
+    bool markerReadRetry = false;
+    runner.expectTrue(parse(renderer, config, "<img src=\"marker.jpg\"/>", 0, markerReadFailed, readStoredFile,
+                            &markerReadRetry),
+                      "marker read failure preserves the text parse");
+    SdMan.setReadObserver({});
+    runner.expectTrue(markerReadRetry, "marker read failure requests a transient retry");
+    runner.expectTrue(SdMan.exists(unreadableMarker), "marker read failure does not delete a permanent marker");
+    runner.expectTrue(centeredPlaceholder(markerReadFailed, "[Image]"),
+                      "marker read failure does not reconvert the image");
+
+    SdMan.registerFile("book/cancel.jpg", jpeg);
+    SdMan.registerFile(CHAPTER, "<html><body><img src=\"cancel.jpg\"/></body></html>");
+    bool cancel = false;
+    Pages cancelledConversion;
+    ChapterHtmlSlimParser cancelledParser(
+        CHAPTER, renderer, config,
+        [&cancelledConversion](std::unique_ptr<Page> page) {
+          cancelledConversion.push_back(std::move(page));
+          return true;
+        }, nullptr, "/book/", CACHE,
+        [&cancel](const std::string& path, Print& out, size_t chunk, BuildArena* scratch) {
+          const StreamReadResult extracted = readStoredFile(path, out, chunk, scratch);
+          cancel = extracted == StreamReadResult::Success;
+          return extracted;
+        },
+        nullptr, [&cancel] { return cancel; });
+    runner.expectTrue(cancelledParser.parseAndBuildPages(), "cancelled image conversion finishes without output");
+    runner.expectTrue(markers(cancelledConversion, {"[Image]", "IMAGE"}).empty(),
+                      "cancelled image conversion publishes no image or placeholder");
+    runner.expectFalse(SdMan.exists(markerFor("cancel.jpg")), "cancelled image conversion leaves no marker");
+  }
+
   SdMan.registerFile(CHAPTER, "<html><body><div>tailword<img src=\"tall.png\"/></div><p>afterword</p></body></html>");
   bool abort = false;
   Pages cancelled;
@@ -277,7 +724,8 @@ int main() {
         cancelled.push_back(std::move(page));
         return false;
       },
-      nullptr, "/book/", CACHE, [](const std::string&, Print&, size_t, BuildArena*) { return false; }, nullptr,
+      nullptr, "/book/", CACHE,
+      [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::NotFound; }, nullptr,
       [&] { return abort; });
   runner.expectTrue(parser.parseAndBuildPages() && parser.isSuspended(),
                     "image insertion can suspend after preceding text");

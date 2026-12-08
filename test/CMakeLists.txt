@@ -889,6 +889,10 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${PROJECT_ROOT}/lib/GfxRenderer/src/BitmapHelpers.cpp
       ${PROJECT_ROOT}/lib/GfxRenderer/src/PackedCoverReducer.cpp
       ${PROJECT_ROOT}/lib/ImageConverter/src/ImageConverter.cpp
+      ${PROJECT_ROOT}/lib/PngToBmpConverter/src/PngToBmpConverter.cpp
+      ${PROJECT_ROOT}/lib/JpegToBmpConverter/src/JpegToBmpConverter.cpp
+      ${PROJECT_ROOT}/lib/picojpeg/src/picojpeg.c
+      ${PNGLE_DIR}/pngle.c ${PNGLE_DIR}/miniz.c
       ${PROJECT_ROOT}/lib/FsHelpers/src/FsHelpers.cpp
       ${PROJECT_ROOT}/lib/EpdFont/src/EpdFont.cpp
       ${PROJECT_ROOT}/lib/EpdFont/src/EpdFontFamily.cpp
@@ -903,7 +907,10 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${TEST_HELPERS}
     )
     target_include_directories(${TEST_NAME} BEFORE PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/unit/imageconverter/mocks
+      ${PROJECT_ROOT}/lib/PngToBmpConverter/src
+      ${PROJECT_ROOT}/lib/JpegToBmpConverter/src
+      ${PROJECT_ROOT}/lib/picojpeg/src
+      ${PNGLE_DIR}
       ${PROJECT_ROOT}/lib/ImageConverter/src
     )
     target_include_directories(${TEST_NAME} PRIVATE
@@ -912,9 +919,23 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${PROJECT_ROOT}/lib/Hyphenation/src
       ${PROJECT_ROOT}/lib/ThaiShaper/src
     )
-    target_compile_definitions(${TEST_NAME} PRIVATE XML_GE=0 XML_DTD)
+    target_compile_definitions(${TEST_NAME} PRIVATE XML_GE=0 XML_DTD
+      TEST_JPEG_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/progressive-jpeg/baseline.jpg")
     target_compile_options(${TEST_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include Arduino.h>)
     target_link_libraries(${TEST_NAME} PRIVATE EXPAT::EXPAT)
+    if(TEST_NAME STREQUAL "ChapterHtmlImageSuspensionTest")
+      target_sources(${TEST_NAME} PRIVATE
+        ${PROJECT_ROOT}/lib/ZipFile/src/ZipFile.cpp
+        ${PROJECT_ROOT}/lib/InflateReader/src/InflateReader.cpp
+        ${PROJECT_ROOT}/lib/uzlib/src/tinflate.c
+        ${PROJECT_ROOT}/lib/uzlib/src/adler32.c
+      )
+      target_include_directories(${TEST_NAME} PRIVATE
+        ${PROJECT_ROOT}/lib/ZipFile/src
+        ${PROJECT_ROOT}/lib/InflateReader/src
+        ${PROJECT_ROOT}/lib/uzlib/src
+      )
+    endif()
   elseif(TEST_NAME STREQUAL "ChapterHtmlSlimParserTest")
     # Find expat library - test uses expat directly for XML parsing
     find_package(EXPAT REQUIRED)

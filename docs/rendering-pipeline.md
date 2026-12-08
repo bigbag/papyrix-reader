@@ -79,7 +79,7 @@ Limits remain:
 
 Failed or cancelled preparation does not emit new pages with incomplete styles. Failed preparation stops cache extension and keeps the committed page cache. A missing or invalid rule cache rebuilds from source.
 
-Page cache version 29, metrics version 10, and anchor version 7 invalidate older layouts. They do not delete progress or bookmarks.
+Page cache version 30, metrics version 10, and anchor version 9 reject older formats. Anchor maps must match the committed cache snapshot. These changes do not delete progress or bookmarks.
 
 ## Cache Scheduling
 

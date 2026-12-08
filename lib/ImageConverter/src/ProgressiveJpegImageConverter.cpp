@@ -39,7 +39,10 @@ struct Conversion {
     }
     if (oneBit) oneBit->nextRow();
     if (twoBit) twoBit->nextRow();
-    if (output.write(packed, rowBytes) != rowBytes) return false;
+    if (output.write(packed, rowBytes) != rowBytes) {
+      if (config.transientFailure) *config.transientFailure = true;
+      return false;
+    }
     ++outputRows;
     return true;
   }
@@ -70,7 +73,13 @@ bool ProgressiveJpegImageConverter::convert(FsFile& input, Print& output, const 
   if (config.maxWidth <= 0 || config.maxHeight <= 0 || (config.shouldAbort && config.shouldAbort())) return false;
   ProgressiveJpeg::ImageInfo info;
   auto* abortUser = const_cast<ImageConvertConfig*>(&config);
-  if (ProgressiveJpeg::probe(input, info, abortConversion, abortUser) != ProgressiveJpeg::Result::Ok) return false;
+  const auto probeResult = ProgressiveJpeg::probe(input, info, abortConversion, abortUser);
+  if (probeResult != ProgressiveJpeg::Result::Ok) {
+    if (config.transientFailure &&
+        (probeResult == ProgressiveJpeg::Result::IoError || probeResult == ProgressiveJpeg::Result::OutOfMemory))
+      *config.transientFailure = true;
+    return false;
+  }
   const size_t workspaceSize = ProgressiveJpeg::workspaceBytes(info);
   const size_t widthBound = std::min<size_t>(info.width, static_cast<size_t>(config.maxWidth));
   const size_t rowBound = (widthBound * (config.oneBit ? 1 : 2) + 31) / 32 * 4;
@@ -80,18 +89,30 @@ bool ProgressiveJpegImageConverter::convert(FsFile& input, Print& output, const 
   constexpr size_t reserve = 20 * 1024;
   constexpr uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
   const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  if (workspaceSize == 0 || workspaceSize > heap_caps_get_largest_free_block(caps) ||
-      workspaceSize > heap_caps_get_free_size(caps) || required > largest || reserve > largest - required)
+  if (workspaceSize == 0) return false;
+  if (workspaceSize > heap_caps_get_largest_free_block(caps) || workspaceSize > heap_caps_get_free_size(caps) ||
+      required > largest || reserve > largest - required) {
+    if (config.transientFailure) *config.transientFailure = true;
     return false;
+  }
   std::unique_ptr<uint8_t, decltype(&heap_caps_free)> workspace(
       static_cast<uint8_t*>(heap_caps_malloc(workspaceSize, caps)), &heap_caps_free);
-  if (!workspace) return false;
+  if (!workspace) {
+    if (config.transientFailure) *config.transientFailure = true;
+    return false;
+  }
   GrayscaleRowScaler scaler(info.width, info.height, config.maxWidth, config.maxHeight);
-  if (!scaler.valid()) return false;
+  if (!scaler.valid()) {
+    if (config.transientFailure) *config.transientFailure = true;
+    return false;
+  }
   const int width = scaler.outWidth();
   const size_t rowBytes = (size_t(width) * (config.oneBit ? 1 : 2) + 31) / 32 * 4;
   std::unique_ptr<uint8_t[]> packed(new (std::nothrow) uint8_t[rowBytes]);
-  if (!packed) return false;
+  if (!packed) {
+    if (config.transientFailure) *config.transientFailure = true;
+    return false;
+  }
   std::unique_ptr<Atkinson1BitDitherer> oneBit;
   std::unique_ptr<AtkinsonDitherer> twoBit;
   if (config.oneBit) {
@@ -101,14 +122,22 @@ bool ProgressiveJpegImageConverter::convert(FsFile& input, Print& output, const 
     twoBit.reset(new (std::nothrow) AtkinsonDitherer(width));
     if (twoBit && !twoBit->valid()) twoBit.reset();
   }
-  if (config.requireDithering && !(config.oneBit ? bool(oneBit) : bool(twoBit))) return false;
-  if (!(config.oneBit ? write1BitBmpHeader(output, width, scaler.outHeight())
-                      : write2BitBmpHeader(output, width, scaler.outHeight())))
+  if (config.requireDithering && !(config.oneBit ? bool(oneBit) : bool(twoBit))) {
+    if (config.transientFailure) *config.transientFailure = true;
     return false;
+  }
+  if (!(config.oneBit ? write1BitBmpHeader(output, width, scaler.outHeight())
+                      : write2BitBmpHeader(output, width, scaler.outHeight()))) {
+    if (config.transientFailure) *config.transientFailure = true;
+    return false;
+  }
   Conversion conversion{output,       config,       scaler,     packed.get(), rowBytes,
                         oneBit.get(), twoBit.get(), info.width, info.height};
   const ProgressiveJpeg::DecodeOptions options{workspace.get(), workspaceSize, abortConversion, abortUser};
   const auto result = ProgressiveJpeg::decode(input, info, options, Conversion::consume, &conversion);
+  if (config.transientFailure &&
+      (result == ProgressiveJpeg::Result::IoError || result == ProgressiveJpeg::Result::OutOfMemory))
+    *config.transientFailure = true;
   return result == ProgressiveJpeg::Result::Ok && conversion.sourceRows == info.height &&
          conversion.outputRows == scaler.outHeight();
 }

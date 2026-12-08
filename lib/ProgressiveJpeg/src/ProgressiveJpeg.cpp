@@ -1022,8 +1022,9 @@ Result decode(FsFile& file, const ImageInfo& info, const DecodeOptions& options,
     }
     return Result::Ok;
   }();
+  const Result finalResult = st.source.failure != Result::Ok ? st.source.failure : result;
   session->~Session();
-  return finish(result);
+  return finish(finalResult);
 }
 }  // namespace ProgressiveJpeg
 #endif

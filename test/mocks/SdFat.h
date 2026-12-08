@@ -233,9 +233,7 @@ class FsFile : public Print {
 
   bool seekCur(int offset) {
     const auto newPos = static_cast<int64_t>(pos_) + offset;
-    if (newPos < 0 || static_cast<size_t>(newPos) > buffer_.size()) return false;
-    pos_ = static_cast<size_t>(newPos);
-    return true;
+    return newPos >= 0 && seekSet(static_cast<size_t>(newPos));
   }
 
   int read() {

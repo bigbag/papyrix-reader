@@ -27,11 +27,13 @@ enum class BmpReaderError : uint8_t {
   BufferTooSmall,
   OomRowBuffer,
   ShortReadRow,
+  InvalidData,
 };
 
 class Bitmap {
  public:
   static const char* errorToString(BmpReaderError err);
+  static bool isTransientError(BmpReaderError err);
 
   explicit Bitmap(FsFile& file, bool dithering = false) : file(file), dithering(dithering) {}
   ~Bitmap();

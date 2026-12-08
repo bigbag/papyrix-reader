@@ -27,6 +27,15 @@ class SDCardManager {
     writtenFiles_.erase(path);
     directories_.erase(path);
   }
+  void aliasFile(const std::string& source, const std::string& alias) {
+    auto& buffer = writtenFiles_[source];
+    if (!buffer) {
+      buffer = std::make_shared<std::string>(files_[source]);
+      files_.erase(source);
+    }
+    writtenFiles_[alias] = buffer;
+    files_.erase(alias);
+  }
 
   void registerDirectory(const std::string& path, const std::vector<MockDirectoryEntry>& entries) {
     directories_[path] = entries;
@@ -72,6 +81,7 @@ class SDCardManager {
     writtenFiles_.clear();
     directories_.clear();
     modifyDateTimes_.clear();
+    existsFailPath_.clear();
     openFailCount_ = 0;
     openFileForReadFailCount_ = 0;
     openFileForWriteFailCount_ = 0;
@@ -93,14 +103,23 @@ class SDCardManager {
     renameFailures_.clear();
     renameCalls_ = 0;
     renameFailOnCall_ = 0;
+    pathWriteLimits_.clear();
+    pathSyncResults_.clear();
+    removeFailures_.clear();
+    pathWriteOpenFailures_.clear();
   }
 
   bool exists(const char* path) {
+    if (existsFailPath_ == path) {
+      existsFailPath_.clear();
+      return false;
+    }
     return files_.find(path) != files_.end() || writtenFiles_.find(path) != writtenFiles_.end() ||
            directories_.find(path) != directories_.end();
   }
 
   bool exists(const std::string& path) { return exists(path.c_str()); }
+  void failNextExists(const std::string& path) { existsFailPath_ = path; }
 
   // Failure injection: first N open() calls for a path return an invalid FsFile
   void setOpenFailCount(int count) { openFailCount_ = count; }
@@ -141,6 +160,12 @@ class SDCardManager {
   void setCloseResult(bool result) { closeResult_ = result; }
   void setSeekEndResult(bool result) { seekEndResult_ = result; }
   void setFailSeekAfter(size_t count) { seeksBeforeFailure_ = count; }
+  void setPathWriteLimit(const std::string& path, size_t limit) { pathWriteLimits_[path] = limit; }
+  void clearPathWriteLimit(const std::string& path) { pathWriteLimits_.erase(path); }
+  void failRemoveBeforeMutation(const std::string& path) { removeFailures_[path] = false; }
+  void setPathSyncResult(const std::string& path, bool result) { pathSyncResults_[path] = result; }
+  void failPathWriteOpens(const std::string& path, int count) { pathWriteOpenFailures_[path] = count; }
+  void failRemoveAfterMutation(const std::string& path) { removeFailures_[path] = true; }
   void setFailBufferReadAfter(size_t successfulCalls) {
     failBufferReadAfter_ = successfulCalls;
     failBufferReadAfterActive_ = true;
@@ -158,9 +183,15 @@ class SDCardManager {
       openFailCount_--;
       return file;
     }
-    if ((mode & O_EXCL) != 0 && exists(path)) return file;
+    if ((mode & O_EXCL) != 0 && (files_.count(path) || writtenFiles_.count(path) || directories_.count(path)))
+      return file;
 
     const bool writable = (mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0;
+    auto pathFailure = pathWriteOpenFailures_.find(path);
+    if (writable && pathFailure != pathWriteOpenFailures_.end() && pathFailure->second > 0) {
+      --pathFailure->second;
+      return file;
+    }
     if (writable) {
       std::shared_ptr<std::string> buffer;
       auto written = writtenFiles_.find(path);
@@ -171,6 +202,7 @@ class SDCardManager {
         auto existing = files_.find(path);
         if (existing != files_.end()) *buffer = existing->second;
         writtenFiles_[path] = buffer;
+        files_.erase(path);
       }
       if ((mode & O_TRUNC) != 0) buffer->clear();
       file.setSharedBuffer(buffer);
@@ -182,7 +214,11 @@ class SDCardManager {
           [this, pathStr = std::string(path)](uint16_t d, uint16_t t) { modifyDateTimes_[pathStr] = {d, t}; });
       if (writeLimitActive_) file.setWriteLimit(writeLimit_);
       file.setSyncResult(syncResult_);
+      auto pathLimit = pathWriteLimits_.find(path);
+      if (pathLimit != pathWriteLimits_.end()) file.setWriteLimit(pathLimit->second);
       file.setCloseResult(closeResult_);
+      auto pathSync = pathSyncResults_.find(path);
+      if (pathSync != pathSyncResults_.end()) file.setSyncResult(pathSync->second);
       file.setSeekEndResult(seekEndResult_);
       return file;
     }
@@ -262,10 +298,18 @@ class SDCardManager {
   }
 
   bool remove(const char* path) {
+    auto failure = removeFailures_.find(path);
+    if (failure != removeFailures_.end() && !failure->second) {
+      removeFailures_.erase(failure);
+      return false;
+    }
+    auto written = writtenFiles_.find(path);
+    if (written != writtenFiles_.end() && written->second.use_count() > 1) written->second->clear();
     files_.erase(path);
     writtenFiles_.erase(path);
     directories_.erase(path);
     modifyDateTimes_.erase(path);
+    if (removeFailures_.erase(path)) return false;
     return true;
   }
 
@@ -356,6 +400,11 @@ class SDCardManager {
   std::map<std::string, std::shared_ptr<std::string>> writtenFiles_;
   std::map<std::string, std::vector<MockDirectoryEntry>> directories_;
   std::map<std::string, std::pair<uint16_t, uint16_t>> modifyDateTimes_;
+  std::map<std::string, size_t> pathWriteLimits_;
+  std::map<std::string, int> pathWriteOpenFailures_;
+  std::map<std::string, bool> pathSyncResults_;
+  std::map<std::string, bool> removeFailures_;
+  std::string existsFailPath_;
   int openFailCount_ = 0;
   int openFileForReadFailCount_ = 0;
   int openFileForWriteFailCount_ = 0;

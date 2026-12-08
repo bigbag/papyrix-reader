@@ -1,2 +1,17 @@
+# Run `make compiledb` to create the firmware compilation database.
+If:
+  PathMatch: (src|lib)/.*
 CompileFlags:
-    Add: [-std=c++2a, -DPAPYRIX_TARGET_XTEINK_C3=1, -Ilib/BoardSupport/include, -Ilib/EInkDisplay/include, -Isrc]
+  CompilationDatabase: .
+  # ESP-IDF uses newlib, not the toolchain's optional picolibc headers.
+  Remove:
+    - -fstrict-volatile-bitfields
+    - -fno-tree-switch-conversion
+    - -I.pio/packages/toolchain-riscv32-esp/picolibc/include
+    - -I.pio/packages/toolchain-xtensa-esp-elf/picolibc/include
+---
+# Run `make test-build` to create the host-test compilation database.
+If:
+  PathMatch: test/.*
+CompileFlags:
+  CompilationDatabase: test/build

@@ -86,8 +86,11 @@ struct Cache {
   bool readable = true;
   unsigned count = 1;
   bool partial = false;
+  bool retryImages = false;
+  bool requiresImageRebuild() const { return retryImages; }
   bool isPartial() { return partial; }
   unsigned pageCount() { return count; }
+  bool needsExtension(uint32_t page) const { return partial && page + 3 >= count; }
   void clear() {}
   std::unique_ptr<Page> loadPage(uint32_t) { return readable ? std::make_unique<Page>() : nullptr; }
 };
@@ -215,6 +218,7 @@ struct ReaderState {
   bool indexingInProgress_ = false, bookStatsMode_ = false, menuMode_ = false, bookmarkMode_ = false, tocMode_ = false;
   bool forceDoubleRefresh_ = false, hasCover_ = false, coverSucceeds = false;
   bool thumbnailDone_ = true, coverDone_ = true, canStop = true;
+  bool initialImageRetryPending_ = false;
   bool cacheWaitActive_ = false;
   bool loadFailed_ = false, indexingCancelled_ = false, indexingFailed_ = false, suppressRender_ = false;
   bool cancelIndexingChunk = false;
@@ -225,8 +229,13 @@ struct ReaderState {
   int currentSpineIndex_ = 0, currentSectionPage_ = 0, lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
   int textStartIndex_ = 0, parserSpineIndex_ = -1;
   uint32_t currentPage_ = 0, lastRenderedPage_ = 0;
-  int storedChapterPages = -1, completedChapterPages = -1;
+  int storedChapterPages = -1, chapterPages = -1;
   bool storedChapterPartial = false;
+  bool rebuiltPageReadable = true;
+  bool failCacheBuild = false;
+  bool failCacheExtension = false;
+  unsigned cacheBuildCalls = 0;
+  unsigned backgroundStarts = 0;
   std::unique_ptr<Cache> pageCache_ = std::make_unique<Cache>();
   std::unique_ptr<Parser> parser_;
   std::unique_ptr<Cache> indexingCache_;
@@ -252,7 +261,7 @@ struct ReaderState {
   void renderXtcPage(Core&);
   void onPageRendered(Core&);
   bool stopBackgroundCaching(bool = false) { return canStop; }
-  void startBackgroundCaching(Core&) {}
+  void startBackgroundCaching(Core&) { ++backgroundStarts; }
   void processIndexingChunk(Core&) {
     indexingInProgress_ = false;
     indexingCancelled_ = cancelIndexingChunk;
@@ -281,12 +290,23 @@ struct ReaderState {
     pageCache_->count = static_cast<unsigned>(storedChapterPages);
     pageCache_->partial = storedChapterPartial;
   }
-  void createOrExtendCache(Core&) {
-    if (completedChapterPages < 0) return;
-    pageCache_ = std::make_unique<Cache>();
-    pageCache_->count = static_cast<unsigned>(completedChapterPages);
+  void createOrExtendCache(Core&, bool = false) {
+    ++cacheBuildCalls;
+    if (failCacheBuild) {
+      pageCache_.reset();
+      return;
+    }
+    if (failCacheExtension && pageCache_) return;
+    if (chapterPages < 0) return;
+    if (!pageCache_) {
+      pageCache_ = std::make_unique<Cache>();
+      pageCache_->count = 0;
+      pageCache_->readable = rebuiltPageReadable;
+    }
+    pageCache_->count = std::min<unsigned>(pageCache_->count + 5, static_cast<unsigned>(chapterPages));
+    pageCache_->partial = pageCache_->count < static_cast<unsigned>(chapterPages);
   }
-  bool ensurePageCached(Core&, uint32_t page) { return pageCache_ && page < pageCache_->count; }
+  bool ensurePageCached(Core&, uint32_t page);
   void renderPageContents(Core&, Page&, int, int, int, int) {}
   void renderStatusBar(Core&, int, int, int) {}
   void renderIndexingScreen(Core&) {}
@@ -414,7 +434,7 @@ int main() {
       uncached.currentSectionPage_ = INT16_MAX;
       uncached.storedChapterPages = hasPartialCache ? 5 : -1;
       uncached.storedChapterPartial = hasPartialCache;
-      uncached.completedChapterPages = 17;
+      uncached.chapterPages = 17;
       uncached.render(core);
       check(uncached.hasRenderedPage_ && uncached.lastRenderedSectionPage_ == 16,
             "uncached backward chapter jump completes the chapter before selecting its final page");
@@ -559,6 +579,112 @@ int main() {
   reset();
   saveAllowed = false;
   check(detectBootMode() == BootMode::UI, "failed boot guard write must not start reader");
+  for (int storedPages : {-1, 5}) {
+    reset();
+    core.content.meta.type = ContentType::Epub;
+    ReaderState requested;
+    requested.pageCache_.reset();
+    requested.currentSectionPage_ = 17;
+    requested.storedChapterPages = storedPages;
+    requested.storedChapterPartial = storedPages >= 0;
+    requested.chapterPages = 23;
+    requested.render(core);
+    check(requested.hasRenderedPage_ && requested.lastRenderedSectionPage_ == 17,
+          "distant saved page renders after repeated cache batches");
+    check(requested.pageCache_ && requested.pageCache_->count == 20 && requested.pageCache_->partial,
+          "distant saved page stops cache growth at the covering batch");
+  }
+  reset();
+  ReaderState complete;
+  complete.pageCache_.reset();
+  complete.currentSectionPage_ = 17;
+  complete.storedChapterPages = 12;
+  complete.storedChapterPartial = false;
+  complete.render(core);
+  check(complete.hasRenderedPage_ && complete.lastRenderedSectionPage_ == 11,
+        "only a complete cache clamps an excessive requested page");
+  reset();
+  ReaderState reflowed;
+  reflowed.pageCache_->count = 6;
+  reflowed.currentSectionPage_ = 9;
+  reflowed.render(core);
+  check(reflowed.hasRenderedPage_ && reflowed.lastRenderedSectionPage_ == 5,
+        "a completed background reflow clamps the previously visible page");
+  reset();
+  ReaderState completedDuringGrowth;
+  completedDuringGrowth.pageCache_.reset();
+  completedDuringGrowth.currentSectionPage_ = 17;
+  completedDuringGrowth.storedChapterPages = 5;
+  completedDuringGrowth.storedChapterPartial = true;
+  completedDuringGrowth.chapterPages = 12;
+  completedDuringGrowth.render(core);
+  check(completedDuringGrowth.hasRenderedPage_ && completedDuringGrowth.lastRenderedSectionPage_ == 11,
+        "a cache that completes below the requested page renders its actual last page");
+  for (bool failBuild : {false, true}) {
+    reset();
+    ReaderState failed;
+    failed.pageCache_.reset();
+    failed.currentSectionPage_ = 17;
+    failed.storedChapterPages = 5;
+    failed.storedChapterPartial = true;
+    failed.chapterPages = -1;
+    failed.failCacheBuild = failBuild;
+    failed.hasRenderedPage_ = true;
+    failed.lastRenderedSectionPage_ = 9;
+    failed.render(core);
+    check(failed.lastRenderedSectionPage_ == 9 && !failed.needsRender_,
+          "failed cache growth preserves the last position and stops retrying");
+    check(failed.cacheBuildCalls <= 2, "failed cache growth is bounded");
+  }
+  reset();
+  ReaderState readAhead;
+  readAhead.currentSectionPage_ = 4;
+  readAhead.pageCache_->count = 5;
+  readAhead.pageCache_->partial = true;
+  readAhead.chapterPages = 10;
+  readAhead.failCacheExtension = true;
+  readAhead.render(core);
+  check(readAhead.hasRenderedPage_ && readAhead.lastRenderedSectionPage_ == 4,
+        "failed optional read-ahead keeps the cached page readable");
+  check(readAhead.cacheBuildCalls == 1 && readAhead.pageCache_ && readAhead.pageCache_->count == 5 &&
+            readAhead.pageCache_->partial,
+        "failed optional read-ahead restores the committed cache state");
+  reset();
+  ReaderState initialRetry;
+  initialRetry.initialImageRetryPending_ = true;
+  initialRetry.pageCache_->retryImages = true;
+  initialRetry.render(core);
+  check(initialRetry.hasRenderedPage_ && initialRetry.backgroundStarts == 1,
+        "the first rendered placeholder schedules the cancelled initial retry");
+  reset();
+  ReaderState retryReadFailure;
+  retryReadFailure.pageCache_->readable = false;
+  retryReadFailure.pageCache_->retryImages = true;
+  retryReadFailure.render(core);
+  check(retryReadFailure.pageCache_ && retryReadFailure.pageCache_->retryImages &&
+            retryReadFailure.cacheBuildCalls == 0,
+        "a temporary read failure does not discard a retry-marked cache");
+  reset();
+  ReaderState recovered;
+  recovered.pageCache_->readable = false;
+  recovered.chapterPages = 1;
+  recovered.render(core);
+  check(recovered.hasRenderedPage_ && recovered.lastRenderedSectionPage_ == 0,
+        "a corrupt page rebuilds and renders without another request");
+  check(recovered.cacheBuildCalls == 1, "a corrupt page causes one rebuild");
+  reset();
+  ReaderState persistent;
+  persistent.pageCache_->readable = false;
+  persistent.chapterPages = 1;
+  persistent.rebuiltPageReadable = false;
+  persistent.render(core);
+  check(!persistent.hasRenderedPage_ && !persistent.needsRender_,
+        "persistent page corruption shows a stable error");
+  check(persistent.cacheBuildCalls == 1, "persistent page corruption permits one rebuild");
+  check(persistent.pageCache_ != nullptr, "persistent page corruption retains the rebuilt cache");
+  check(ProgressManager::writes == 0 && RecentBooksStore::instance().adds == 0,
+        "persistent page corruption does not save new progress or recents");
+  puts("PASS: distant pages, bounded cache failures, and corrupt-page recovery preserve reading state");
   puts("PASS: reboot handoff preserves the previous book; successful pages record resume and recents;"
        " failed saves retry on later pages");
 }
@@ -573,7 +699,7 @@ def main():
                     "const ModeTransition& getTransition("]
     reader_methods = ["void ReaderState::render(", "void ReaderState::renderCurrentPage(",
                       "void ReaderState::renderCachedPage(", "void ReaderState::renderXtcPage(",
-                      "void ReaderState::exit(", "void ReaderState::exitToUI(",
+                      "bool ReaderState::ensurePageCached(", "void ReaderState::exit(", "void ReaderState::exitToUI(",
                       "void ReaderState::endCacheWait(", "StateTransition ReaderState::update(",
                       "void ReaderState::enterMenuMode(", "void ReaderState::exitMenuMode(",
                       "void ReaderState::handleMenuInput(", "void ReaderState::handleMenuAction(",

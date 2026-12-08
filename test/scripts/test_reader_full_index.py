@@ -153,7 +153,7 @@ class ReaderState {
     globalSectionPageMetricsInitialized_ = false;
   }
   void startBackgroundCaching(Core&) {}
-  static void saveAnchorMap(const ContentParser&, const std::string&);
+  static void saveAnchorMap(const ContentParser&, const PageCache&);
 };
 @FUNCTIONS@
 

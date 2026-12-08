@@ -73,6 +73,7 @@ void EpubChapterParser::reset() {
   cleanupTempFiles();
   initialized_ = false;
   hasMore_ = true;
+  imageRetryRequired_ = false;
   parseHtmlPath_.clear();
   chapterBasePath_.clear();
   anchorMap_.clear();
@@ -147,8 +148,9 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
       if (shouldAbort && shouldAbort()) return false;
     }
 
-    auto readItemFn = [this](const std::string& href, Print& out, size_t chunkSize, BuildArena* arena) -> bool {
-      return epub_->readItemContentsToStream(href, out, chunkSize, activeDict_, arena);
+    auto readItemFn = [this](const std::string& href, Print& out, size_t chunkSize,
+                             BuildArena* arena) -> StreamReadResult {
+      return epub_->readItemContentsToStreamDetailed(href, out, chunkSize, activeDict_, arena);
     };
     auto wrappedCallback = [this](std::unique_ptr<Page> page) -> bool {
       if (hitMaxPages_) return false;
@@ -167,6 +169,7 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
   liveParser_->setBuildScratch(&scratch);
   const bool success = resume ? liveParser_->resumeParsing() : liveParser_->parseAndBuildPages();
   liveParser_->setBuildScratch(nullptr);
+  imageRetryRequired_ = imageRetryRequired_ || liveParser_->requiresImageRebuild();
   hasMore_ = liveParser_->isSuspended() || liveParser_->wasAborted() || !success;
   if (!liveParser_->isSuspended()) {
     anchorMap_ = liveParser_->getAnchorMap();

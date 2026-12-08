@@ -52,13 +52,16 @@ FORBIDDEN_WORDS = ["tailHEADER", "tailpPARAGRAPH", "tailprePREFORMAT", "tailrtlL
 
 
 def pages(cache_dir):
-    section_dir = cache_dir / "sections"
-    files = sorted(section_dir.glob("*.bin") if section_dir.exists() else cache_dir.glob("pages_*.bin"))
+    dump = subprocess.run(
+        [str(READER), "--cache-dump", str(cache_dir)], check=True, capture_output=True, text=True
+    )
+    files = re.findall(r"^  (.+): (\d+) pages(?: \(partial\))? \[lut=(\d+)\]$", dump.stderr, flags=re.M)
+    assert files, "No readable page caches"
     result = {}
-    for file in files:
-        data = file.read_bytes()
-        count = struct.unpack_from("<I", data, 18)[0]
-        lut = struct.unpack_from("<I", data, 23)[0]
+    for file, page_count, lut_offset in files:
+        data = Path(file).read_bytes()
+        count = int(page_count)
+        lut = int(lut_offset)
         for page in range(count):
             offset = struct.unpack_from("<I", data, lut + page * 4)[0]
             elements = struct.unpack_from("<H", data, offset)[0]

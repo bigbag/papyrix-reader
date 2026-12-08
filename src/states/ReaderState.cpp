@@ -62,7 +62,7 @@ constexpr int statusBarMargin = 23;
 constexpr uint8_t kMetricsIndexVersion = 10;
 constexpr const char* kMetricsIndexFilename = "metrics.bin";
 constexpr uint32_t kAnchorMapMagic = 0x48434E41;  // "ANCH" in little-endian files
-constexpr uint8_t kAnchorMapVersion = 7;
+constexpr uint8_t kAnchorMapVersion = 9;
 constexpr size_t kColdMinFreeHeap = 28 * 1024;
 constexpr size_t kColdMinLargestBlock = 10 * 1024;
 constexpr size_t kHotMinFreeHeap = 15 * 1024;
@@ -211,15 +211,16 @@ void ReaderState::deleteMetricsIndex(Core& core) {
   }
 }
 
-void ReaderState::saveAnchorMap(const ContentParser& parser, const std::string& cachePath) {
+void ReaderState::saveAnchorMap(const ContentParser& parser, const PageCache& cache) {
   const auto& anchors = parser.getAnchorMap();
 
-  std::string anchorPath = cachePath + ".anchors";
+  std::string anchorPath = cache.storagePath() + ".anchors";
   FsFile file;
   if (!SdMan.openFileForWrite("RDR", anchorPath, file)) return;
 
-  bool writeOk =
-      serialization::writePodChecked(file, kAnchorMapMagic) && serialization::writePodChecked(file, kAnchorMapVersion);
+  bool writeOk = serialization::writePodChecked(file, kAnchorMapMagic) &&
+                 serialization::writePodChecked(file, kAnchorMapVersion) &&
+                 serialization::writePodChecked(file, cache.lutOffset());
   if (anchors.size() > UINT16_MAX) {
     const uint16_t zero = 0;
     writeOk = writeOk && serialization::writePodChecked(file, zero);
@@ -237,15 +238,19 @@ void ReaderState::saveAnchorMap(const ContentParser& parser, const std::string& 
 }
 
 int ReaderState::loadAnchorPage(const std::string& cachePath, const std::string& anchor) {
-  std::string anchorPath = cachePath + ".anchors";
+  PageCache cache(cachePath);
+  if (!cache.loadRaw()) return -1;
+  const std::string anchorPath = cache.storagePath() + ".anchors";
   FsFile file;
   if (!SdMan.openFileForRead("RDR", anchorPath, file)) return -1;
 
   uint32_t magic;
   uint8_t version;
+  uint32_t lutOffset;
   uint16_t count;
   if (!serialization::readPodChecked(file, magic) || magic != kAnchorMapMagic ||
       !serialization::readPodChecked(file, version) || version != kAnchorMapVersion ||
+      !serialization::readPodChecked(file, lutOffset) || lutOffset != cache.lutOffset() ||
       !serialization::readPodChecked(file, count)) {
     file.close();
     return -1;
@@ -270,15 +275,19 @@ int ReaderState::loadAnchorPage(const std::string& cachePath, const std::string&
 
 std::vector<std::pair<std::string, uint32_t>> ReaderState::loadAnchorMap(const std::string& cachePath) {
   std::vector<std::pair<std::string, uint32_t>> anchors;
-  std::string anchorPath = cachePath + ".anchors";
+  PageCache cache(cachePath);
+  if (!cache.loadRaw()) return anchors;
+  const std::string anchorPath = cache.storagePath() + ".anchors";
   FsFile file;
   if (!SdMan.openFileForRead("RDR", anchorPath, file)) return anchors;
 
   uint32_t magic;
   uint8_t version;
+  uint32_t lutOffset;
   uint16_t count;
   if (serialization::readPodChecked(file, magic) && magic == kAnchorMapMagic &&
       serialization::readPodChecked(file, version) && version == kAnchorMapVersion &&
+      serialization::readPodChecked(file, lutOffset) && lutOffset == cache.lutOffset() &&
       serialization::readPodChecked(file, count)) {
     for (uint16_t i = 0; i < count; i++) {
       std::string anchorId;
@@ -292,15 +301,19 @@ std::vector<std::pair<std::string, uint32_t>> ReaderState::loadAnchorMap(const s
 }
 
 bool ReaderState::anchorMapCurrent(const std::string& cachePath) {
-  std::string anchorPath = cachePath + ".anchors";
+  PageCache cache(cachePath);
+  if (!cache.loadRaw()) return false;
+  const std::string anchorPath = cache.storagePath() + ".anchors";
   FsFile file;
   if (!SdMan.openFileForRead("RDR", anchorPath, file)) return false;
 
   uint32_t magic;
   uint8_t version;
+  uint32_t lutOffset;
   uint16_t count;
   const bool current = serialization::readPodChecked(file, magic) && magic == kAnchorMapMagic &&
                        serialization::readPodChecked(file, version) && version == kAnchorMapVersion &&
+                       serialization::readPodChecked(file, lutOffset) && lutOffset == cache.lutOffset() &&
                        serialization::readPodChecked(file, count);
   file.close();
   return current;
@@ -535,7 +548,7 @@ int ReaderState::calcFirstContentSpine(bool hasCover, int textStartIndex, size_t
 // Called from main thread when background task is NOT running (ownership model)
 // No mutex needed - main thread owns pageCache_/parser_ when task is stopped
 void ReaderState::createOrExtendCacheImpl(ContentParser& parser, const std::string& cachePath,
-                                          const RenderConfig& config) {
+                                          const RenderConfig& config, bool required) {
   bool needsCreate = false;
   bool needsExtend = false;
 
@@ -558,6 +571,22 @@ void ReaderState::createOrExtendCacheImpl(ContentParser& parser, const std::stri
     }
   }
 
+  uint32_t rebuildPages = PageCache::DEFAULT_CACHE_CHUNK;
+  if (needsCreate && pageCache_->pageCount() > 0) {
+    rebuildPages = pageCache_->isPartial()
+                       ? pageCache_->pageCount() +
+                             page_cache::extensionChunk(pageCache_->pageCount(), PageCache::DEFAULT_CACHE_CHUNK)
+                       : 0;
+  }
+  if (needsExtend && required && !parser.canResume() && pageCache_->requiresImageRebuild()) {
+    const uint32_t count = pageCache_->pageCount();
+    const uint16_t chunk = page_cache::extensionChunk(count, PageCache::DEFAULT_CACHE_CHUNK);
+    if (chunk == 0) return;
+    rebuildPages = count + chunk;
+    needsExtend = false;
+    needsCreate = true;
+  }
+
   if (pageCache_) {
     if (needsExtend) {
       if (!pageCache_->extend(parser, PageCache::DEFAULT_CACHE_CHUNK)) {
@@ -569,15 +598,15 @@ void ReaderState::createOrExtendCacheImpl(ContentParser& parser, const std::stri
         if (!pageCache_->load(config)) pageCache_.reset();
         return;
       }
-      saveAnchorMap(parser, cachePath);
+      saveAnchorMap(parser, *pageCache_);
     } else if (needsCreate) {
       parser.reset();
-      if (!pageCache_->create(parser, config, PageCache::DEFAULT_CACHE_CHUNK)) {
+      if (!pageCache_->create(parser, config, rebuildPages)) {
         LOG_ERR(TAG, "Cache create failed");
-        pageCache_.reset();
+        if (!pageCache_->load(config)) pageCache_.reset();
         return;
       }
-      saveAnchorMap(parser, cachePath);
+      saveAnchorMap(parser, *pageCache_);
     }
   }
 }
@@ -586,7 +615,7 @@ void ReaderState::createOrExtendCacheImpl(ContentParser& parser, const std::stri
 // Called from background task - uses BackgroundTask's shouldStop()
 // Ownership: background task owns pageCache_/parser_ while running
 void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& cachePath, const RenderConfig& config,
-                                      uint32_t currentPage) {
+                                      uint32_t currentPage, bool deferImageRetry) {
   // Check for early abort before doing anything
   if (cacheTask_.shouldStop()) {
     LOG_DBG(TAG, "Background cache aborted before start");
@@ -595,15 +624,14 @@ void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& 
 
   // Create/load cache (we own pageCache_ while task is running)
   pageCache_.reset(new PageCache(cachePath));
-  bool loaded = pageCache_->load(config);
-  if (loaded && !anchorMapCurrent(cachePath)) {
-    loaded = false;
-  }
-  const bool cachePartial = loaded && pageCache_->isPartial();
-  const bool parserCanResume = parser.canResume();
-  const uint32_t cachedPages = loaded ? pageCache_->pageCount() : 0;
-  const bool needsExtend =
-      page_cache::backgroundShouldExtend(loaded, cachePartial, parserCanResume, cachedPages, currentPage);
+  const bool loaded = pageCache_->load(config);
+  const bool anchorsCurrent = loaded && anchorMapCurrent(cachePath);
+  const bool retryImages = loaded && pageCache_->requiresImageRebuild() && !deferImageRetry && !parser.canResume();
+  const bool needsCreate = !loaded || !anchorsCurrent || retryImages;
+  const bool needsExtend = !needsCreate &&
+                           page_cache::backgroundShouldExtend(loaded, pageCache_->isPartial(), parser.canResume(),
+                                                              pageCache_->pageCount(), currentPage) &&
+                           (parser.canResume() || !pageCache_->requiresImageRebuild());
 
   // Check for abort after setup
   if (cacheTask_.shouldStop()) {
@@ -612,7 +640,7 @@ void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& 
     return;
   }
 
-  if (!loaded || needsExtend) {
+  if (needsCreate || needsExtend) {
     // Heap-aware abort callback: stop if user cancels OR heap drops so low
     // that even a minimal Page allocation would fail.
     auto shouldAbort = [this]() {
@@ -629,7 +657,7 @@ void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& 
       size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
       if (freeHeap < kHotMinFreeHeap || largestBlock < kHotMinLargestBlock) {
         LOG_WRN(TAG, "Skip hot extend: heap tight (free=%zu largest=%zu)", freeHeap, largestBlock);
-        pageCache_.reset();
+        if (!loaded) pageCache_.reset();
         return;
       }
       success = pageCache_->extend(parser, PageCache::DEFAULT_CACHE_CHUNK, shouldAbort);
@@ -639,27 +667,29 @@ void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& 
       size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
       if (freeHeap < kColdMinFreeHeap || largestBlock < kColdMinLargestBlock) {
         LOG_WRN(TAG, "Skip cold create: heap critical (free=%zu largest=%zu)", freeHeap, largestBlock);
-        pageCache_.reset();
+        if (!loaded) pageCache_.reset();
+        if (retryImages) initialImageRetryPending_ = false;
         parser.reset();
         return;
       }
       parser.reset();  // Ensure clean state for fresh cache creation
-      success = pageCache_->create(parser, config, PageCache::DEFAULT_CACHE_CHUNK, 0, shouldAbort);
+      uint32_t rebuildPages = PageCache::DEFAULT_CACHE_CHUNK;
+      if (loaded) {
+        rebuildPages = pageCache_->isPartial()
+                           ? pageCache_->pageCount() +
+                                 page_cache::extensionChunk(pageCache_->pageCount(), PageCache::DEFAULT_CACHE_CHUNK)
+                           : 0;
+      }
+      success = pageCache_->create(parser, config, rebuildPages, 0, shouldAbort);
     }
 
-    if (success && !cacheTask_.shouldStop()) {
-      saveAnchorMap(parser, cachePath);
+    if (success) {
+      saveAnchorMap(parser, *pageCache_);
     }
+    if (retryImages && (success || !cacheTask_.shouldStop())) initialImageRetryPending_ = false;
 
     if (!success || cacheTask_.shouldStop()) {
-      if (needsExtend) {
-        pageCache_.reset(new PageCache(cachePath));
-        if (!pageCache_->load(config)) {
-          pageCache_.reset();
-        }
-      } else {
-        pageCache_.reset();
-      }
+      if (!loaded || !pageCache_->load(config)) pageCache_.reset();
     }
   }
 }
@@ -705,6 +735,7 @@ void ReaderState::enter(Core& core) {
   indexingCache_.reset();
   indexingParser_.reset();
   stopBackgroundCaching(true);  // Ensure any previous task is stopped
+  initialImageRetryPending_ = true;
   invalidateGlobalPageMetrics();
   parser_.reset();  // Safe - task is stopped
   parserSpineIndex_ = -1;
@@ -1472,9 +1503,15 @@ void ReaderState::renderCurrentPage(Core& core) {
   const uint32_t cachedPages = cacheLoaded ? pageCache_->pageCount() : 0;
   const uint32_t currentCachePage = currentSectionPage_ > 0 ? static_cast<uint32_t>(currentSectionPage_) : 0;
   const bool cacheRequired = type != ContentType::Xtc;
+  if (hasRenderedPage_ && currentSectionPage_ >= 0 && cacheLoaded && !pageCache_->requiresImageRebuild()) {
+    initialImageRetryPending_ = false;
+  }
+  const bool retryInitialImages =
+      initialImageRetryPending_ && cacheLoaded && pageCache_->requiresImageRebuild() && !parserCanResume;
   if (!cacheTask_.isRunning() &&
-      page_cache::backgroundWorkPending(cacheLoaded, cachePartial, thumbnailDone_, coverDone_, parserCanResume,
-                                        cachedPages, currentCachePage, cacheRequired)) {
+      (retryInitialImages ||
+       page_cache::backgroundWorkPending(cacheLoaded, cachePartial, thumbnailDone_, coverDone_, parserCanResume,
+                                         cachedPages, currentCachePage, cacheRequired))) {
     startBackgroundCaching(core);
   }
 }
@@ -1522,13 +1559,13 @@ void ReaderState::renderCachedPage(Core& core) {
                        (currentSectionPage_ >= 0 && currentSectionPage_ < static_cast<int>(pageCache_->pageCount())));
 
     if (!pageIsCached) {
-      createOrExtendCache(core);
+      createOrExtendCache(core, true);
 
       // Backward navigation: cache entire chapter to find actual last page
       if (currentSectionPage_ == INT16_MAX) {
         while (pageCache_ && pageCache_->isPartial()) {
           const size_t pagesBefore = pageCache_->pageCount();
-          createOrExtendCache(core);
+          createOrExtendCache(core, true);
           if (pageCache_ && pageCache_->pageCount() <= pagesBefore) {
             break;  // No progress - avoid infinite loop
           }
@@ -1544,7 +1581,7 @@ void ReaderState::renderCachedPage(Core& core) {
       const int cachedPages = static_cast<int>(pageCache_->pageCount());
       if (currentSectionPage_ < 0) {
         currentSectionPage_ = 0;
-      } else if (currentSectionPage_ >= cachedPages) {
+      } else if (!pageCache_->isPartial() && currentSectionPage_ >= cachedPages) {
         currentSectionPage_ = cachedPages > 0 ? cachedPages - 1 : 0;
       }
     }
@@ -1592,29 +1629,36 @@ void ReaderState::renderCachedPage(Core& core) {
     }
   }
 
-  // Check if we need to extend cache
-  if (currentSectionPage_ < 0 || !ensurePageCached(core, static_cast<uint32_t>(currentSectionPage_))) {
-    renderer_.drawCenteredText(core.settings.getReaderFontId(theme), 300, tr(FAILED_TO_LOAD_PAGE),
-                               theme.primaryTextBlack, BOLD);
-    renderer_.displayBuffer();
-    needsRender_ = false;  // Prevent infinite render loop on cache failure
-    return;
-  }
+  std::unique_ptr<Page> page;
+  uint32_t pageCount = 0;
+  bool cacheRecoveryAttempted = false;
+  while (true) {
+    if (currentSectionPage_ < 0 || !ensurePageCached(core, static_cast<uint32_t>(currentSectionPage_))) break;
 
-  // ensurePageCached may have used the frame buffer as ZIP decompression dictionary
-  renderer_.clearScreen(theme.backgroundColor);
+    // Cache growth may use the frame buffer as a ZIP decompression dictionary.
+    renderer_.clearScreen(theme.backgroundColor);
 
-  // Load and render page (cache is now guaranteed to exist, we own it)
-  uint32_t pageCount = pageCache_ ? pageCache_->pageCount() : 0;
-  auto page = pageCache_ ? pageCache_->loadPage(static_cast<uint32_t>(currentSectionPage_)) : nullptr;
+    pageCount = pageCache_ ? pageCache_->pageCount() : 0;
+    page = pageCache_ ? pageCache_->loadPage(static_cast<uint32_t>(currentSectionPage_)) : nullptr;
+    if (page) break;
 
-  if (!page) {
+    if (cacheRecoveryAttempted || (pageCache_ && pageCache_->requiresImageRebuild())) break;
     LOG_ERR(TAG, "Failed to load page, clearing cache");
     if (pageCache_) {
       pageCache_->clear();
       pageCache_.reset();
     }
-    needsRender_ = true;
+    parser_.reset();
+    parserSpineIndex_ = -1;
+    cacheRecoveryAttempted = true;
+    ensureSectionCacheLoaded();
+  }
+
+  if (!page) {
+    renderer_.drawCenteredText(core.settings.getReaderFontId(theme), 300, tr(FAILED_TO_LOAD_PAGE),
+                               theme.primaryTextBlack, BOLD);
+    renderer_.displayBuffer();
+    needsRender_ = false;
     return;
   }
 
@@ -1714,28 +1758,32 @@ bool ReaderState::ensurePageCached(Core& core, uint32_t pageNum) {
   // If page is already cached, we're good
   uint32_t pageCount = pageCache_->pageCount();
   bool needsExtension = pageCache_->needsExtension(pageNum);
-  bool isPartial = pageCache_->isPartial();
 
   if (pageNum < pageCount) {
     if (needsExtension) {
       LOG_DBG(TAG, "Pre-extending cache at page %u", pageNum);
       createOrExtendCache(core);
     }
-    return pageCache_ && pageNum < pageCache_->pageCount();
+    if (!pageCache_) return false;
+    if (pageNum < pageCache_->pageCount()) return true;
   }
 
   // Page not cached yet - need to extend
-  if (!isPartial) {
-    LOG_DBG(TAG, "Page %u not available (cache complete at %u pages)", pageNum, pageCount);
-    return false;
-  }
-
   LOG_DBG(TAG, "Extending cache for page %u", pageNum);
 
-  createOrExtendCache(core);
+  while (pageCache_ && pageCache_->isPartial() && pageNum >= pageCache_->pageCount()) {
+    const uint32_t previousCount = pageCache_->pageCount();
+    createOrExtendCache(core, true);
+    if (!pageCache_ || pageCache_->pageCount() <= previousCount) break;
+  }
 
-  pageCount = pageCache_ ? pageCache_->pageCount() : 0;
-  return pageNum < pageCount;
+  if (pageCache_ && !pageCache_->isPartial() && pageNum >= pageCache_->pageCount()) {
+    const uint32_t completedPages = pageCache_->pageCount();
+    currentSectionPage_ = completedPages > 0 ? static_cast<int>(completedPages - 1) : 0;
+    return currentSectionPage_ >= 0 && static_cast<uint32_t>(currentSectionPage_) < pageCache_->pageCount();
+  }
+
+  return pageCache_ && pageNum < pageCache_->pageCount();
 }
 
 void ReaderState::loadCacheFromDisk(Core& core) {
@@ -1776,7 +1824,7 @@ void ReaderState::loadCacheFromDisk(Core& core) {
   }
 }
 
-void ReaderState::createOrExtendCache(Core& core) {
+void ReaderState::createOrExtendCache(Core& core, bool required) {
   beginCacheWait(core);
   const Theme& theme = THEME_MANAGER.current();
   ContentType type = core.content.metadata().type;
@@ -1827,7 +1875,7 @@ void ReaderState::createOrExtendCache(Core& core) {
     }
   }
 
-  createOrExtendCacheImpl(*parser_, cachePath, config);
+  createOrExtendCacheImpl(*parser_, cachePath, config, required);
 }
 
 void ReaderState::renderPageContents(Core& core, Page& page, int marginTop, int marginRight, int marginBottom,
@@ -2026,10 +2074,20 @@ void ReaderState::startBackgroundCaching(Core& core) {
   const int spineIndex = currentSpineIndex_;
   const bool coverExists = hasCover_;
   const int textStart = textStartIndex_;
+  const int targetSpine =
+      sectionPage != -1 ? spineIndex
+      : type == ContentType::Epub
+          ? calcFirstContentSpine(coverExists, textStart, core.content.asEpub()->getEpub()->getSpineItemsCount())
+          : 0;
+  const bool deferImageRetry = !initialImageRetryPending_ && hasRenderedPage_ && lastRenderedSectionPage_ >= 0 &&
+                               lastRenderedSpineIndex_ == targetSpine;
+  if (hasRenderedPage_ && lastRenderedSectionPage_ >= 0 && lastRenderedSpineIndex_ == targetSpine) {
+    initialImageRetryPending_ = false;
+  }
 
   const bool started = cacheTask_.start(
       "PageCache", kCacheTaskStackSize,
-      [this, sectionPage, spineIndex, coverExists, textStart]() {
+      [this, sectionPage, targetSpine, deferImageRetry]() {
         const Theme& theme = THEME_MANAGER.current();
         LOG_INF(TAG, "Background cache task started");
 
@@ -2060,17 +2118,12 @@ void ReaderState::startBackgroundCaching(Core& core) {
             if (provider && provider->getEpub() && !cacheTask_.shouldStop()) {
               const auto* epub = provider->getEpub();
               std::string imageCachePath = coreRef.settings.showImages ? (epub->getCachePath() + "/images") : "";
-              // When on cover page (sectionPage=-1), cache the first content spine
-              int spineToCache = spineIndex;
-              if (sectionPage == -1) {
-                spineToCache = calcFirstContentSpine(coverExists, textStart, epub->getSpineItemsCount());
-              }
-              cachePath = epubSectionCachePath(epub->getCachePath(), spineToCache);
+              cachePath = epubSectionCachePath(epub->getCachePath(), targetSpine);
 
-              if (!parser_ || parserSpineIndex_ != spineToCache) {
+              if (!parser_ || parserSpineIndex_ != targetSpine) {
                 parser_.reset(
-                    new EpubChapterParser(provider->getEpubShared(), spineToCache, renderer_, config, imageCachePath));
-                parserSpineIndex_ = spineToCache;
+                    new EpubChapterParser(provider->getEpubShared(), targetSpine, renderer_, config, imageCachePath));
+                parserSpineIndex_ = targetSpine;
               }
             }
           } else if (type == ContentType::Markdown && !cacheTask_.shouldStop()) {
@@ -2082,13 +2135,11 @@ void ReaderState::startBackgroundCaching(Core& core) {
           } else if (type == ContentType::Fb2 && !cacheTask_.shouldStop()) {
             auto* fb2Provider = coreRef.content.asFb2();
             if (fb2Provider && fb2Provider->getFb2()) {
-              int spineToCache = spineIndex;
-              if (sectionPage == -1) spineToCache = 0;
-              cachePath = fb2Provider->getSectionCachePath(spineToCache);
-              if (!parser_ || parserSpineIndex_ != spineToCache) {
+              cachePath = fb2Provider->getSectionCachePath(targetSpine);
+              if (!parser_ || parserSpineIndex_ != targetSpine) {
                 std::string lang = fb2Provider->getFb2()->getLanguage();
-                parser_.reset(new Fb2Parser(fb2Provider->getSectionPath(spineToCache), renderer_, config, lang));
-                parserSpineIndex_ = spineToCache;
+                parser_.reset(new Fb2Parser(fb2Provider->getSectionPath(targetSpine), renderer_, config, lang));
+                parserSpineIndex_ = targetSpine;
               }
             }
           } else if (type == ContentType::Html && !cacheTask_.shouldStop()) {
@@ -2107,7 +2158,7 @@ void ReaderState::startBackgroundCaching(Core& core) {
 
           if (parser_ && !cachePath.empty() && !cacheTask_.shouldStop()) {
             const uint32_t cachePage = sectionPage > 0 ? static_cast<uint32_t>(sectionPage) : 0;
-            backgroundCacheImpl(*parser_, cachePath, config, cachePage);
+            backgroundCacheImpl(*parser_, cachePath, config, cachePage, deferImageRetry);
           }
         }
 
@@ -2134,6 +2185,7 @@ void ReaderState::startBackgroundCaching(Core& core) {
   if (!started) {
     LOG_ERR(TAG, "Failed to start background page cache task");
     coreForCacheTask_ = nullptr;
+    initialImageRetryPending_ = false;
   }
 }
 
@@ -2420,7 +2472,7 @@ void ReaderState::processIndexingChunk(Core& core) {
 
     if (!indexingCache_->isPartial()) {
       if (type == ContentType::Epub || type == ContentType::Fb2) {
-        saveAnchorMap(*indexingParser_, indexingCache_->path());
+        saveAnchorMap(*indexingParser_, *indexingCache_);
       }
       LOG_DBG(TAG, "Indexing: spine %d complete (%d pages)", indexingSpine_, indexingCache_->pageCount());
       noteCurrentExact(indexingCache_->pageCount());
@@ -2451,6 +2503,7 @@ void ReaderState::processIndexingChunk(Core& core) {
       if (fb2) probePath = fb2->getSectionCachePath(indexingSpine_);
     }
     if (probePath.empty()) break;
+    if (SdMan.exists((probePath + ".bak").c_str())) PageCache::probe(probePath, config);
     // Exclusive creation avoids read retries for a cache that does not exist.
     auto newCache = SdMan.open(probePath.c_str(), O_WRONLY | O_CREAT | O_EXCL);
     if (newCache) {
@@ -2635,7 +2688,7 @@ void ReaderState::processIndexingChunk(Core& core) {
 
   if (!indexingCache_->isPartial()) {
     if (type == ContentType::Epub || type == ContentType::Fb2) {
-      saveAnchorMap(*indexingParser_, indexingCache_->path());
+      saveAnchorMap(*indexingParser_, *indexingCache_);
     }
     LOG_DBG(TAG, "Indexing: spine %d complete (%d pages)", indexingSpine_, indexingCache_->pageCount());
     noteCurrentExact(indexingCache_->pageCount());
@@ -2947,12 +3000,12 @@ void ReaderState::jumpToTocEntry(Core& core, int tocIndex) {
 
       // Anchor not resolved — build cache until found or chapter fully parsed
       if (page < 0) {
-        createOrExtendCache(core);
+        createOrExtendCache(core, true);
         page = loadAnchorPage(cachePath, tocItem.anchor);
 
         while (page < 0 && pageCache_ && pageCache_->isPartial()) {
           const size_t pagesBefore = pageCache_->pageCount();
-          createOrExtendCache(core);
+          createOrExtendCache(core, true);
           if (!pageCache_ || pageCache_->pageCount() <= pagesBefore) break;
           page = loadAnchorPage(cachePath, tocItem.anchor);
         }

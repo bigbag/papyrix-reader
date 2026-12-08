@@ -8,6 +8,7 @@
 #include <GfxRenderer.h>
 #include <Page.h>
 #include <SDCardManager.h>
+#include <ZipFile.h>
 
 #include <algorithm>
 #include <array>
@@ -81,7 +82,7 @@ bool parseChapter(GfxRenderer& renderer, const RenderConfig& config, const std::
         full = batch != 0 && ++created >= batch;
         return !full;
       },
-      nullptr, "/book/", CACHE, [](const std::string&, Print&, size_t, BuildArena*) { return false; });
+      nullptr, "/book/", CACHE, [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::NotFound; });
   if (!parser.parseAndBuildPages()) return false;
   for (unsigned guard = 0; parser.isSuspended() && guard < 128; ++guard) {
     created = 0;
@@ -377,7 +378,7 @@ int main() {
           abort = true;
           return true;
         },
-        nullptr, "/book/", CACHE, [](const std::string&, Print&, size_t, BuildArena*) { return false; }, nullptr,
+        nullptr, "/book/", CACHE, [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::NotFound; }, nullptr,
         [&] { return abort; });
     runner.expectTrue(parser.parseAndBuildPages() && parser.wasAborted(), "cancellation stops the parse");
     bool bounded = true;

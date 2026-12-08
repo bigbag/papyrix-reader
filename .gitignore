@@ -1,4 +1,5 @@
 .pio
+/compile_commands.json
 .idea
 .DS_Store
 .vscode
@@ -30,3 +31,4 @@ tools/reader-test/build/
 .worktrees/
 __pycache__/
 /dist/
+.local-docs

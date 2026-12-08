@@ -1,4 +1,5 @@
 #include <ImageConverter.h>
+#include <JpegToBmpConverter.h>
 #include <SDCardManager.h>
 #include <freertos/task.h>
 
@@ -46,6 +47,17 @@ int main() {
                      "2 KB of actual free stack prevents image conversion");
   runner.expectFalse(SdMan.exists("/low-stack.bmp"), "low-stack image is not published");
   mockTaskFreeStackBytes = 4096;
+
+  config.oneBit = true;
+  bool oneBitTransient = false;
+  config.transientFailure = &oneBitTransient;
+  gMockJpeg1BitFailure = true;
+  runner.expectFalse(ImageConverterFactory::convertToBmp("/wrong.png", "/one-bit-failure.bmp", config),
+                     "one-bit JPEG resource failure is returned");
+  runner.expectTrue(oneBitTransient, "one-bit JPEG resource failure reaches the caller");
+  gMockJpeg1BitFailure = false;
+  config = ImageConvertConfig{};
+  config.logTag = "TEST";
 
   // Invalid BMP payload must be rejected by the real converter (not raw-copied)
   runner.expectFalse(ImageConverterFactory::convertToBmp("/source.bmp.bin", "/copy.bmp", config),

@@ -101,28 +101,35 @@ void writeBmpHeader8bit(Print& bmpOut, const int width, const int height) {
 // SOF2 (0xC2) = Progressive DCT (NOT supported)
 // SOF9 (0xC9) = Extended sequential DCT, arithmetic (NOT supported)
 // SOF10 (0xCA) = Progressive DCT, arithmetic (NOT supported)
-static bool isUnsupportedJpeg(FsFile& file, const std::function<bool()>& shouldAbort, bool& aborted) {
+static bool isUnsupportedJpeg(FsFile& file, const std::function<bool()>& shouldAbort, bool& aborted, bool& ioFailure) {
   const uint64_t originalPos = file.position();
-  file.seek(0);
-
-  uint8_t buf[2];
   bool isProgressive = false;
   aborted = false;
+  ioFailure = false;
+  auto readBytes = [&](uint8_t* buf, size_t count) {
+    const auto position = file.position();
+    if (position > file.size() || count > file.size() - position) return false;
+    if (file.read(buf, count) == static_cast<int>(count)) return true;
+    ioFailure = true;
+    return false;
+  };
+  if (!file.seek(0)) ioFailure = true;
 
+  uint8_t buf[2];
   // Scan for SOF marker
-  while (file.read(buf, 1) == 1) {
+  while (!ioFailure && readBytes(buf, 1)) {
     if (shouldAbort && shouldAbort()) {
       aborted = true;
       break;
     }
     if (buf[0] != 0xFF) continue;
 
-    if (file.read(buf, 1) != 1) break;
+    if (!readBytes(buf, 1)) break;
 
     // Skip padding FFs
-    while (buf[0] == 0xFF) {
-      if (file.read(buf, 1) != 1) break;
+    while (buf[0] == 0xFF && readBytes(buf, 1)) {
     }
+    if (buf[0] == 0xFF) break;
 
     const uint8_t marker = buf[0];
 
@@ -140,14 +147,18 @@ static bool isUnsupportedJpeg(FsFile& file, const std::function<bool()>& shouldA
 
     // Skip variable-length segments (not SOF, SOS, or standalone markers)
     if (marker != 0xD8 && marker != 0xD9 && marker != 0x01 && !(marker >= 0xD0 && marker <= 0xD7)) {
-      if (file.read(buf, 2) != 2) break;
+      if (!readBytes(buf, 2)) break;
       const uint16_t len = (buf[0] << 8) | buf[1];
-      if (len < 2) break;
-      file.seek(file.position() + len - 2);
+      const auto position = file.position();
+      if (len < 2 || position > file.size() || len - 2 > file.size() - position) break;
+      if (!file.seek(position + len - 2)) {
+        ioFailure = true;
+        break;
+      }
     }
   }
 
-  file.seek(originalPos);
+  if (!file.seek(originalPos)) ioFailure = true;
   return isProgressive;
 }
 
@@ -190,12 +201,19 @@ unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const un
 // Internal implementation with configurable target size and bit depth
 bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bmpOut, int targetWidth, int targetHeight,
                                                      bool oneBit, bool requireDithering,
-                                                     const std::function<bool()>& shouldAbort) {
+                                                     const std::function<bool()>& shouldAbort, bool* transientFailure) {
+  if (transientFailure) *transientFailure = false;
   LOG_INF(TAG, "Converting JPEG to %s BMP (target: %dx%d)", oneBit ? "1-bit" : "2-bit", targetWidth, targetHeight);
 
   // Check for unsupported JPEG encoding (progressive or arithmetic) before attempting decode
   bool scanAborted = false;
-  if (isUnsupportedJpeg(jpegFile, shouldAbort, scanAborted)) {
+  bool scanIoFailure = false;
+  const bool unsupported = isUnsupportedJpeg(jpegFile, shouldAbort, scanAborted, scanIoFailure);
+  if (scanIoFailure) {
+    if (transientFailure) *transientFailure = true;
+    return false;
+  }
+  if (unsupported) {
     LOG_ERR(TAG, "Unsupported JPEG encoding (progressive or arithmetic), skipping");
     return false;
   }
@@ -211,7 +229,10 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   };
 
   RuntimeState<pjpeg_decoder_t> decoder;
-  if (!decoder.create()) return false;
+  if (!decoder.create()) {
+    if (transientFailure) *transientFailure = true;
+    return false;
+  }
 
   // Initialize picojpeg decoder
   pjpeg_image_info_t imageInfo;
@@ -219,6 +240,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
       pjpeg_decode_init(decoder.get(), &imageInfo, jpegReadCallback, &context, PJPG_GRAYSCALE_ONLY);
   if (status != 0 || context.aborted) {
     LOG_ERR(TAG, "JPEG decode init failed with error code: %d", status);
+    if (transientFailure && status == PJPG_STREAM_READ_ERROR && !context.aborted) *transientFailure = true;
     return false;
   }
 
@@ -269,10 +291,16 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
     writeBmpHeader8bit(bmpOut, outWidth, outHeight);
     bytesPerRow = (outWidth + 3) / 4 * 4;
   } else if (oneBit) {
-    if (!write1BitBmpHeader(bmpOut, outWidth, outHeight)) return false;
+    if (!write1BitBmpHeader(bmpOut, outWidth, outHeight)) {
+      if (transientFailure) *transientFailure = true;
+      return false;
+    }
     bytesPerRow = (outWidth + 31) / 32 * 4;  // 1 bit per pixel
   } else {
-    if (!write2BitBmpHeader(bmpOut, outWidth, outHeight)) return false;
+    if (!write2BitBmpHeader(bmpOut, outWidth, outHeight)) {
+      if (transientFailure) *transientFailure = true;
+      return false;
+    }
     bytesPerRow = (outWidth * 2 + 31) / 32 * 4;
   }
 
@@ -281,6 +309,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   auto* rowBuffer = rowBufferOwner.get();
   if (!rowBuffer) {
     LOG_ERR(TAG, "Failed to allocate row buffer");
+    if (transientFailure) *transientFailure = true;
     return false;
   }
 
@@ -301,6 +330,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   if (totalWorkingSet + HEAP_RESERVE > availableHeap) {
     LOG_ERR(TAG, "Insufficient heap for JPEG decode: need %zu + %zuK reserve, have %zu", totalWorkingSet,
             HEAP_RESERVE / 1024, availableHeap);
+    if (transientFailure) *transientFailure = true;
     return false;
   }
 
@@ -308,6 +338,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   auto* mcuRowBuffer = mcuRowBufferOwner.get();
   if (!mcuRowBuffer) {
     LOG_ERR(TAG, "Failed to allocate MCU row buffer (%d bytes)", mcuRowPixels);
+    if (transientFailure) *transientFailure = true;
     return false;
   }
 
@@ -326,6 +357,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
       atkinson1BitDitherer = nullptr;
     }
     if (requireDithering && !atkinson1BitDitherer) {
+      if (transientFailure) *transientFailure = true;
       return false;
     }
   } else if (!USE_8BIT_OUTPUT) {
@@ -362,6 +394,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
     rowAccum = rowAccumOwner.get();
     rowCount = rowCountOwner.get();
     if (!rowAccum || !rowCount) {
+      if (transientFailure) *transientFailure = true;
       return false;
     }
     nextOutY_srcStart = scaleY_fp;  // First boundary is at scaleY_fp (source Y for outY=1)
@@ -389,6 +422,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
         } else {
           LOG_ERR(TAG, "JPEG decode MCU failed at (%d, %d) with error code: %d", mcuX, mcuY, mcuStatus);
         }
+        if (transientFailure && mcuStatus == PJPG_STREAM_READ_ERROR && !context.aborted) *transientFailure = true;
         return false;
       }
 
@@ -562,7 +596,11 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
     }
   }
 
-  if (!writeOk || context.aborted || (shouldAbort && shouldAbort())) return false;
+  if (!writeOk) {
+    if (transientFailure) *transientFailure = true;
+    return false;
+  }
+  if (context.aborted || (shouldAbort && shouldAbort())) return false;
   LOG_INF(TAG, "Successfully converted JPEG to BMP");
   return true;
 }
@@ -574,8 +612,10 @@ bool JpegToBmpConverter::jpegFileToBmpStream(FsFile& jpegFile, Print& bmpOut) {
 
 // Convert with custom target size (for thumbnails, 2-bit)
 bool JpegToBmpConverter::jpegFileToBmpStreamWithSize(FsFile& jpegFile, Print& bmpOut, int targetMaxWidth,
-                                                     int targetMaxHeight, const std::function<bool()>& shouldAbort) {
-  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false, false, shouldAbort);
+                                                     int targetMaxHeight, const std::function<bool()>& shouldAbort,
+                                                     bool* transientFailure) {
+  return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, false, false, shouldAbort,
+                                     transientFailure);
 }
 
 // Convert to 1-bit BMP (black and white only, no grays) using default target size
@@ -586,7 +626,7 @@ bool JpegToBmpConverter::jpegFileTo1BitBmpStream(FsFile& jpegFile, Print& bmpOut
 // Convert to 1-bit BMP with custom target size (for thumbnails)
 bool JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(FsFile& jpegFile, Print& bmpOut, int targetMaxWidth,
                                                          int targetMaxHeight, const std::function<bool()>& shouldAbort,
-                                                         const bool requireDithering) {
+                                                         const bool requireDithering, bool* transientFailure) {
   return jpegFileToBmpStreamInternal(jpegFile, bmpOut, targetMaxWidth, targetMaxHeight, true, requireDithering,
-                                     shouldAbort);
+                                     shouldAbort, transientFailure);
 }

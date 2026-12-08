@@ -8,11 +8,11 @@
 #include <expat.h>
 
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -23,6 +23,7 @@ class BuildArena;
 class Page;
 class GfxRenderer;
 class Print;
+enum class StreamReadResult : uint8_t;
 
 #define MAX_WORD_SIZE 200
 constexpr int MAX_XML_DEPTH = 100;
@@ -55,7 +56,7 @@ class ChapterHtmlSlimParser {
   // Image support
   std::string chapterBasePath;
   std::string imageCachePath;
-  std::function<bool(const std::string&, Print&, size_t, BuildArena*)> readItemFn;
+  std::function<StreamReadResult(const std::string&, Print&, size_t, BuildArena*)> readItemFn;
   BuildArena* buildScratch_ = nullptr;
 
   // CSS support
@@ -97,6 +98,7 @@ class ChapterHtmlSlimParser {
 
   // Image failure rate limiting - skip remaining images after consecutive failures
   uint8_t consecutiveImageFailures_ = 0;
+  bool imageRetryRequired_ = false;
   static constexpr uint8_t MAX_CONSECUTIVE_IMAGE_FAILURES = 3;
 
   // Parser safety - timeout and memory checks
@@ -165,7 +167,7 @@ class ChapterHtmlSlimParser {
       const std::function<bool(std::unique_ptr<Page>)>& completePageFn,
       const std::function<void(int)>& progressFn = nullptr, const std::string& chapterBasePath = "",
       const std::string& imageCachePath = "",
-      const std::function<bool(const std::string&, Print&, size_t, BuildArena*)>& readItemFn = nullptr,
+      const std::function<StreamReadResult(const std::string&, Print&, size_t, BuildArena*)>& readItemFn = nullptr,
       const CssParser* cssParser = nullptr, const std::function<bool()>& externalAbortCallback = nullptr)
       : filepath(filepath),
         renderer(renderer),
@@ -186,18 +188,8 @@ class ChapterHtmlSlimParser {
   bool isSuspended() const { return suspended_; }
   void addLineToPage(std::shared_ptr<TextBlock> line);
   bool wasAborted() const { return aborted_; }
+  bool requiresImageRebuild() const { return imageRetryRequired_; }
   const std::vector<std::pair<std::string, uint32_t>>& getAnchorMap() const { return anchorMap_; }
   uint32_t bytesRead() const { return static_cast<uint32_t>(bytesRead_); }
   uint32_t totalSize() const { return static_cast<uint32_t>(totalSize_); }
-
-  static std::unordered_set<size_t>& sessionFailedImageHashes() {
-    static std::unordered_set<size_t> instance;
-    return instance;
-  }
-
-  static void blacklistFailedImage(size_t hash) {
-    auto& hashes = sessionFailedImageHashes();
-    static constexpr size_t MAX_SESSION_FAILED_IMAGES = 32;
-    if (hashes.size() < MAX_SESSION_FAILED_IMAGES) hashes.insert(hash);
-  }
 };

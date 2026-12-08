@@ -49,6 +49,9 @@ class ContentParser {
    */
   virtual bool canResume() const { return false; }
 
+  /** Return true when a transient image failure requires a full section rebuild before reuse. */
+  virtual bool requiresImageRebuild() const { return false; }
+
   /**
    * Reset parser to start from beginning.
    * Call this before re-parsing to extend cache.

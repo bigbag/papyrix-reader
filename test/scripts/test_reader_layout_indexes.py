@@ -20,6 +20,7 @@ HARNESS = r'''
 #include <vector>
 #include <SDCardManager.h>
 #include <Serialization.h>
+#include <PageCachePolicy.h>
 #include <RenderConfig.h>
 #include <content/GlobalPageMetrics.h>
 #include <platform_stubs.h>
@@ -34,6 +35,7 @@ MockSerial Serial;
 class ContentParser {
  public:
   void reset() { ++resets; }
+  bool canResume() const { return false; }
   const std::vector<std::pair<std::string, uint32_t>>& getAnchorMap() const { return anchors; }
   std::vector<std::pair<std::string, uint32_t>> anchors;
   int resets = 0;
@@ -42,12 +44,17 @@ class ContentParser {
 class PageCache {
  public:
   static constexpr size_t DEFAULT_CACHE_CHUNK = 4;
-  explicit PageCache(std::string path) : path_(std::move(path)) {}
-  bool load(const RenderConfig&) {
+  explicit PageCache(std::string path) : path_(std::move(path)), storagePath_(path_ + ".generation") {}
+  bool load(const RenderConfig&, bool = false) {
     ++loads;
     return loadResult;
   }
+  bool loadRaw() { return loadResult; }
+  const std::string& storagePath() const { return storagePath_; }
+  uint32_t lutOffset() const { return 100; }
   bool isPartial() const { return partial; }
+  uint32_t pageCount() const { return 0; }
+  bool requiresImageRebuild() const { return false; }
   bool extend(ContentParser&, size_t) {
     ++extends;
     return true;
@@ -57,6 +64,7 @@ class PageCache {
     return true;
   }
   std::string path_;
+  std::string storagePath_;
   bool loadResult = true;
   bool partial = false;
   int loads = 0, creates = 0, extends = 0;
@@ -65,9 +73,9 @@ class ReaderState {
  public:
   static int loadAnchorPage(const std::string&, const std::string&);
   static std::vector<std::pair<std::string, uint32_t>> loadAnchorMap(const std::string&);
-  static void saveAnchorMap(const ContentParser&, const std::string&);
+  static void saveAnchorMap(const ContentParser&, const PageCache&);
   static bool anchorMapCurrent(const std::string&);
-  void createOrExtendCacheImpl(ContentParser&, const std::string&, const RenderConfig&);
+  void createOrExtendCacheImpl(ContentParser&, const std::string&, const RenderConfig&, bool);
   std::unique_ptr<PageCache> pageCache_;
 };
 @ANCHOR_READERS@
@@ -95,11 +103,12 @@ void metricsFixture(uint8_t version, const RenderConfig& config) {
   serialization::writePod(file, uint32_t{2300});
   file.close();
 }
-void anchorFixture(uint8_t version) {
+void anchorFixture(uint8_t version, uint32_t lutOffset = 100) {
   FsFile file;
-  check(SdMan.openFileForWrite("TEST", "/sections/0.bin.anchors", file), "create anchor fixture");
+  check(SdMan.openFileForWrite("TEST", "/sections/0.bin.generation.anchors", file), "create anchor fixture");
   serialization::writePod(file, uint32_t{0x48434E41});
   serialization::writePod(file, version);
+  serialization::writePod(file, lutOffset);
   serialization::writePod(file, uint16_t{1});
   check(serialization::writeStringChecked(file, "heading"), "write anchor identifier");
   serialization::writePod(file, uint32_t{7});
@@ -120,7 +129,7 @@ int main() {
   check(metrics.size() == 1 && metrics[0].pages == 19 && metrics[0].exact && metrics[0].byteSize == 2300,
         "deferred decoding preserves the previous counts");
   check(SdMan.exists("/sections/metrics.bin"), "deferred decoding preserves the stored index");
-  anchorFixture(6);
+  anchorFixture(8);
   check(ReaderState::loadAnchorPage("/sections/0.bin", "heading") == -1,
         "old anchor must not choose a page before the section cache is rebuilt");
   check(ReaderState::loadAnchorMap("/sections/0.bin").empty(), "old anchors must not supply chapter ranges");
@@ -129,28 +138,34 @@ int main() {
   const auto anchors = ReaderState::loadAnchorMap("/sections/0.bin");
   check(anchors.size() == 1 && anchors[0].first == "heading" && anchors[0].second == 7,
         "current anchor map preserves chapter ranges");
+  anchorFixture(kAnchorMapVersion, 50);
+  check(ReaderState::loadAnchorPage("/sections/0.bin", "heading") == -1,
+        "an anchor from an older cache snapshot does not choose a page");
+  check(ReaderState::loadAnchorMap("/sections/0.bin").empty(),
+        "an anchor map from an older cache snapshot does not supply chapter ranges");
+  check(!ReaderState::anchorMapCurrent("/sections/0.bin"), "an older snapshot map is not current");
 
   // Regeneration gates: old, corrupt, and truncated anchor files count as
   // missing, or a complete cache with stale anchors never regenerates them.
   ContentParser parser;
   parser.anchors = {{"heading", 7}};
 
-  SdMan.remove("/sections/0.bin.anchors");
+  SdMan.remove("/sections/0.bin.generation.anchors");
   check(!ReaderState::anchorMapCurrent("/sections/0.bin"), "missing anchor file is not current");
   {
     ReaderState state;
-    state.createOrExtendCacheImpl(parser, "/sections/0.bin", config);
+    state.createOrExtendCacheImpl(parser, "/sections/0.bin", config, true);
     check(state.pageCache_ && state.pageCache_->creates == 1, "missing anchors force cache regeneration");
     check(ReaderState::loadAnchorPage("/sections/0.bin", "heading") == 7, "regeneration writes current anchors");
   }
 
-  anchorFixture(6);
+  anchorFixture(8);
   check(ReaderState::loadAnchorPage("/sections/0.bin", "heading") == -1, "old anchors still do not resolve");
-  check(SdMan.exists("/sections/0.bin.anchors"), "old anchor file exists beside the complete cache");
+  check(SdMan.exists("/sections/0.bin.generation.anchors"), "old anchor file exists beside the complete cache");
   {
     ReaderState state;
     state.pageCache_ = std::make_unique<PageCache>("/sections/0.bin");
-    state.createOrExtendCacheImpl(parser, "/sections/0.bin", config);
+    state.createOrExtendCacheImpl(parser, "/sections/0.bin", config, true);
     check(state.pageCache_ && state.pageCache_->creates == 1,
           "old anchors beside a complete cache force regeneration");
     check(ReaderState::loadAnchorPage("/sections/0.bin", "heading") == 7,
@@ -159,13 +174,14 @@ int main() {
 
   {
     FsFile file;
-    check(SdMan.openFileForWrite("TEST", "/sections/0.bin.anchors", file), "truncate anchor fixture");
+    check(SdMan.openFileForWrite("TEST", "/sections/0.bin.generation.anchors", file), "truncate anchor fixture");
     serialization::writePod(file, uint32_t{0x48434E41});
     file.close();
     check(!ReaderState::anchorMapCurrent("/sections/0.bin"), "truncated anchor header is not current");
-    check(SdMan.openFileForWrite("TEST", "/sections/0.bin.anchors", file), "rewrite anchor fixture");
+    check(SdMan.openFileForWrite("TEST", "/sections/0.bin.generation.anchors", file), "rewrite anchor fixture");
     serialization::writePod(file, uint32_t{0x44434241});
     serialization::writePod(file, kAnchorMapVersion);
+    serialization::writePod(file, uint32_t{100});
     serialization::writePod(file, uint16_t{1});
     file.close();
     check(!ReaderState::anchorMapCurrent("/sections/0.bin"), "bad magic is not current");
@@ -173,13 +189,28 @@ int main() {
 
   {
     ContentParser empty;
-    ReaderState::saveAnchorMap(empty, "/sections/0.bin");
+    ReaderState::saveAnchorMap(empty, PageCache("/sections/0.bin"));
     check(ReaderState::anchorMapCurrent("/sections/0.bin"), "current header counts as current");
     ReaderState state;
     state.pageCache_ = std::make_unique<PageCache>("/sections/0.bin");
-    state.createOrExtendCacheImpl(empty, "/sections/0.bin", config);
+    state.createOrExtendCacheImpl(empty, "/sections/0.bin", config, true);
     check(state.pageCache_ && state.pageCache_->creates == 0 && state.pageCache_->extends == 0,
           "valid empty anchor map does not rebuild a complete cache");
+  }
+  {
+    SdMan.remove("/sections/0.bin.generation.anchors");
+    FsFile file;
+    check(SdMan.openFileForWrite("TEST", "/sections/0.bin.generation.anchors.bak", file), "create stale backup");
+    serialization::writePod(file, uint32_t{0x48434E41});
+    serialization::writePod(file, kAnchorMapVersion);
+    serialization::writePod(file, uint32_t{100});
+    serialization::writePod(file, uint16_t{1});
+    check(serialization::writeStringChecked(file, "heading"), "write stale anchor identifier");
+    serialization::writePod(file, uint32_t{7});
+    file.close();
+    check(ReaderState::loadAnchorPage("/sections/0.bin", "heading") == -1,
+          "a stale backup cannot select a page in the current generation");
+    check(ReaderState::loadAnchorMap("/sections/0.bin").empty(), "a stale backup cannot supply chapter ranges");
   }
   std::puts("PASS: old metrics and anchor maps are rejected; current layout indexes load; stale anchors regenerate");
 }
@@ -203,7 +234,7 @@ def main():
         binary = Path(directory) / "indexes"
         source.write_text(harness)
         includes = ["test/mocks", "lib/Serialization/src", "lib/RenderTypes/src", "lib/EpdFont/src",
-                    "lib/BoardSupport/include", "src"]
+                    "lib/PageCache/src", "lib/BoardSupport/include", "src"]
         subprocess.run(["c++", "-std=c++17"] +
                        ["-I" + str(ROOT / path) for path in includes] + [str(source), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

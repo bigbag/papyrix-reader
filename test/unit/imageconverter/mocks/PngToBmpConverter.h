@@ -14,7 +14,7 @@ class PngToBmpConverter {
 
  public:
   static bool pngFileToBmpStreamWithSize(FsFile&, Print& output, int, int, bool = false, bool = false,
-                                         const std::function<bool()>& = nullptr) {
+                                         const std::function<bool()>& = nullptr, bool* = nullptr) {
     return writeMarker(output);
   }
 };

@@ -75,6 +75,7 @@ class ReaderState : public State {
   int lastRenderedSectionPage_ = 0;
   uint32_t lastRenderedPage_ = 0;
   bool hasRenderedPage_ = false;
+  bool initialImageRetryPending_ = true;
   bool resumeRegistered_ = false;
 
   // Whether book has a valid cover image
@@ -152,13 +153,14 @@ class ReaderState : public State {
   // Cache management
   bool ensurePageCached(Core& core, uint32_t pageNum);
   void loadCacheFromDisk(Core& core);
-  void createOrExtendCache(Core& core);
+  void createOrExtendCache(Core& core, bool required = false);
   void beginCacheWait(Core& core);
   void endCacheWait(Core& core);
 
-  void createOrExtendCacheImpl(ContentParser& parser, const std::string& cachePath, const RenderConfig& config);
+  void createOrExtendCacheImpl(ContentParser& parser, const std::string& cachePath, const RenderConfig& config,
+                               bool required);
   void backgroundCacheImpl(ContentParser& parser, const std::string& cachePath, const RenderConfig& config,
-                           uint32_t currentPage);
+                           uint32_t currentPage, bool deferImageRetry);
 
   // Display helpers
   void displayWithRefresh(Core& core);
@@ -180,7 +182,7 @@ class ReaderState : public State {
   static int calcFirstContentSpine(bool hasCover, int textStartIndex, size_t spineCount);
 
   // Anchor-to-page persistence for intra-spine TOC navigation
-  static void saveAnchorMap(const ContentParser& parser, const std::string& cachePath);
+  static void saveAnchorMap(const ContentParser& parser, const PageCache& cache);
   static bool anchorMapCurrent(const std::string& cachePath);
   static int loadAnchorPage(const std::string& cachePath, const std::string& anchor);
   static std::vector<std::pair<std::string, uint32_t>> loadAnchorMap(const std::string& cachePath);

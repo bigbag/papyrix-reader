@@ -28,6 +28,9 @@ class PageCache {
 
  private:
   std::string cachePath_;
+  std::string storagePath_;
+  uint32_t generation_ = 0;
+  bool hasGeneration_ = false;
   FsFile file_;
   uint32_t pageCount_ = 0;
   bool isPartial_ = false;
@@ -39,11 +42,14 @@ class PageCache {
   // waiting for the next extend.
   uint32_t bytesConsumed_ = 0;
   uint32_t totalBytes_ = 0;
+  bool imageRetryRequired_ = false;
 
   bool writeHeader(bool isPartial);
   bool writeMutableHeader(uint32_t pageCount, bool isPartial, uint32_t lutOffset, uint32_t bytesConsumed,
-                          uint32_t totalBytes, bool allowInjectedFailure = true);
-  bool writeLut(const std::vector<uint32_t>& lut);
+                          uint32_t totalBytes, bool imageRetryRequired, bool allowInjectedFailure = true);
+  bool writeLut(const uint32_t* lut, size_t count, bool imageRetryRequired);
+  bool createInternal(ContentParser& parser, const RenderConfig& config, uint32_t maxPages, uint32_t skipPages,
+                      const AbortCallback& shouldAbort, bool requireCompleteParse);
 
  public:
   explicit PageCache(std::string cachePath);
@@ -107,11 +113,14 @@ class PageCache {
 
   // Accessors
   uint32_t pageCount() const { return pageCount_; }
+  uint32_t lutOffset() const { return lutOffset_; }
   bool isPartial() const { return isPartial_; }
+  bool requiresImageRebuild() const { return imageRetryRequired_; }
   bool needsExtension(uint32_t currentPage) const {
     return page_cache::needsExtension(pageCount_, isPartial_, currentPage);
   }
   const std::string& path() const { return cachePath_; }
+  const std::string& storagePath() const { return storagePath_; }
 
 #ifndef ARDUINO
   static uint16_t failSerializeInterval_;

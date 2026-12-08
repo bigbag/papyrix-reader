@@ -64,6 +64,8 @@ class ZipFile {
   std::string filePath;
   FsFile file;
   ZipDetails zipDetails = {0, 0, false};
+  size_t centralDirEnd = 0;
+  StreamReadResult lookupResult = StreamReadResult::Success;
   std::unordered_map<std::string, FileStatSlim> fileStatSlimCache;
 
 #ifdef TEST_BUILD

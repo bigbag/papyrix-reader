@@ -145,7 +145,8 @@ static void dumpCacheDir(const std::string& dir, const GfxRenderer& gfx, int fon
       fprintf(stderr, "  Failed to load: %s\n", path.c_str());
       continue;
     }
-    fprintf(stderr, "  %s: %d pages%s\n", path.c_str(), cache.pageCount(), cache.isPartial() ? " (partial)" : "");
+    fprintf(stderr, "  %s: %d pages%s [lut=%u]\n", cache.storagePath().c_str(), cache.pageCount(),
+            cache.isPartial() ? " (partial)" : "", cache.lutOffset());
     dumpPages(cache, gfx, fontId);
     totalPages += cache.pageCount();
   }

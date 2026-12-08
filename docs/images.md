@@ -39,7 +39,7 @@ All devices support baseline DCT (SOF0) and extended sequential DCT (SOF1).
 
 X4 Pro, X4 v2 Classic, and Sticky also support progressive DCT (SOF2). Progressive images must use 8-bit grayscale or YCbCr samples. The compressed file must not exceed 512 KiB. Conversion requires sufficient PSRAM.
 
-X3 and original X4 show a placeholder for progressive JPEGs. All devices reject arithmetic-coded JPEGs. Unsupported or damaged images show a placeholder.
+X3 and original X4 show a placeholder for progressive JPEGs. All devices reject arithmetic-coded JPEGs. See [Extraction and Conversion Retry](#extraction-and-conversion-retry) for failure handling.
 
 To convert a progressive JPEG to baseline for X3 or original X4, use ImageMagick:
 ```bash
@@ -122,7 +122,7 @@ Images use `<device-cache>/epub_<hash>/images/` on the SD card. The [device cach
     └── images/
         ├── a1b2c3d4.bmp      # Converted image
         ├── e5f6g7h8.bmp      # Another converted image
-        └── i9j0k1l2.failed   # Failed conversion marker
+        └── i9j0k1l2.failed   # Permanent failure marker (one byte: 1)
 ```
 
 ### Filename Generation
@@ -137,9 +137,11 @@ The cache:
 - Uses filenames that need no path escaping.
 - Uses fixed-length filenames.
 
-### Failed Conversion Markers
+### Extraction and Conversion Retry
 
-The image cache records a conversion error in an empty `.failed` marker. The marker prevents another conversion attempt on later loads. Clearing the book cache removes the marker.
+A temporary extraction, conversion, or cached-image read failure shows a placeholder. PapyriX keeps the readable section cache while it retries the images. If the retry fails or is cancelled, the saved pages remain available. A successful retry replaces the section layout and its anchor map. If the first retry is cancelled for the first page render, background work can retry once after the render. Other background retries are deferred for a section that is already displayed. If its parser cannot resume, a request for an uncached page starts a rebuild.
+
+Unsupported encodings and confirmed permanent failures use a one-byte `.failed` marker. A successfully stored marker prevents another conversion attempt. Ambiguous archive failures and marker read or write failures request a section rebuild. A legacy untyped marker is removed and retried. A temporary read failure does not delete a cached BMP.
 
 ---
 
@@ -196,7 +198,7 @@ If you set images to off:
 1. Enable **Settings > Reader > Show Images**.
 2. Check that the image uses JPEG, PNG, or BMP format.
 3. Check the free space on the SD card.
-4. Clear the book cache (**Settings > Cleanup > Clear Book Cache**) after a conversion failure. A `.failed` marker prevents automatic retry.
+4. Reopen the book after a temporary image failure to rebuild the affected section. Do not use **Clear Book Cache** for routine recovery. It also deletes reading progress.
 
 ### Slow Page Loading with Images
 

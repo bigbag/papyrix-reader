@@ -354,8 +354,162 @@ int main() {
     uint8_t failBytes[33024] = {};
     BuildArena failArena(failBytes, sizeof(failBytes));
     const auto failed = zipFail.readFileToStreamDetailed("chapter.xhtml", failOut, 64, nullptr, nullptr, &failArena);
-    runner.expectTrue(failed == StreamReadResult::DecompressionError, "deflated extract rejects negative read");
+    runner.expectTrue(failed == StreamReadResult::ReadError, "deflated extract reports negative read as retryable");
     runner.expectEq<size_t>(0, failArena.used(), "deflated negative read releases arena");
+  }
+
+  {
+    SdMan.reset();
+    const std::string name = "image.jpg";
+    auto data = createDeflatedZip(name);
+    data[30 + name.size()] = 0x07;
+    SdMan.setFileData("/damaged-deflate.zip", data);
+    ZipFile zip("/damaged-deflate.zip");
+    MockPrint output;
+    runner.expectTrue(zip.readFileToStreamDetailed(name.c_str(), output, 64) == StreamReadResult::DecompressionError,
+                      "reserved deflate block is permanent damage");
+  }
+
+  {
+    SdMan.reset();
+    const std::string name = "image.jpg";
+    const auto data = createDeflatedZip(name);
+    SdMan.setFileData("/short-deflate.zip", data);
+    SdMan.setReadLimit(data.size() + 46 + name.size() + 30 + 1);
+    ZipFile zip("/short-deflate.zip");
+    MockPrint output;
+    runner.expectTrue(zip.readFileToStreamDetailed(name.c_str(), output, 64) == StreamReadResult::ReadError,
+                      "short compressed input read is retryable");
+    SdMan.setReadLimit(SIZE_MAX);
+    runner.expectTrue(zip.readFileToStreamDetailed(name.c_str(), output, 64) == StreamReadResult::Success,
+                      "compressed input read recovers after fault");
+  }
+
+  {
+    SdMan.reset();
+    SdMan.setFileData("/missing-eocd.zip", std::vector<uint8_t>(100, 0));
+    ZipFile missingEocd("/missing-eocd.zip");
+    MockPrint output;
+    runner.expectTrue(missingEocd.readFileToStreamDetailed("image.jpg", output, 64) == StreamReadResult::InvalidOffset,
+                      "missing EOCD after a complete scan is permanent damage");
+    auto data = createStoredZip("chapter.xhtml", "content");
+    data[data.size() - 12] = 0;
+    data[data.size() - 11] = 0;
+    SdMan.setFileData("/bad-count.zip", data);
+    ZipFile badCount("/bad-count.zip");
+    runner.expectTrue(badCount.readFileToStreamDetailed("missing.jpg", output, 64) == StreamReadResult::InvalidOffset,
+                      "central directory count and span mismatch is permanent damage");
+  }
+
+  {
+    SdMan.reset();
+    const std::string path = "/stored-header-read.zip";
+    SdMan.setFileData(path, createStoredZip("chapter.xhtml", "content"));
+    ZipFile zip(path);
+    runner.expectTrue(zip.loadAllFileStatSlims(), "header read fixture loads central metadata");
+    SdMan.setFailBufferReadAfter(gMockBufferReadCalls);
+    MockPrint output;
+    const auto failed = zip.readFileToStreamDetailed("chapter.xhtml", output, 1024);
+    runner.expectTrue(failed == StreamReadResult::ReadError, "transient local-header read is retryable");
+    output.clear();
+    SdMan.setFailBufferReadAfter(SIZE_MAX);
+    const auto recovered = zip.readFileToStreamDetailed("chapter.xhtml", output, 1024);
+    runner.expectTrue(recovered == StreamReadResult::Success, "local-header read recovers on retry");
+    runner.expectEq<std::string>("content", std::string(output.data().begin(), output.data().end()),
+                                 "local-header retry returns the original content");
+  }
+
+  {
+    SdMan.reset();
+    const std::string path = "/stored-central-read.zip";
+    SdMan.setFileData(path, createStoredZip("chapter.xhtml", "content"));
+    SdMan.setFailBufferReadAfter(1);
+    ZipFile zip(path);
+    MockPrint output;
+    const auto failed = zip.readFileToStreamDetailed("chapter.xhtml", output, 1024);
+    runner.expectTrue(failed == StreamReadResult::ReadError, "transient central-directory read is retryable");
+    output.clear();
+    SdMan.setFailBufferReadAfter(SIZE_MAX);
+    const auto recovered = zip.readFileToStreamDetailed("chapter.xhtml", output, 1024);
+    runner.expectTrue(recovered == StreamReadResult::Success, "central-directory read recovers on retry");
+  }
+
+  {
+    const std::string path = "/search-fault.zip";
+    for (size_t failure = 0; failure < 4; ++failure) {
+      SdMan.reset();
+      SdMan.setFileData(path, createStoredZip("chapter.xhtml", "content"));
+      SdMan.setFailBufferReadAfter(failure);
+      ZipFile zip(path);
+      MockPrint output;
+      runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64) == StreamReadResult::ReadError,
+                        "EOCD, central and local read failures are retryable");
+      SdMan.setFailBufferReadAfter(SIZE_MAX);
+      runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64) == StreamReadResult::Success,
+                        "read failure recovers on the same archive");
+      runner.expectEq<std::string>("content", std::string(output.data().begin(), output.data().end()),
+                                   "read retry preserves payload");
+    }
+    for (size_t failure = 0; failure < 5; ++failure) {
+      SdMan.reset();
+      auto data = createStoredZip("chapter.xhtml", "content");
+      const size_t central = 30 + std::string("chapter.xhtml").size() + std::string("content").size();
+      data[central + 30] = 1;
+      data[central + 32] = 1;
+      data.insert(data.end() - 22, {0xaa, 0xbb});
+      data[data.size() - 10] += 2;
+      SdMan.setFileData(path, data);
+      SdMan.setFailSeekAfter(failure);
+      ZipFile zip(path);
+      MockPrint output;
+      runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64) == StreamReadResult::ReadError,
+                        "EOCD, central, local and data seek failures are retryable");
+      SdMan.setFailSeekAfter(SIZE_MAX);
+      runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64) == StreamReadResult::Success,
+                        "seek failure recovers on the same archive");
+      runner.expectEq<std::string>("content", std::string(output.data().begin(), output.data().end()),
+                                   "seek retry preserves payload");
+    }
+  }
+
+  {
+    SdMan.reset();
+    const std::string path = "/search-results.zip";
+    auto data = createStoredZip("chapter.xhtml", "content");
+    SdMan.setFileData(path, data);
+    ZipFile zip(path);
+    MockPrint output;
+    runner.expectTrue(zip.readFileToStreamDetailed("missing.xhtml", output, 64) == StreamReadResult::NotFound,
+                      "valid archive reports missing entry");
+    data[0] = 0;
+    SdMan.setFileData(path, data);
+    ZipFile invalidLocal(path);
+    runner.expectTrue(invalidLocal.readFileToStreamDetailed("chapter.xhtml", output, 64) ==
+                          StreamReadResult::InvalidOffset,
+                      "invalid local signature is permanent");
+    data = createZipWithInvalidOffset("chapter.xhtml");
+    SdMan.setFileData(path, data);
+    ZipFile invalidOffset(path);
+    runner.expectTrue(invalidOffset.readFileToStreamDetailed("chapter.xhtml", output, 64) ==
+                          StreamReadResult::InvalidOffset,
+                      "out of bounds local offset is permanent");
+    data = createStoredZip("chapter.xhtml", "content");
+    data[30 + std::string("chapter.xhtml").size() + std::string("content").size()] = 0;
+    SdMan.setFileData(path, data);
+    ZipFile invalidCentral(path);
+    runner.expectTrue(invalidCentral.readFileToStreamDetailed("missing.xhtml", output, 64) ==
+                          StreamReadResult::InvalidOffset,
+                      "invalid central signature is not a missing entry");
+    const std::string longName(260, 'a');
+    SdMan.setFileData(path, createStoredZip(longName, "long name content"));
+    ZipFile longEntry(path);
+    runner.expectTrue(longEntry.readFileToStreamDetailed(longName.c_str(), output, 64) == StreamReadResult::Success,
+                      "long entry names remain readable");
+    runner.expectEq<std::string>("long name content", std::string(output.data().begin(), output.data().end()),
+                                 "long entry preserves payload");
+    runner.expectTrue(longEntry.readFileToStreamDetailed((longName + "b").c_str(), output, 64) ==
+                          StreamReadResult::NotFound,
+                      "missing long entry is reported after a complete search");
   }
 
   // ========================================================================

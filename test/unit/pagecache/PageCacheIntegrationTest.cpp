@@ -37,7 +37,9 @@ class CountingParser final : public ContentParser {
       if (shouldAbort && shouldAbort()) return false;
       onPageComplete(std::make_unique<Page>());
       ++emittedPages_;
+      if (afterPage) afterPage();
       ++produced;
+      if (failAfterPage) return reportFailureAsSuccess;
     }
     return true;
   }
@@ -45,6 +47,11 @@ class CountingParser final : public ContentParser {
   bool hasMoreContent() const override { return emittedPages_ < totalPages_; }
   bool canResume() const override { return resumable_ && emittedPages_ > 0; }
   void reset() override { emittedPages_ = 0; }
+  bool requiresImageRebuild() const { return retryImages; }
+  bool retryImages = false;
+  bool failAfterPage = false;
+  bool reportFailureAsSuccess = false;
+  std::function<void()> afterPage;
 
  private:
   uint32_t totalPages_;
@@ -56,9 +63,9 @@ bool writeSyntheticCache(const char* path, const RenderConfig& config, uint32_t 
   FsFile file;
   if (!SdMan.openFileForWrite("CACHE", path, file)) return false;
 
-  constexpr uint8_t version = 29;
-  constexpr uint32_t headerSize = 43;
-  constexpr uint32_t lutOffset = 45;
+  constexpr uint8_t version = 30;
+  constexpr uint32_t headerSize = 44;
+  constexpr uint32_t lutOffset = 46;
   constexpr uint32_t pagePosition = headerSize;
   const uint8_t partial = 1;
   const uint32_t bytesConsumed = 1;
@@ -76,7 +83,8 @@ bool writeSyntheticCache(const char* path, const RenderConfig& config, uint32_t 
             serialization::writePodChecked(file, lutOffset) && serialization::writePodChecked(file, bytesConsumed) &&
             serialization::writePodChecked(file, totalBytes) &&
             serialization::writePodChecked(file, config.sourceFingerprint) &&
-            serialization::writePodChecked(file, config.fontFingerprint);
+            serialization::writePodChecked(file, config.fontFingerprint) &&
+            serialization::writePodChecked(file, uint8_t{0});
   const uint16_t emptyPageElements = 0;
   ok = ok && serialization::writePodChecked(file, emptyPageElements);
   for (uint32_t i = 0; ok && i < pageCount; ++i) {
@@ -88,16 +96,14 @@ bool writeSyntheticCache(const char* path, const RenderConfig& config, uint32_t 
 }
 
 bool readCommittedSpan(const char* path, uint32_t& pageCount, uint32_t& lutOffset, uint32_t& fileSize) {
+  PageCache cache(path);
+  if (!cache.loadRaw()) return false;
   FsFile file;
-  if (!SdMan.openFileForRead("CACHE", path, file) || !file.seek(18) ||
-      !serialization::readPodChecked(file, pageCount)) {
-    return false;
-  }
-  uint8_t partial;
-  const bool ok = serialization::readPodChecked(file, partial) && serialization::readPodChecked(file, lutOffset);
+  if (!SdMan.openFileForRead("CACHE", cache.storagePath(), file)) return false;
+  pageCount = cache.pageCount();
+  lutOffset = cache.lutOffset();
   fileSize = static_cast<uint32_t>(file.size());
-  file.close();
-  return ok;
+  return true;
 }
 
 }  // namespace
@@ -108,20 +114,27 @@ int main() {
 
   {
     SdMan.reset();
-    constexpr const char* path = "/cache/previous-layout.bin";
+    constexpr const char* path = "/cache/book/sections/0.bin";
     CountingParser parser(1, false);
     PageCache cache(path);
     runner.expectTrue(cache.create(parser, config, 0), "layout fixture is created");
     PageCache current(path);
     runner.expectTrue(current.loadRaw(), "the current layout remains readable without a config");
-    std::string previousLayout = SdMan.getWrittenData(path);
-    previousLayout[0] = 27;
-    SdMan.setFileData(path, previousLayout);
-    runner.expectFalse(PageCache::probe(path, config).valid, "the previous layout does not supply page counts");
+    std::string previousLayout = SdMan.getWrittenData(cache.storagePath());
+    previousLayout[0] = 29;
+    SdMan.setFileData(cache.storagePath(), previousLayout);
+    SdMan.registerFile("/cache/book/progress.bin", "progress");
+    SdMan.registerFile("/cache/book/bookmarks.bin", "bookmarks");
+    SdMan.registerFile("/cache/book/images/usable.bmp", "bitmap");
+    runner.expectFalse(PageCache::probe(path, config).valid, "version 29 does not supply page counts");
     PageCache raw(path);
-    runner.expectFalse(raw.loadRaw(), "the previous layout is not accepted by the raw loader");
+    runner.expectFalse(raw.loadRaw(), "version 29 is not accepted by the raw loader");
     PageCache configured(path);
-    runner.expectFalse(configured.load(config), "the previous layout is not used for rendering");
+    runner.expectFalse(configured.load(config), "version 29 is not used for rendering");
+    runner.expectTrue(SdMan.exists(path), "an obsolete section cache remains until replacement");
+    runner.expectTrue(SdMan.exists("/cache/book/progress.bin"), "cache migration preserves reading progress");
+    runner.expectTrue(SdMan.exists("/cache/book/bookmarks.bin"), "cache migration preserves bookmarks");
+    runner.expectTrue(SdMan.exists("/cache/book/images/usable.bmp"), "cache migration preserves usable images");
   }
 
   {
@@ -131,12 +144,12 @@ int main() {
     PageCache cache(path);
     runner.expectTrue(cache.create(parser, config, 0), "page boundary fixture is created");
 
-    std::string bytes = SdMan.getWrittenData(path);
+    std::string bytes = SdMan.getWrittenData(cache.storagePath());
     uint32_t lutOffset = 0;
     memcpy(&lutOffset, bytes.data() + 23, sizeof(lutOffset));
     uint32_t wrongNextPage = 44;
     memcpy(bytes.data() + lutOffset + sizeof(uint32_t), &wrongNextPage, sizeof(wrongNextPage));
-    SdMan.registerFile(path, bytes);
+    SdMan.registerFile(cache.storagePath(), bytes);
 
     PageCache corrupted(path);
     runner.expectTrue(corrupted.load(config), "cache with in-range page boundary loads");
@@ -157,7 +170,7 @@ int main() {
     replacedSource.sourceFingerprint ^= 1u;
     PageCache sourceMismatch(path);
     runner.expectFalse(sourceMismatch.load(replacedSource), "replaced source invalidates page cache");
-    runner.expectFalse(SdMan.exists(path), "source mismatch removes the stale cache");
+    runner.expectTrue(SdMan.exists(path), "source mismatch keeps the committed cache");
 
     CountingParser recreatedParser(1, false);
     PageCache recreated(path);
@@ -167,7 +180,7 @@ int main() {
     replacedFont.fontFingerprint ^= 1u;
     PageCache fontMismatch(path);
     runner.expectFalse(fontMismatch.load(replacedFont), "replaced font invalidates page cache");
-    runner.expectFalse(SdMan.exists(path), "font mismatch removes the stale cache");
+    runner.expectTrue(SdMan.exists(path), "font mismatch keeps the committed cache");
   }
 
   {
@@ -207,10 +220,7 @@ int main() {
   {
     SdMan.reset();
     constexpr const char* path = "/cache/lut-size-overflow.bin";
-    CountingParser parser(0, false);
-    PageCache cache(path);
-    runner.expectTrue(cache.create(parser, config, 0), "LUT overflow fixture is created");
-
+    runner.expectTrue(writeSyntheticCache(path, config, 1), "LUT overflow legacy fixture is created");
     std::string bytes = SdMan.getWrittenData(path);
     constexpr size_t kPageCountOffset = 18;
     const uint32_t overflowingPageCount = UINT32_C(1) << 30;
@@ -345,9 +355,11 @@ int main() {
     runner.expectTrue(cache.create(parser, config, 2), "rollback sync failure fixture is created");
 
     SdMan.setSyncResult(false);
-    runner.expectFalse(cache.extend(parser, 2), "extension fails when commit and rollback cannot sync");
+    runner.expectFalse(cache.extend(parser, 2), "extension fails when payload cannot sync");
     SdMan.setSyncResult(true);
-    runner.expectFalse(SdMan.exists(path), "cache is removed when committed state cannot be restored durably");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 2 && reopened.loadPage(1),
+                      "failed payload sync keeps committed pages readable");
   }
 
   {
@@ -372,6 +384,334 @@ int main() {
     runner.expectTrue(recovered.extend(parser, 2), "retry restarts the parser from the committed cache boundary");
     runner.expectEq(static_cast<uint32_t>(4), recovered.pageCount(), "retry recovers every source page");
     runner.expectFalse(recovered.isPartial(), "successful retry completes the cache");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/image-retry.bin";
+    CountingParser parser(1, false);
+    parser.retryImages = true;
+    PageCache cache(path);
+    runner.expectTrue(cache.create(parser, config, 0), "transient image failure still creates readable pages");
+    runner.expectTrue(cache.loadPage(0) != nullptr, "placeholder layout remains readable in the current session");
+    PageCache rollback(path);
+    runner.expectTrue(rollback.load(config), "failed-extension recovery retains the committed retry cache");
+    runner.expectTrue(rollback.loadPage(0) != nullptr, "rollback reload keeps the committed page readable");
+    PageCache retry(path);
+    runner.expectTrue(retry.load(config), "ordinary load retains a retry-marked section");
+    runner.expectTrue(retry.loadPage(0) != nullptr, "ordinary load keeps the committed page readable");
+    CountingParser cleanParser(1, false);
+    PageCache rebuilt(path);
+    runner.expectTrue(rebuilt.create(cleanParser, config, 0), "recovered image layout rebuilds from the section start");
+    PageCache recovered(path);
+    runner.expectTrue(recovered.load(config), "recovered image layout remains stable on the following load");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/image-retry-cold.bin";
+    CountingParser parser(4, true);
+    parser.retryImages = true;
+    PageCache cache(path);
+    runner.expectTrue(cache.create(parser, config, 2), "retryable partial cache is created");
+    runner.expectTrue(cache.isPartial(), "retryable partial cache retains more content");
+    parser.reset();
+    parser.retryImages = false;
+    runner.expectFalse(cache.extend(parser, 2), "cold retry preserves committed pages and defers rebuilding");
+    runner.expectEq(uint32_t{2}, cache.pageCount(), "deferred cold retry keeps the committed page count");
+    PageCache retry(path);
+    runner.expectTrue(retry.load(config), "ordinary load retains the retry-marked partial cache");
+    CountingParser cleanParser(4, false);
+    PageCache rebuilt(path);
+    runner.expectTrue(rebuilt.create(cleanParser, config, 0), "next load rebuild succeeds from page zero");
+    runner.expectEq(uint32_t{4}, rebuilt.pageCount(), "ordinary-load retry publishes the complete chapter");
+    PageCache recovered(path);
+    runner.expectTrue(recovered.load(config), "cold retry clears the retry state after a clean rebuild");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/image-retry-cold-preserved.bin";
+    CountingParser parser(4, true);
+    parser.retryImages = true;
+    PageCache cache(path);
+    runner.expectTrue(cache.create(parser, config, 2), "cold retry preservation fixture is created");
+    PageCache reloaded(path);
+    runner.expectTrue(reloaded.load(config), "cold retry cache loads in the current session");
+    CountingParser cleanParser(4, false);
+    runner.expectFalse(reloaded.extend(cleanParser, 2), "cold image retry defers extension");
+    runner.expectTrue(SdMan.exists(path), "deferred cold image retry preserves the committed cache file");
+    PageCache committed(path);
+    runner.expectTrue(committed.load(config), "committed retry cache survives deferred cold extension");
+    runner.expectEq(uint32_t{2}, committed.pageCount(), "deferred cold extension preserves committed pages");
+    runner.expectTrue(committed.isPartial(), "deferred cold extension preserves partial state");
+    runner.expectTrue(committed.loadPage(0) != nullptr, "deferred cold extension keeps a committed page readable");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/image-retry-hot.bin";
+    CountingParser parser(4, true);
+    parser.retryImages = true;
+    PageCache cache(path);
+    runner.expectTrue(cache.create(parser, config, 2), "hot retry fixture is created");
+    runner.expectTrue(cache.extend(parser, 2), "hot extend retains retry-marked pages");
+    runner.expectEq(uint32_t{4}, cache.pageCount(), "hot retry extend publishes all pages");
+    runner.expectTrue(PageCache::probe(path, config).valid, "probe accepts a retry-marked cache");
+    PageCache current(path);
+    runner.expectTrue(current.load(config), "current session accepts a retry-marked cache");
+    PageCache ordinary(path);
+    runner.expectTrue(ordinary.load(config), "ordinary load accepts a retry-marked cache");
+
+    SdMan.reset();
+    CountingParser rollbackParser(4, true);
+    rollbackParser.retryImages = true;
+    PageCache rollbackCache(path);
+    runner.expectTrue(rollbackCache.create(rollbackParser, config, 2), "hot retry rollback fixture is created");
+    PageCache::setFailHeaderCommitOnce(true);
+    runner.expectFalse(rollbackCache.extend(rollbackParser, 2), "hot retry header failure rolls back");
+    PageCache rolledBack(path);
+    runner.expectTrue(rolledBack.load(config), "hot retry rollback preserves readable pages");
+    runner.expectEq(uint32_t{2}, rolledBack.pageCount(), "hot retry rollback preserves committed page count");
+    PageCache rejected(path);
+    runner.expectTrue(rejected.load(config) && rejected.requiresImageRebuild(), "rollback preserves the retry flag");
+  }
+
+  for (bool partial : {false, true}) {
+    for (int failure = 0; failure < 12; ++failure) {
+      if (failure >= 4 && failure < 8) continue;
+      SdMan.reset();
+      constexpr const char* path = "/cache/retry-replacement.bin";
+      CountingParser initial(5, false);
+      initial.retryImages = true;
+      PageCache seed(path);
+      runner.expectTrue(seed.create(initial, config, partial ? 2 : 0), "replacement fixture is created");
+      const std::string committed = SdMan.getWrittenData(seed.storagePath());
+      PageCache cache(path);
+      runner.expectTrue(cache.load(config), "replacement fixture reopens");
+      CountingParser replacement(8, false);
+      if (failure == 1) PageCache::setFailSerializeInterval(1);
+      if (failure == 8) replacement.failAfterPage = true;
+      if (failure == 9) SdMan.setWriteLimit(3);
+      if (failure == 11) {
+        replacement.failAfterPage = true;
+        replacement.reportFailureAsSuccess = true;
+      }
+      if (failure == 2) PageCache::setFailHeaderCommitOnce(true);
+      if (failure == 3) SdMan.setSyncResult(false);
+      const std::string oldPayload = seed.storagePath();
+      auto abort = [&] { return failure == 0 || (failure == 10 && !replacement.hasMoreContent()); };
+      runner.expectFalse(cache.create(replacement, config, 8, 0, abort), "failed replacement reports failure");
+      PageCache::setFailSerializeInterval(0);
+      SdMan.setSyncResult(true);
+      runner.expectTrue(cache.loadPage(0) != nullptr, "failed replacement keeps in-memory pages readable");
+      PageCache reopened(path);
+      runner.expectTrue(reopened.load(config), "failed replacement reopens committed cache");
+      runner.expectEq(partial ? uint32_t{2} : uint32_t{5}, reopened.pageCount(), "committed count remains unchanged");
+      runner.expectTrue(reopened.loadPage(0) != nullptr, "failed replacement preserves a committed page");
+      runner.expectTrue(SdMan.getWrittenData(oldPayload) == committed, "failed replacement preserves committed bytes");
+    }
+  }
+
+  for (bool afterMutation : {false, true}) {
+    SdMan.reset();
+    constexpr const char* path = "/cache/cleanup-failure.bin";
+    CountingParser initial(2, false);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(initial, config, 0), "cleanup fixture is created");
+    const std::string previous = cache.storagePath();
+    if (afterMutation)
+      SdMan.failRemoveAfterMutation(previous);
+    else
+      SdMan.failRemoveBeforeMutation(previous);
+    CountingParser replacement(3, false);
+    runner.expectTrue(cache.create(replacement, config, 0), "cleanup failure does not undo publication");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 3 && reopened.loadPage(2),
+                      "cleanup failure keeps the replacement readable");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/legacy-alias.bin";
+    runner.expectTrue(writeSyntheticCache(path, config, 1), "legacy cache is created");
+    SdMan.aliasFile(path, std::string(path) + ".bak");
+    SdMan.aliasFile(path, std::string(path) + ".tmp");
+    PageCache legacy(path);
+    runner.expectTrue(legacy.load(config) && legacy.loadPage(0), "legacy aliases load without mutation");
+    CountingParser replacement(2, false);
+    runner.expectTrue(legacy.create(replacement, config, 0), "legacy cache migrates to a new generation");
+    runner.expectTrue(SdMan.exists(std::string(path) + ".bak") && SdMan.exists(std::string(path) + ".tmp"),
+                      "legacy aliases are not deleted");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 2 && reopened.loadPage(1),
+                      "new generation wins over legacy aliases");
+  }
+
+  for (bool syncFailure : {false, true}) {
+    SdMan.reset();
+    constexpr const char* path = "/cache/torn-publication.bin";
+    CountingParser initial(2, false);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(initial, config, 0), "publication fault fixture is created");
+    CountingParser replacement(3, false);
+    replacement.afterPage = [&] {
+      if (syncFailure)
+        SdMan.setPathSyncResult(path, false);
+      else
+        SdMan.setPathWriteLimit(path, 7);
+    };
+    runner.expectFalse(cache.create(replacement, config, 0), "publication fault reports failure");
+    SdMan.clearPathWriteLimit(path);
+    SdMan.setPathSyncResult(path, true);
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config), "publication fault leaves a readable selection");
+    runner.expectTrue((reopened.pageCount() == 2 || (syncFailure && reopened.pageCount() == 3)) &&
+                          reopened.loadPage(reopened.pageCount() - 1),
+                      "publication fault selects a complete old or new generation");
+    CountingParser retry(4, false);
+    runner.expectTrue(reopened.create(retry, config, 0), "publication retries after a torn tail");
+    PageCache retried(path);
+    runner.expectTrue(retried.load(config) && retried.pageCount() == 4 && retried.loadPage(3),
+                      "a later publication wins");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/legacy-backup.bin";
+    const std::string backup = std::string(path) + ".bak";
+    runner.expectTrue(writeSyntheticCache(backup.c_str(), config, 1), "legacy backup is created");
+    SdMan.registerFile(path, "unfinished");
+    SdMan.aliasFile(backup, std::string(path) + ".tmp");
+    const std::string before = SdMan.getWrittenData(backup);
+    PageCache cache(path);
+    runner.expectTrue(cache.load(config) && cache.storagePath() == backup && cache.loadPage(0),
+                      "legacy backup loads without restoring aliases");
+    CountingParser failed(2, false);
+    runner.expectFalse(cache.create(failed, config, 0, 0, [] { return true; }), "cancelled migration reports failure");
+    runner.expectTrue(SdMan.getWrittenData(backup) == before && cache.loadPage(0),
+                      "cancelled migration does not free the shared backup clusters");
+  }
+
+  for (bool syncFailure : {false, true}) {
+    SdMan.reset();
+    constexpr const char* path = "/cache/extension-publication.bin";
+    CountingParser parser(4, true);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(parser, config, 2), "extension publication fixture is created");
+    parser.afterPage = [&] {
+      if (syncFailure)
+        SdMan.setPathSyncResult(path, false);
+      else
+        SdMan.setPathWriteLimit(path, 7);
+    };
+    runner.expectFalse(cache.extend(parser, 2), "failed snapshot publication reports failure");
+    SdMan.clearPathWriteLimit(path);
+    SdMan.setPathSyncResult(path, true);
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config), "extension publication leaves a readable snapshot");
+    runner.expectTrue((reopened.pageCount() == 2 || (syncFailure && reopened.pageCount() == 4)) &&
+                          reopened.loadPage(reopened.pageCount() - 1),
+                      "extension publication selects a complete old or new page range");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/hot-cancel.bin";
+    CountingParser parser(4, true);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(parser, config, 2), "hot cancellation fixture is created");
+    bool cancelled = false;
+    parser.afterPage = [&] { cancelled = true; };
+    runner.expectFalse(cache.extend(parser, 2, [&] { return cancelled; }), "hot cancellation fails the extension");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 2 && reopened.loadPage(1),
+                      "hot cancellation preserves the committed snapshot");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/write-open-retry.bin";
+    CountingParser initial(2, false);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(initial, config, 0), "write retry fixture is created");
+    SdMan.failPathWriteOpens(path, 1);
+    CountingParser replacement(3, false);
+    runner.expectTrue(cache.create(replacement, config, 0), "transient log write-open failure is retried");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 3 && reopened.loadPage(2),
+                      "write-open retry publishes all replacement pages");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/generation-publication.bin";
+    CountingParser initial(2, false);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(initial, config, 0), "generation fixture is created");
+    const std::string oldPayload = cache.storagePath();
+    const std::string oldBytes = SdMan.getWrittenData(oldPayload);
+    SdMan.registerFile(std::string(path) + ".bak", oldBytes);
+    SdMan.failNextExists(path);
+    CountingParser replacement(3, false);
+    runner.expectTrue(cache.create(replacement, config, 0), "replacement does not depend on exists");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 3 && reopened.loadPage(2),
+                      "committed generation wins over a stale backup");
+    runner.expectTrue(reopened.clear(), "clear publishes a tombstone");
+    PageCache cleared(path);
+    runner.expectFalse(cleared.load(config), "clear masks both the generation and backup");
+    CountingParser again(1, false);
+    runner.expectTrue(cleared.create(again, config, 0), "create succeeds after clear");
+    PageCache recreated(path);
+    runner.expectTrue(recreated.load(config) && recreated.pageCount() == 1 && recreated.loadPage(0),
+                      "recreated generation is readable");
+  }
+
+  {
+    SdMan.reset();
+    constexpr const char* path = "/cache/pending-generation.bin";
+    CountingParser initial(2, false);
+    PageCache cache(path);
+    runner.expectTrue(cache.create(initial, config, 0), "pending fixture is created");
+    const auto oldPayload = cache.storagePath();
+    CountingParser failed(3, false);
+    PageCache::setFailSerializeInterval(1);
+    runner.expectFalse(cache.create(failed, config, 0), "failed payload remains unpublished");
+    PageCache::setFailSerializeInterval(0);
+    PageCache pending(path);
+    runner.expectTrue(pending.load(config) && pending.storagePath() == oldPayload && pending.loadPage(1),
+                      "pending record keeps the committed payload");
+    CountingParser replacement(3, false);
+    runner.expectTrue(pending.create(replacement, config, 0), "publication succeeds after a pending record");
+    PageCache reopened(path);
+    runner.expectTrue(reopened.load(config) && reopened.pageCount() == 3 && reopened.loadPage(2),
+                      "later commit wins after a pending record");
+  }
+
+  for (const bool backup : {false, true}) {
+    SdMan.reset();
+    constexpr const char* path = "/cache/legacy-direct-create.bin";
+    const std::string legacyPath = backup ? std::string(path) + ".bak" : path;
+    runner.expectTrue(writeSyntheticCache(legacyPath.c_str(), config, 2), "legacy direct-create fixture is written");
+    PageCache cache(path);
+    runner.expectTrue(cache.load(config) && cache.loadPage(1), "legacy direct-create prefix is readable");
+
+    CountingParser failed(4, false);
+    failed.failAfterPage = true;
+    runner.expectFalse(cache.create(failed, config, 4, 2), "failed legacy direct create preserves the prefix");
+    PageCache preserved(path);
+    runner.expectTrue(preserved.load(config) && preserved.pageCount() == 2 && preserved.loadPage(1),
+                      "legacy direct-create failure reopens the committed prefix");
+
+    CountingParser parser(4, false);
+    runner.expectTrue(cache.create(parser, config, 4, 2), "direct create migrates a legacy prefix");
+    runner.expectTrue(cache.pageCount() == 4 && cache.loadPage(0) && cache.loadPage(3),
+                      "direct legacy create exposes both old and new pages");
+    PageCache reopened(path);
+    runner.expectTrue(
+        reopened.load(config) && reopened.pageCount() == 4 && reopened.loadPage(0) && reopened.loadPage(3),
+        "direct legacy create publishes a readable generation");
   }
 
   return runner.allPassed() ? 0 : 1;

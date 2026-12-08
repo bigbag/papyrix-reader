@@ -17,6 +17,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -26,15 +27,13 @@ namespace {
 class JpegImageConverter : public ImageConverter {
  public:
   bool convert(FsFile& input, Print& output, const ImageConvertConfig& config) override {
-    if (config.maxWidth == 450 && config.maxHeight == 750 && !config.shouldAbort) {
-      return config.oneBit ? JpegToBmpConverter::jpegFileTo1BitBmpStream(input, output)
-                           : JpegToBmpConverter::jpegFileToBmpStream(input, output);
+    if (config.oneBit) {
+      return JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(input, output, config.maxWidth, config.maxHeight,
+                                                                 config.shouldAbort, config.requireDithering,
+                                                                 config.transientFailure);
     }
-    return config.oneBit
-               ? JpegToBmpConverter::jpegFileTo1BitBmpStreamWithSize(input, output, config.maxWidth, config.maxHeight,
-                                                                     config.shouldAbort, config.requireDithering)
-               : JpegToBmpConverter::jpegFileToBmpStreamWithSize(input, output, config.maxWidth, config.maxHeight,
-                                                                 config.shouldAbort);
+    return JpegToBmpConverter::jpegFileToBmpStreamWithSize(input, output, config.maxWidth, config.maxHeight,
+                                                           config.shouldAbort, config.transientFailure);
   }
 
   const char* formatName() const override { return "JPEG"; }
@@ -44,7 +43,8 @@ class PngImageConverter : public ImageConverter {
  public:
   bool convert(FsFile& input, Print& output, const ImageConvertConfig& config) override {
     return PngToBmpConverter::pngFileToBmpStreamWithSize(input, output, config.maxWidth, config.maxHeight,
-                                                         config.oneBit, config.requireDithering, config.shouldAbort);
+                                                         config.oneBit, config.requireDithering, config.shouldAbort,
+                                                         config.transientFailure);
   }
 
   const char* formatName() const override { return "PNG"; }
@@ -54,14 +54,21 @@ class BmpImageConverter : public ImageConverter {
  public:
   bool convert(FsFile& input, Print& output, const ImageConvertConfig& config) override {
     Bitmap bitmap(input);
-    if (bitmap.parseHeaders() != BmpReaderError::Ok || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+    const BmpReaderError headerError = bitmap.parseHeaders();
+    if (headerError != BmpReaderError::Ok || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+      if (config.transientFailure && Bitmap::isTransientError(headerError)) *config.transientFailure = true;
       LOG_ERR(config.logTag, "Invalid BMP input");
+      return false;
+    }
+    if (!bitmap.hasCompletePixelData()) {
+      LOG_ERR(config.logTag, "Truncated BMP input");
       return false;
     }
 
     GrayscaleRowScaler scaler(bitmap.getWidth(), bitmap.getHeight(), config.maxWidth, config.maxHeight);
     if (!scaler.valid()) {
       LOG_ERR(config.logTag, "Failed to prepare BMP scaler");
+      if (config.transientFailure) *config.transientFailure = true;
       return false;
     }
     const int outW = scaler.outWidth();
@@ -74,6 +81,7 @@ class BmpImageConverter : public ImageConverter {
     const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     if (required > 1024 && required > largest * 80 / 100) {
       LOG_ERR(config.logTag, "Insufficient heap for BMP conversion");
+      if (config.transientFailure) *config.transientFailure = true;
       return false;
     }
 
@@ -82,6 +90,7 @@ class BmpImageConverter : public ImageConverter {
     std::unique_ptr<uint8_t[]> outRow(new (std::nothrow) uint8_t[outRowBytes]());
     if (!grayRow || !rawRow || !outRow) {
       LOG_ERR(config.logTag, "Failed to allocate BMP row buffers");
+      if (config.transientFailure) *config.transientFailure = true;
       return false;
     }
 
@@ -92,6 +101,7 @@ class BmpImageConverter : public ImageConverter {
       if (oneBitDitherer && !oneBitDitherer->valid()) oneBitDitherer.reset();
       if (config.requireDithering && !oneBitDitherer) {
         LOG_ERR(config.logTag, "Failed to allocate 1-bit ditherer");
+        if (config.transientFailure) *config.transientFailure = true;
         return false;
       }
     } else {
@@ -101,13 +111,16 @@ class BmpImageConverter : public ImageConverter {
 
     if (!(config.oneBit ? write1BitBmpHeader(output, outW, outH) : write2BitBmpHeader(output, outW, outH))) {
       LOG_ERR(config.logTag, "Failed to write output BMP header");
+      if (config.transientFailure) *config.transientFailure = true;
       return false;
     }
 
     const int srcH = bitmap.getHeight();
     for (int y = 0; y < srcH; y++) {
       if (config.shouldAbort && config.shouldAbort()) return false;
-      if (bitmap.readGrayscaleRow(grayRow.get(), grayBytes, rawRow.get(), rawRowBytes, y) != BmpReaderError::Ok) {
+      const BmpReaderError rowError = bitmap.readGrayscaleRow(grayRow.get(), grayBytes, rawRow.get(), rawRowBytes, y);
+      if (rowError != BmpReaderError::Ok) {
+        if (config.transientFailure && Bitmap::isTransientError(rowError)) *config.transientFailure = true;
         LOG_ERR(config.logTag, "Failed to read BMP row %d", y);
         return false;
       }
@@ -130,6 +143,7 @@ class BmpImageConverter : public ImageConverter {
       });
       if (!ok) {
         LOG_ERR(config.logTag, "Failed to emit BMP output row");
+        if (config.transientFailure) *config.transientFailure = true;
         return false;
       }
     }
@@ -146,22 +160,41 @@ BmpImageConverter bmpConverter;
 #if PAPYRIX_CAP_PROGRESSIVE_JPEG
 ProgressiveJpegImageConverter progressiveConverter;
 
-ImageConverter* selectJpegConverter(FsFile& input, const std::function<bool()>& shouldAbort) {
+ImageConverter* selectJpegConverter(FsFile& input, const std::function<bool()>& shouldAbort, bool* transientFailure) {
   const auto entry = input.position();
-  auto finish = [&](ImageConverter* converter) { return input.seek(entry) ? converter : nullptr; };
-  if (!input.seek(0) || input.read() != 0xFF || input.read() != 0xD8) return finish(nullptr);
+  auto failIo = [&]() {
+    if (transientFailure) *transientFailure = true;
+  };
+  auto finish = [&](ImageConverter* converter) {
+    if (!input.seek(entry)) {
+      failIo();
+      return static_cast<ImageConverter*>(nullptr);
+    }
+    return converter;
+  };
+  auto readByte = [&]() {
+    const bool inBounds = input.position() < input.size();
+    const int value = input.read();
+    if (value < 0 && inBounds) failIo();
+    return value;
+  };
+  if (!input.seek(0)) {
+    failIo();
+    return finish(nullptr);
+  }
+  if (readByte() != 0xFF || readByte() != 0xD8) return finish(nullptr);
   for (;;) {
     if (shouldAbort && shouldAbort()) return finish(nullptr);
-    if (input.read() != 0xFF) return finish(nullptr);
+    if (readByte() != 0xFF) return finish(nullptr);
     int marker;
     do {
       if (shouldAbort && shouldAbort()) return finish(nullptr);
-      marker = input.read();
+      marker = readByte();
     } while (marker == 0xFF);
     if (marker < 0 || marker == 0 || marker == 0xD8 || marker == 0xD9 || marker == 0xDA || marker == 0x01 ||
         (marker >= 0xD0 && marker <= 0xD7))
       return finish(nullptr);
-    const int hi = input.read(), lo = input.read();
+    const int hi = readByte(), lo = readByte();
     if (hi < 0 || lo < 0) return finish(nullptr);
     const unsigned length = (hi << 8) | lo;
     const auto position = input.position();
@@ -170,19 +203,29 @@ ImageConverter* selectJpegConverter(FsFile& input, const std::function<bool()>& 
     if (marker == 0xC2) return finish(&progressiveConverter);
     if ((marker >= 0xC3 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) || marker == 0xCC)
       return finish(nullptr);
-    if (!input.seek(position + length - 2)) return finish(nullptr);
+    if (!input.seek(position + length - 2)) {
+      failIo();
+      return finish(nullptr);
+    }
   }
 }
 #endif
 
-ImageFormat detectFormat(FsFile& file) {
+ImageFormat detectFormat(FsFile& file, bool* transientFailure = nullptr) {
   const auto originalPosition = file.position();
-  if (!file.seek(0)) return ImageFormat::Unknown;
+  if (!file.seek(0)) {
+    if (transientFailure) *transientFailure = true;
+    return ImageFormat::Unknown;
+  }
 
   uint8_t signature[8] = {};
   const int count = file.read(signature, sizeof(signature));
   const bool restored = file.seek(originalPosition);
-  if (count < 0 || !restored) return ImageFormat::Unknown;
+  if (count < 0 || static_cast<size_t>(count) < std::min(sizeof(signature), static_cast<size_t>(file.size())) ||
+      !restored) {
+    if (transientFailure) *transientFailure = true;
+    return ImageFormat::Unknown;
+  }
 
   if (count >= 2 && signature[0] == 0xFF && signature[1] == 0xD8) return ImageFormat::Jpeg;
 
@@ -221,6 +264,7 @@ ImageFormat ImageConverterFactory::detectFormat(const std::string& filePath) {
 
 bool ImageConverterFactory::convertToBmp(const std::string& inputPath, const std::string& outputPath,
                                          const ImageConvertConfig& config) {
+  if (config.transientFailure) *config.transientFailure = false;
   // The watermark retains earlier peaks, not the stack space available now.
   static_assert(portSTACK_GROWTH == -1, "Image stack checks require a downward-growing stack");
   constexpr size_t kMinImageStackBytes = 4096;
@@ -230,19 +274,22 @@ bool ImageConverterFactory::convertToBmp(const std::string& inputPath, const std
   if (freeStackBytes < kMinImageStackBytes) {
     LOG_WRN(config.logTag, "Skip image convert (stack=%zu bytes task=%s): %s", freeStackBytes, pcTaskGetName(nullptr),
             inputPath.c_str());
+    if (config.transientFailure) *config.transientFailure = true;
     return false;
   }
 
   FsFile inputFile;
   if (!SdMan.openFileForRead(config.logTag, inputPath, inputFile)) {
     LOG_ERR(config.logTag, "Failed to open input file: %s", inputPath.c_str());
+    if (config.transientFailure) *config.transientFailure = true;
     return false;
   }
 
-  const ImageFormat format = ::detectFormat(inputFile);
+  const ImageFormat format = ::detectFormat(inputFile, config.transientFailure);
   ImageConverter* converter = converterForFormat(format);
 #if PAPYRIX_CAP_PROGRESSIVE_JPEG
-  if (format == ImageFormat::Jpeg) converter = selectJpegConverter(inputFile, config.shouldAbort);
+  if (format == ImageFormat::Jpeg)
+    converter = selectJpegConverter(inputFile, config.shouldAbort, config.transientFailure);
 #endif
   if (!converter) {
     inputFile.close();
@@ -258,10 +305,13 @@ bool ImageConverterFactory::convertToBmp(const std::string& inputPath, const std
   if (!SdMan.openFileForWrite(config.logTag, partPath, outputFile)) {
     inputFile.close();
     LOG_ERR(config.logTag, "Failed to create output file: %s", partPath.c_str());
+    if (config.transientFailure) *config.transientFailure = true;
     return false;
   }
 
-  const bool success = converter->convert(inputFile, outputFile, config) && outputFile.sync();
+  const bool converted = converter->convert(inputFile, outputFile, config);
+  const bool success = converted && outputFile.sync();
+  if (converted && !success && config.transientFailure) *config.transientFailure = true;
 
   inputFile.close();
   outputFile.close();
@@ -282,6 +332,7 @@ bool ImageConverterFactory::convertToBmp(const std::string& inputPath, const std
   // SdFat can't rename over an existing file).
   if (!SdMan.commitFile(partPath.c_str(), outputPath.c_str())) {
     LOG_ERR(config.logTag, "Failed to commit %s -> %s", partPath.c_str(), outputPath.c_str());
+    if (config.transientFailure) *config.transientFailure = true;
     SdMan.remove(partPath.c_str());
     return false;
   }

@@ -223,7 +223,9 @@ EPUB files use a more complex cache format in `<device-cache>/epub_<hash>/`. The
 
 Inline images are converted to BMP and cached:
 - `<hash>.bmp` — Converted image (FNV-1a hash of resolved image path)
-- `<hash>.failed` — Marker file for failed conversions (prevents new tries)
+- `<hash>.failed` — One-byte permanent failure marker. Legacy untyped markers are removed and retried.
+
+Marker read or write failures request a section rebuild. They do not establish a permanent image failure.
 
 ### Prepared Chapters (`chapters/` subdirectory)
 
@@ -372,13 +374,31 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
-### Version 29
+### Version 30
 
-PapyriX rebuilds section caches with an unsupported format version when it opens the book. This version rebuilds layouts that can lack external EPUB styles after a low-memory open. PapyriX keeps saved reading progress and bookmarks. Page numbers can change after layout.
+PapyriX rebuilds section caches with an unsupported format version when it opens the book. This version adds an image-retry flag for temporary image failures. A section with `imageRetry = 1` keeps its readable pages while PapyriX retries from the section start. A failed or cancelled retry keeps the committed cache. A successful retry replaces the pages and anchor map. Background work defers the retry for a section that is already displayed. If its parser cannot resume, a request for an uncached page starts a rebuild. PapyriX keeps saved reading progress, bookmarks, and usable image BMPs. Page numbers can change after layout.
 
-The page-count index (`metrics.bin`) uses version 10. Anchor maps (`.anchors`) use version 7. PapyriX rejects indexes with an unsupported version before it uses their page counts or anchor positions.
+The page-count index (`metrics.bin`) uses version 10. Anchor maps (`.anchors`) use version 9. PapyriX rejects indexes with an unsupported version before it uses their page counts or anchor positions.
 
-It rebuilds a section cache if its anchor map is missing or has an invalid header. A valid empty anchor map does not cause a rebuild.
+An anchor map contains these fields in order:
+
+1. Magic `0x48434E41` (`uint32_t`).
+2. Version (`uint8_t`).
+3. Committed LUT offset (`uint32_t`).
+4. Entry count (`uint16_t`).
+5. For each entry: identifier length (`uint32_t`), identifier bytes, and page number (`uint32_t`).
+
+Integer fields use little-endian byte order. The LUT offset must match the selected cache snapshot. A missing map, an invalid header, or a different LUT offset causes a rebuild when PapyriX needs the anchors. A valid empty anchor map does not cause a rebuild.
+
+The logical section path contains an append-only publication log. A legacy version 30 payload can precede the log. New payloads use `<section-path>.g<offset>`, where the decimal offset identifies the pending log record. Anchor maps use the selected payload path followed by `.anchors`.
+
+Log records start at multiples of 36 bytes. The writer pads an incomplete tail before it appends a record. Each record contains nine little-endian `uint32_t` values: magic `0x474C4350`, generation offset, type, page count, LUT offset, bytes consumed, total bytes, flags, and checksum. Types `0x10001`, `0x10002`, and `0x10003` mean pending, committed, and clear. Flag bit 0 means partial and bit 1 means image retry. The checksum is FNV-1a over the first 32 bytes.
+
+The last valid committed record selects the payload and supplies its current page count and LUT offset. A clear record masks earlier records and legacy files. Pending records and damaged tails do not select a payload. The payload header and page format are version 30. Extensions append pages and a LUT to the selected payload, then publish a new record. Therefore, a payload header can contain an older page count and LUT offset.
+
+If a publication write or synchronization reports failure after the complete record reaches storage, the next load can select either the old or the new complete payload. Neither case selects a partial payload. Legacy `.bak` and `.tmp` files are not removed during recovery.
+
+The following ImHex pattern describes a selected payload, not the publication log. Use the committed log record for the current page count and LUT offset.
 
 ImHex Pattern:
 
@@ -388,7 +408,7 @@ import std.string;
 import std.core;
 
 // === Configuration ===
-#define EXPECTED_VERSION 29
+#define EXPECTED_VERSION 30
 #define MAX_STRING_LENGTH 65535
 
 // === String Structure ===
@@ -488,6 +508,7 @@ struct SectionBin {
     u32 totalBytes;
     u32 sourceFingerprint;
     u32 fontFingerprint;
+    u8 imageRetry [[comment("1: retry images with a new section layout")]];
 
     Page page[pageCount];
 

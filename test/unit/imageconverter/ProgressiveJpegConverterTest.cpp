@@ -109,8 +109,11 @@ int main() {
     runner.expectEq(unsigned(128), unsigned(uint8_t(bmp[offset])), "extreme reduction retains gray");
   }
   ImageConvertConfig config;
+  bool transient = false;
+  config.transientFailure = &transient;
   FsFile output;
   auto attempt = [&]() {
+    transient = false;
     input.setBuffer(bytes);
     output.setBuffer("");
     return converter.convert(input, output, config);
@@ -118,23 +121,86 @@ int main() {
   testSetHeapPool(MALLOC_CAP_INTERNAL, 400000, 400000);
   testSetHeapPool(MALLOC_CAP_SPIRAM, 0, 0);
   runner.expectFalse(attempt(), "absent PSRAM rejects conversion");
+  runner.expectTrue(transient, "absent PSRAM reports a transient failure");
   runner.expectTrue(output.getBuffer().empty(), "admission failure writes no output");
   testSetHeapPool(MALLOC_CAP_SPIRAM, 400000, 400000);
   testSetPsramAllocationFailure(true);
   runner.expectFalse(attempt(), "PSRAM refusal has no internal fallback");
+  runner.expectTrue(transient, "PSRAM refusal reports a transient failure");
   testResetLargestFreeBlock();
   runner.expectTrue(attempt(), "conversion recovers after allocation refusal");
   input.setBuffer(bytes);
   output.setBuffer("");
   output.setWriteLimit(70);
+  transient = false;
   size_t freed = testHeapCapsFreeCount();
   runner.expectFalse(converter.convert(input, output, config), "short row write fails");
+  runner.expectTrue(transient, "short row write reports a transient failure");
   runner.expectEq(freed + 1, testHeapCapsFreeCount(), "write failure releases workspace");
   input.setBuffer(bytes.substr(0, bytes.size() - 2));
   output.setBuffer("");
+  transient = false;
   runner.expectFalse(converter.convert(input, output, config), "malformed entropy cannot produce success");
+  runner.expectFalse(transient, "malformed entropy does not request a transient retry");
+  input.setBuffer(bytes);
+  input.setFailBufferReadAfter(0);
+  output.setBuffer("");
+  transient = false;
+  runner.expectFalse(converter.convert(input, output, config), "probe input error fails conversion");
+  runner.expectTrue(transient, "probe input error reports a transient failure");
+  input.setBuffer(bytes);
+  const size_t readsBeforeProbe = gMockBufferReadCalls;
+  assert(ProgressiveJpeg::probe(input, info) == ProgressiveJpeg::Result::Ok);
+  const size_t probeReads = gMockBufferReadCalls - readsBeforeProbe;
+  input.setBuffer(bytes);
+  input.setFailBufferReadAfter(gMockBufferReadCalls + probeReads);
+  output.setBuffer("");
+  transient = false;
+  runner.expectFalse(converter.convert(input, output, config), "decode input error fails conversion");
+  runner.expectTrue(transient, "decode input error reports a transient failure");
+  std::string scanBoundary = bytes;
+  const size_t scan = scanBoundary.find("\xFF\xDA", 0, 2);
+  assert(scan != std::string::npos && scan + 8 < 512);
+  const size_t padding = 512 - (scan + 4);
+  std::string comment(padding, '\0');
+  comment[0] = char(0xFF);
+  comment[1] = char(0xFE);
+  comment[2] = char((padding - 2) >> 8);
+  comment[3] = char(padding - 2);
+  scanBoundary.insert(scan, comment);
+  input.setBuffer(scanBoundary);
+  const size_t readsBeforeScanProbe = gMockBufferReadCalls;
+  assert(ProgressiveJpeg::probe(input, info) == ProgressiveJpeg::Result::Ok);
+  const size_t scanProbeReads = gMockBufferReadCalls - readsBeforeScanProbe;
+  input.setBuffer(scanBoundary);
+  input.setFailBufferReadAfter(gMockBufferReadCalls + scanProbeReads + 1);
+  output.setBuffer("");
+  transient = false;
+  runner.expectFalse(converter.convert(input, output, config), "scan header read error fails conversion");
+  runner.expectTrue(transient, "scan header read error reports a transient failure");
+  input.setBuffer(scanBoundary);
+  struct ScanCancellation {
+    FsFile& input;
+    unsigned polls = 0;
+  } cancellation{input};
+  const ProgressiveJpeg::DecodeOptions cancelOptions{workspace.data(), workspace.size(),
+                                                     [](void* user) {
+                                                       auto& state = *static_cast<ScanCancellation*>(user);
+                                                       return state.input.position() == 512 && ++state.polls == 9;
+                                                     },
+                                                     &cancellation};
+  runner.expectTrue(
+      ProgressiveJpeg::decode(input, info, cancelOptions, collect, &gray) == ProgressiveJpeg::Result::Aborted,
+      "cancellation during scan header parsing remains cancellation");
+  scanBoundary[512] = 0;
+  input.setBuffer(scanBoundary);
+  output.setBuffer("");
+  transient = false;
+  runner.expectFalse(converter.convert(input, output, config), "malformed scan header fails conversion");
+  runner.expectFalse(transient, "malformed scan header remains a permanent failure");
   config.shouldAbort = [] { return true; };
   runner.expectFalse(attempt(), "cancellation fails conversion");
+  runner.expectFalse(transient, "cancellation does not request a transient retry");
   config.shouldAbort = nullptr;
   runner.expectTrue(attempt(), "conversion recovers after errors");
   return runner.allPassed() ? 0 : 1;

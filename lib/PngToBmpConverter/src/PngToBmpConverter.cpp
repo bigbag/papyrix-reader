@@ -47,7 +47,7 @@ struct PngContext {
   bool headerWritten;
   bool oneBit;
   bool requireDithering;
-  bool initFailed;  // Set when allocation fails in pngInitCallback
+  bool initFailed;
   bool aborted;
   int currentOutY;
   const std::function<bool()>* shouldAbort;
@@ -147,7 +147,7 @@ void pngInitCallback(pngle_t* pngle, uint32_t w, uint32_t h) {
 
   LOG_INF(TAG, "Image dimensions: %dx%d", w, h);
 
-  if (w > MAX_IMAGE_WIDTH || h > MAX_IMAGE_HEIGHT) {
+  if (w == 0 || h == 0 || w > MAX_IMAGE_WIDTH || h > MAX_IMAGE_HEIGHT) {
     LOG_ERR(TAG, "Image too large");
     return;
   }
@@ -219,17 +219,40 @@ void pngInitCallback(pngle_t* pngle, uint32_t w, uint32_t h) {
   ctx->currentOutY = 0;
 
   ctx->headerWritten = ctx->oneBit ? write1BitBmpHeader(*ctx->bmpOut, ctx->outWidth, ctx->outHeight)
-                                   : (write2BitBmpHeader(*ctx->bmpOut, ctx->outWidth, ctx->outHeight), true);
+                                   : write2BitBmpHeader(*ctx->bmpOut, ctx->outWidth, ctx->outHeight);
   if (!ctx->headerWritten) ctx->initFailed = true;
 }
 
 bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWidth, int targetMaxHeight, bool oneBit,
-                                bool requireDithering, const std::function<bool()>& shouldAbort = nullptr) {
+                                bool requireDithering, const std::function<bool()>& shouldAbort = nullptr,
+                                bool* transientFailure = nullptr) {
   LOG_INF(TAG, "Converting PNG to BMP (target: %dx%d)", targetMaxWidth, targetMaxHeight);
+  uint8_t buffer[1024];
+  size_t buffered = 0;
+  while (buffered < 24) {
+    if (shouldAbort && shouldAbort()) return false;
+    const int count = pngFile.read(buffer + buffered, 24 - buffered);
+    if (count <= 0) {
+      if (count < 0 && transientFailure) *transientFailure = true;
+      return false;
+    }
+    buffered += static_cast<size_t>(count);
+  }
+
+  constexpr uint8_t pngHeader[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+  if (memcmp(buffer, pngHeader, sizeof(pngHeader)) != 0) return false;
+  const auto readDimension = [](const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | p[3];
+  };
+  const uint32_t width = readDimension(buffer + 16);
+  const uint32_t height = readDimension(buffer + 20);
+  if (width == 0 || height == 0 || width > MAX_IMAGE_WIDTH || height > MAX_IMAGE_HEIGHT) return false;
 
   pngle_t* pngle = pngle_new();
   if (!pngle) {
     LOG_ERR(TAG, "Failed to create pngle instance");
+    if (transientFailure) *transientFailure = true;
     return false;
   }
 
@@ -248,22 +271,35 @@ bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWid
   pngle_set_init_callback(pngle, pngInitCallback);
   pngle_set_draw_callback(pngle, pngDrawCallback);
 
-  // Read and feed PNG data
-  uint8_t buffer[1024];
-  int bytesRead;
+  int bytesRead = 0;
   bool success = true;
+  bool decoderOutOfMemory = false;
 
-  while ((bytesRead = pngFile.read(buffer, sizeof(buffer))) > 0) {
+  while (true) {
     const bool abortRequested = shouldAbort && shouldAbort();
     if (ctx.aborted || ctx.initFailed || abortRequested) {
       ctx.aborted = ctx.aborted || abortRequested;
-      LOG_INF(TAG, "Abort requested during PNG conversion");
       success = false;
       break;
     }
-    int fed = pngle_feed(pngle, buffer, bytesRead);
+    bytesRead = pngFile.read(buffer + buffered, sizeof(buffer) - buffered);
+    if (bytesRead < 0) {
+      success = false;
+      break;
+    }
+    buffered += static_cast<size_t>(bytesRead);
+    const int fed = pngle_feed(pngle, buffer, buffered);
     if (fed < 0) {
-      LOG_ERR(TAG, "pngle_feed error: %s", pngle_error(pngle));
+      const char* error = pngle_error(pngle);
+      decoderOutOfMemory = error && strcmp(error, "Insufficient memory") == 0;
+      LOG_ERR(TAG, "pngle_feed error: %s", error);
+      success = false;
+      break;
+    }
+    buffered -= static_cast<size_t>(fed);
+    if (buffered) memmove(buffer, buffer + fed, buffered);
+    if (bytesRead == 0) break;
+    if (buffered == sizeof(buffer)) {
       success = false;
       break;
     }
@@ -278,9 +314,14 @@ bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWid
 
   pngle_destroy(pngle);
 
-  const bool complete = success && ctx.headerWritten && !ctx.initFailed && !ctx.aborted &&
-                        ctx.currentOutY == ctx.outHeight && !(shouldAbort && shouldAbort());
-  if (!complete) return false;
+  ctx.aborted = ctx.aborted || (shouldAbort && shouldAbort());
+  const bool complete =
+      success && ctx.headerWritten && !ctx.initFailed && !ctx.aborted && ctx.currentOutY == ctx.outHeight;
+  if (!complete) {
+    if (!ctx.aborted && transientFailure && (ctx.initFailed || bytesRead < 0 || decoderOutOfMemory))
+      *transientFailure = true;
+    return false;
+  }
 
   LOG_INF(TAG, "Successfully converted PNG to BMP (%dx%d)", ctx.outWidth, ctx.outHeight);
   return true;
@@ -290,7 +331,7 @@ bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWid
 
 bool PngToBmpConverter::pngFileToBmpStreamWithSize(FsFile& pngFile, Print& bmpOut, int targetMaxWidth,
                                                    int targetMaxHeight, const bool oneBit, const bool requireDithering,
-                                                   const std::function<bool()>& shouldAbort) {
+                                                   const std::function<bool()>& shouldAbort, bool* transientFailure) {
   return pngFileToBmpStreamInternal(pngFile, bmpOut, targetMaxWidth, targetMaxHeight, oneBit, requireDithering,
-                                    shouldAbort);
+                                    shouldAbort, transientFailure);
 }
