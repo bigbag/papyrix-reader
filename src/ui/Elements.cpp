@@ -162,12 +162,6 @@ int textWrapped(const GfxRenderer& r, const Theme& t, int y, const char* str, in
   return static_cast<int>(lines.size());
 }
 
-void image(const GfxRenderer& r, int x, int y, const uint8_t* data, int w, int h) {
-  if (data != nullptr) {
-    r.drawImage(data, x, y, w, h);
-  }
-}
-
 void localsendLogo(const GfxRenderer& r, const Theme& t, int cx, int cy) {
   inkBitmap(r, LocalsendLogo, LocalsendLogoSize, cx - LocalsendLogoSize / 2, cy - LocalsendLogoSize / 2,
             t.primaryTextBlack);

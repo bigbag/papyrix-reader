@@ -13,9 +13,22 @@ PapyriX is firmware for Xteink X3, X4, X4 Pro, X4 v2 Classic, Seeed reTerminal S
 
 This project is **not affiliated with Xteink**. It is a community project.
 
+## Screens
+
+These screenshots use the firmware renderer with fixed sample data.
+See the [full screen gallery](docs/screens.md) for more views, distinct touch layouts, and the generation command.
+
+| Home | Reading | Files |
+|---|---|---|
+| <img src="docs/images/screens/x4/home.png" alt="Home screen" width="180"> | <img src="docs/images/screens/touch/reader.png" alt="Reading page with touch markers" width="180"> | <img src="docs/images/screens/x4/files.png" alt="File browser" width="180"> |
+
+| Reader menu | Settings | Apps |
+|---|---|---|
+| <img src="docs/images/screens/x4/reader-menu.png" alt="Reader menu" width="180"> | <img src="docs/images/screens/x4/settings.png" alt="Settings" width="180"> | <img src="docs/images/screens/x4/apps.png" alt="Apps menu" width="180"> |
+
 ## Documentation
 
-- **Use:** [User Guide](docs/user_guide.md), [Troubleshooting](docs/troubleshooting.md), [Customization](docs/customization.md), [Fonts](docs/fonts.md), [Localization](docs/localization.md)
+- **Use:** [User Guide](docs/user_guide.md), [Screens](docs/screens.md), [Troubleshooting](docs/troubleshooting.md), [Customization](docs/customization.md), [Fonts](docs/fonts.md), [Localization](docs/localization.md)
 - **Transfer:** [Web UI](docs/webserver.md), [Calibre](docs/calibre.md), [LocalSend](docs/localsend.md), [Printer](docs/printer.md)
 - **Develop:** [Architecture](docs/architecture.md), [Rendering](docs/rendering-pipeline.md), [File Formats](docs/file-formats.md), [Changelog](CHANGELOG.md)
 - **Hardware:** [Device Support](docs/device-support-matrix.md), [Specifications](docs/device-specifications.md), [SSD1677 Driver](docs/ssd1677-driver.md)

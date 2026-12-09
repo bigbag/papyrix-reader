@@ -3,7 +3,7 @@
 
 .PHONY: all build build-release release package upload upload-release flash flash-release flash-xteink-c3 flash-x4pro flash-x4c flash-sticky \
         install-sticky clean format check monitor size erase build-fs upload-fs sleep-screen gh-release changelog help \
-        test test-build test-run test-tools test-clean fontconvert-bin reader-test compiledb
+        test test-build test-run test-tools test-clean fontconvert-bin reader-test compiledb screens
 
 # Prefer the project environment when it provides PlatformIO.
 ifneq ($(wildcard $(CURDIR)/.venv/bin/pio),)
@@ -211,6 +211,9 @@ reader-test: ## Build desktop reader-test tool (process books without flashing)
 ifdef FILE
 	@tools/reader-test/build/reader-test $(FILE) $(OUTPUT)
 endif
+
+screens: ## Generate UI screenshots and the documentation gallery
+	@python3 tools/screens/generate.py
 
 ## Help:
 

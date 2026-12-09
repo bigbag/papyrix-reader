@@ -12,6 +12,10 @@
 
 #include "../Elements.h"
 
+namespace papyrix {
+struct Bookmark;
+}
+
 namespace ui {
 void readerTouchHints(const GfxRenderer& renderer, bool black);
 
@@ -69,7 +73,9 @@ struct CoverPageView {
   static constexpr int MAX_TITLE_LEN = 128;
   static constexpr int MAX_AUTHOR_LEN = 64;
 
-  // External cover image pointer (not owned)
+  // The caller owns the data.
+  // Each logical row starts on a byte boundary.
+  // Bits are MSB first. Zero bits use theme ink.
   const uint8_t* coverData = nullptr;
   int16_t coverWidth = 0;
   int16_t coverHeight = 0;
@@ -418,5 +424,8 @@ struct BookmarkListView {
     return row < 0 ? Hit{} : Hit{Hit::Type::Item, scrollOffset + row};
   }
 };
+
+void render(const GfxRenderer& r, const Theme& t, BookmarkListView& v, const papyrix::Bookmark* bookmarks,
+            int visibleCount);
 
 }  // namespace ui

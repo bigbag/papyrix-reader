@@ -2,6 +2,7 @@
 
 #include <DisplayController.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -52,7 +53,14 @@ class Display {
   }
   void displayBufferDriveAll(bool = false) {}
   void displayWindow(int, int, int, int, bool) {}
-  void drawImage(const uint8_t*, int, int, int, int) {}
+  void drawImage(const uint8_t* image, int x, int y, int width, int height) {
+    if (x < 0 || y < 0 || x >= displayWidth_ || y >= displayHeight_) return;
+    const int sourceStride = width / 8;
+    const int bytes = std::min(sourceStride, displayWidthBytes_ - x / 8);
+    for (int row = 0; row < height && y + row < displayHeight_; ++row) {
+      memcpy(frameBuffer_ + (y + row) * displayWidthBytes_ + x / 8, image + row * sourceStride, bytes);
+    }
+  }
   void grayscaleRevert() {}
   void copyGrayscaleLsbBuffers(const uint8_t* buffer) { grayscaleLsb_.assign(buffer, buffer + bufferSize_); }
   void copyGrayscaleMsbBuffers(const uint8_t* buffer) { grayscaleMsb_.assign(buffer, buffer + bufferSize_); }

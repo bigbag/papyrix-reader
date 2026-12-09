@@ -53,8 +53,6 @@ void text(const GfxRenderer& r, const Theme& t, int y, const char* str);
 // Text wrapped - Multi-line wrapped text (returns lines used)
 int textWrapped(const GfxRenderer& r, const Theme& t, int y, const char* str, int maxLines);
 
-// Image - Bitmap display at position
-void image(const GfxRenderer& r, int x, int y, const uint8_t* data, int w, int h);
 void localsendLogo(const GfxRenderer& r, const Theme& t, int cx, int cy);
 void printerLogo(const GfxRenderer& r, const Theme& t, int cx, int cy);
 void inkBitmap(const GfxRenderer& r, const uint8_t* data, int size, int x, int y, bool ink);

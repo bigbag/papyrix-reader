@@ -15,3 +15,14 @@ If:
   PathMatch: test/.*
 CompileFlags:
   CompilationDatabase: test/build
+---
+# Run `make screens` to create the screenshot-tool compilation database.
+If:
+  PathMatch: tools/screens/.*
+CompileFlags:
+  CompilationDatabase: tools/screens/build
+---
+If:
+  PathMatch: tools/screens/.*\.h
+CompileFlags:
+  Add: [-xc++]

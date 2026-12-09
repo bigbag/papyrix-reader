@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <iterator>
 
+#include "../../content/BookmarkManager.h"
+
 namespace ui {
 
 void readerTouchHints(const GfxRenderer& r, bool black) {
@@ -38,27 +40,36 @@ void render(const GfxRenderer& r, const Theme& t, const CoverPageView& v) {
   const int screenW = r.getScreenWidth();
   const int screenH = r.getScreenHeight();
 
-  // Draw cover image centered in upper portion
-  if (v.coverData != nullptr) {
-    // Calculate scaled size to fit screen while maintaining aspect ratio
-    // Use 450x750 containment (0.6 ratio) to match converted image dimensions and avoid scaling artifacts
-    const int maxW = 450;
-    const int maxH = 750;
-
+  if (v.coverData != nullptr && v.coverWidth > 0 && v.coverHeight > 0) {
+    const int maxW = std::min(450, screenW - 40);
+    const int maxH = std::min(750, screenH - 160);
     int drawW = v.coverWidth;
     int drawH = v.coverHeight;
-
-    if (drawW > maxW || drawH > maxH) {
-      const float scaleW = static_cast<float>(maxW) / drawW;
-      const float scaleH = static_cast<float>(maxH) / drawH;
-      const float scale = (scaleW < scaleH) ? scaleW : scaleH;
-      drawW = static_cast<int>(drawW * scale);
-      drawH = static_cast<int>(drawH * scale);
+    if (drawW > maxW) {
+      drawH = std::max(1, drawH * maxW / drawW);
+      drawW = maxW;
+    }
+    if (drawH > maxH) {
+      drawW = std::max(1, drawW * maxH / drawH);
+      drawH = maxH;
     }
 
     const int coverX = (screenW - drawW) / 2;
-    const int coverY = 20;
-    image(r, coverX, coverY, v.coverData, drawW, drawH);
+    const int sourceStride = (v.coverWidth + 7) / 8;
+    for (int y = 0; y < drawH; ++y) {
+      const uint8_t* row = v.coverData + (y * v.coverHeight / drawH) * sourceStride;
+      int run = -1;
+      for (int x = 0; x < drawW; ++x) {
+        const int sourceX = x * v.coverWidth / drawW;
+        if ((row[sourceX / 8] & (0x80 >> (sourceX & 7))) == 0) {
+          if (run < 0) run = x;
+        } else if (run >= 0) {
+          r.fillRect(coverX + run, 20 + y, x - run, 1, t.primaryTextBlack);
+          run = -1;
+        }
+      }
+      if (run >= 0) r.fillRect(coverX + run, 20 + y, drawW - run, 1, t.primaryTextBlack);
+    }
   }
 
   // Title below cover
@@ -182,6 +193,26 @@ void render(const GfxRenderer& r, const Theme& t, const ReaderMenuView& v) {
   }
 
   r.displayBuffer();
+}
+
+void render(const GfxRenderer& r, const Theme& t, BookmarkListView& v, const papyrix::Bookmark* bookmarks,
+            int visibleCount) {
+  constexpr int startY = 60;
+  v.ensureVisible(visibleCount);
+  r.clearScreen(t.backgroundColor);
+  r.drawCenteredText(t.uiFontId, 15, tr(BOOKMARKS), t.primaryTextBlack, BOLD);
+  if (v.itemCount == 0) {
+    const int y = r.getScreenHeight() / 2 - r.getLineHeight(t.uiFontId) / 2;
+    r.drawCenteredText(t.uiFontId, y, tr(NO_BOOKMARKS), t.primaryTextBlack, BOLD);
+  } else {
+    const int itemHeight = t.itemHeight + t.itemSpacing;
+    const int end = std::min(v.scrollOffset + visibleCount, static_cast<int>(v.itemCount));
+    for (int i = v.scrollOffset; i < end; i++) {
+      const int y = startY + (i - v.scrollOffset) * itemHeight;
+      ui::chapterItem(r, t, t.uiFontId, y, bookmarks[i].label, 0, i == v.selected, false);
+    }
+  }
+  ui::buttonBar(r, t, v.buttons);
 }
 
 }  // namespace ui

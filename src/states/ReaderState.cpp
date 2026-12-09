@@ -3363,28 +3363,7 @@ void ReaderState::handleBookmarkInput(Core& core, const Event& e) {
 }
 
 void ReaderState::renderBookmarkOverlay(Core& core) {
-  const Theme& theme = THEME_MANAGER.current();
-  constexpr int startY = 60;
-  const int visibleCount = bookmarkVisibleCount();
-
-  bookmarkView_.ensureVisible(visibleCount);
-
-  renderer_.clearScreen(theme.backgroundColor);
-  renderer_.drawCenteredText(theme.uiFontId, 15, tr(BOOKMARKS), theme.primaryTextBlack, BOLD);
-
-  if (bookmarkCount_ == 0) {
-    const int y = renderer_.getScreenHeight() / 2 - renderer_.getLineHeight(theme.uiFontId) / 2;
-    renderer_.drawCenteredText(theme.uiFontId, y, tr(NO_BOOKMARKS), theme.primaryTextBlack, BOLD);
-  } else {
-    const int itemHeight = theme.itemHeight + theme.itemSpacing;
-    const int end = std::min(bookmarkView_.scrollOffset + visibleCount, static_cast<int>(bookmarkView_.itemCount));
-    for (int i = bookmarkView_.scrollOffset; i < end; i++) {
-      const int y = startY + (i - bookmarkView_.scrollOffset) * itemHeight;
-      ui::chapterItem(renderer_, theme, theme.uiFontId, y, bookmarks_[i].label, 0, i == bookmarkView_.selected, false);
-    }
-  }
-
-  ui::buttonBar(renderer_, theme, bookmarkView_.buttons);
+  ui::render(renderer_, THEME_MANAGER.current(), bookmarkView_, bookmarks_, bookmarkVisibleCount());
   renderer_.displayBuffer();
 }
 

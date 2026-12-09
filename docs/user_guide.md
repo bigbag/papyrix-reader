@@ -2,6 +2,8 @@
 
 This guide describes controls, navigation, and reading features for supported PapyriX devices.
 
+See the [screen gallery](screens.md) for generated UI pictures and distinct touch layouts.
+
 ## 1. Hardware Overview
 
 Use the firmware file for the device:
@@ -57,6 +59,11 @@ When you start the device the first time, you see the **Home** screen.
 ---
 
 ## 3. Screens
+
+These generated examples use fixed sample data. See [Home and library](screens.md#home-and-library) in the full gallery for more screens.
+
+<img src="images/screens/x4/home.png" alt="Generated Home screen" width="240">
+<img src="images/screens/x4/files.png" alt="Generated file browser" width="240">
 
 ### 3.1 Home Screen
 
@@ -709,6 +716,11 @@ Sokoban requests fast screen refreshes, including on entry. The display driver c
 
 ## 4. Reading Mode
 
+See the [book page](screens.md#book-page) and [reader menu](screens.md#reader-menu) in the gallery for button and touch layouts. The touch example includes the reader edge markers.
+
+<img src="images/screens/touch/reader.png" alt="Reading page with touch edge markers and an image placeholder" width="240">
+<img src="images/screens/x4/reader-menu.png" alt="Reader menu over the book page" width="240">
+
 Use the controls for your device. X3, X4, and X4 v2 Classic use buttons only. X4 Pro, Sticky, and Murphy M4 use touch and their physical page buttons.
 
 | Action | Button devices: X3, X4, X4 v2 Classic | Touch devices: X4 Pro, Sticky, Murphy M4 |
@@ -791,6 +803,10 @@ On button devices, use **Up/Down** to select a bookmark and **Confirm** to open 
 ---
 
 ## 5. Chapter Selection Screen
+
+This generated example shows a selected chapter. See the [chapter gallery](screens.md#chapters) for the full-size picture.
+
+<img src="images/screens/x4/chapters.png" alt="Chapter list with the current selection" width="240">
 
 ![Table of Contents](images/table-of-contents.jpg)
 
