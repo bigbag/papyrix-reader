@@ -54,7 +54,7 @@ The parser writes page records to the SD card. EPUB and FB2 parsers use a separa
 
 The cache stores a lookup table of page offsets. Viewport, font, hyphenation, and rendering settings determine cache compatibility. A layout change invalidates incompatible pages.
 
-The default cache chunk contains five pages. A partial cache records that more content remains. Cache extension adds page records and a replacement lookup table. It updates the header after those writes complete. The previous header remains valid if extension stops before that update.
+The default cache chunk contains five pages. A partial cache records that more content remains. Cache extension adds page records and a replacement lookup table. It publishes a new log record after those writes complete. If image failure changes the layout during replay, the reader rebuilds from the start instead of joining pages from different layouts.
 
 EPUB caches chapters separately. Markdown, FB2, HTML, and TXT use a page cache for the document. EPUB partial and complete cache saves keep anchors in source order. Each original EPUB spine item uses one XML stream with 4 KiB input blocks. Large chapters use complete normalized XHTML files on the SD card.
 

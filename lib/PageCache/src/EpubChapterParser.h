@@ -28,7 +28,10 @@ class EpubChapterParser : public ContentParser {
   std::string imageCachePath_;
   bool hasMore_ = true;
   bool imageRetryRequired_ = false;
+  uint32_t sourceEnd_ = 0;
   uint8_t* activeDict_ = nullptr;
+  AbortCallback activeAbort_;
+  bool abortRequested_ = false;
 
   // Persistent parser state for incremental parsing (hot extend)
   std::unique_ptr<ChapterHtmlSlimParser> liveParser_;
@@ -61,6 +64,7 @@ class EpubChapterParser : public ContentParser {
   bool hasMoreContent() const override { return hasMore_; }
   bool canResume() const override { return initialized_ && liveParser_ != nullptr; }
   bool requiresImageRebuild() const override { return imageRetryRequired_; }
+  uint32_t bytesConsumed() const override { return sourceEnd_; }
   void reset() override;
   const std::vector<std::pair<std::string, uint32_t>>& getAnchorMap() const override;
 };

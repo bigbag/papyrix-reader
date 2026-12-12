@@ -24,11 +24,10 @@ class ParsedText {
   enum class ScratchLayoutResult : uint8_t { Completed, Fallback, Aborted };
   enum class SplitResult : uint8_t { NotSplit, Split, Exhausted };
 
-  // Per-word style plus occurrence index: one index per addWord, split
-  // pieces inherit the index of the word they came from.
   struct WordInfo {
     EpdFontFamily::Style style;
     uint32_t source;
+    uint32_t first;
   };
   std::list<std::string> words;
   std::list<WordInfo> wordInfos;
@@ -37,6 +36,7 @@ class ParsedText {
   TextBlock::BLOCK_STYLE style;
   uint8_t indentLevel;
   bool indentApplied = false;
+  uint8_t indentBytes_ = 0;
   bool hyphenationEnabled;
   bool useGreedyBreaking = true;  // Default to greedy to avoid Knuth-Plass memory spike
   bool isRtl = false;
@@ -60,6 +60,7 @@ class ParsedText {
   bool preSplitOversizedWords(const GfxRenderer& renderer, int fontId, int pageWidth,
                               const AbortCallback& shouldAbort = nullptr);
   void rejoinInterruptedWords();
+  static uint32_t splitSource(const WordInfo& info, size_t prefixBytes);
   ScratchLayoutResult layoutGreedyWithArena(const GfxRenderer& renderer, int fontId, int pageWidth, int spaceWidth,
                                             const std::function<void(std::shared_ptr<TextBlock>)>& processLine,
                                             bool includeLastLine, const AbortCallback& shouldAbort,
@@ -86,7 +87,8 @@ class ParsedText {
         isRtl(rtl) {}
   ~ParsedText() = default;
 
-  void addWord(std::string word, EpdFontFamily::Style fontStyle);
+  void addWord(std::string word, EpdFontFamily::Style fontStyle, uint32_t sourceIndex = UINT32_MAX,
+               uint32_t sourceBytes = 0);
   void setStyle(const TextBlock::BLOCK_STYLE style) { this->style = style; }
   void setRtl(const bool rtl) { isRtl = rtl; }
   void setUseGreedyBreaking(const bool greedy) { useGreedyBreaking = greedy; }
@@ -97,5 +99,4 @@ class ParsedText {
                              const std::function<void(std::shared_ptr<TextBlock>)>& processLine,
                              bool includeLastLine = true, const AbortCallback& shouldAbort = nullptr,
                              BuildArena* scratch = nullptr);
-  uint32_t sourceWordCount() const { return nextSourceIndex_; }
 };

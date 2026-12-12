@@ -225,6 +225,12 @@ class FsFile : public Print {
   }
 
   bool seekSet(size_t pos) { return seek(pos); }
+  bool truncate(size_t length) {
+    if (!isOpen_ || length > buffer_.size()) return false;
+    buffer_.resize(length);
+    pos_ = length;
+    return true;
+  }
   bool seekEnd(int64_t offset = 0) {
     if (!seekEndResult_) return false;
     const int64_t position = static_cast<int64_t>(buffer_.size()) + offset;

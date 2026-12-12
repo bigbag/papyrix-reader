@@ -49,6 +49,8 @@ class ChapterHtmlSlimParser {
   bool partWordBold_ = false;
   bool partWordItalic_ = false;
   std::unique_ptr<ParsedText> currentTextBlock = nullptr;
+  uint32_t sourceEnd_ = 0;
+  uint32_t placedSourceEnd_ = 0;
   std::unique_ptr<Page> currentPage = nullptr;
   int16_t currentPageNextY = 0;
   RenderConfig config;
@@ -95,6 +97,7 @@ class ChapterHtmlSlimParser {
 
   // External abort callback for cooperative cancellation
   std::function<bool()> externalAbortCallback_ = nullptr;
+  bool checkExternalAbort();
 
   // Image failure rate limiting - skip remaining images after consecutive failures
   uint8_t consecutiveImageFailures_ = 0;
@@ -112,10 +115,9 @@ class ChapterHtmlSlimParser {
 
   // Anchor-to-page mapping: element id → page index (0-based)
   std::vector<std::pair<std::string, uint32_t>> anchorMap_;
-  // Ids waiting for their first content. sourceIndex holds the occurrence
-  // index of the next word to add (kNoSource until then); page binds when the
-  // word's line or a following image is placed. Bounded to keep memory flat:
-  // overflow binds the queue at its record-time pages, preserving order.
+  // Ids wait for the next source word.
+  // The line or image that contains the target supplies its page.
+  // If the queue fills, use the pages where the parser found the ids.
   struct PendingAnchor {
     std::string id;
     uint32_t sourceIndex;
@@ -129,9 +131,10 @@ class ChapterHtmlSlimParser {
   uint32_t lastLinePage_ = 0;
 
   // Check if parsing should abort due to timeout or memory pressure
-  bool shouldAbort() const;
+  bool shouldAbort();
 
   void startNewTextBlock(TextBlock::BLOCK_STYLE style);
+  void addWord(std::string word, EpdFontFamily::Style style, uint32_t sourceBytes = 1);
   void flushPartWordBuffer();
   void reapplyContinuationInsets();
   void makePages();

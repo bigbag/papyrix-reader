@@ -74,6 +74,7 @@ void EpubChapterParser::reset() {
   initialized_ = false;
   hasMore_ = true;
   imageRetryRequired_ = false;
+  sourceEnd_ = 0;
   parseHtmlPath_.clear();
   chapterBasePath_.clear();
   anchorMap_.clear();
@@ -99,29 +100,43 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
   maxPages_ = maxPages;
   pagesCreated_ = 0;
   hitMaxPages_ = false;
-  if (shouldAbort && shouldAbort()) return false;
+  abortRequested_ = false;
+  activeAbort_ = nullptr;
+  if (shouldAbort) {
+    activeAbort_ = [this, &shouldAbort] {
+      if (!abortRequested_ && shouldAbort()) abortRequested_ = true;
+      return abortRequested_;
+    };
+  }
+  struct ClearAbort {
+    AbortCallback& callback;
+    ~ClearAbort() { callback = nullptr; }
+  } clearAbort{activeAbort_};
+  if (activeAbort_ && activeAbort_()) return false;
   Hyphenation::setLanguage(epub_->getLanguage());
 
   const bool resume = initialized_ && liveParser_ && liveParser_->isSuspended();
   if (!resume) {
-    if (!epub_->prepareCssStyles(config_.sourceFingerprint, activeDict_, &scratch, shouldAbort)) return false;
+    if (!epub_->prepareCssStyles(config_.sourceFingerprint, activeDict_, &scratch, activeAbort_)) return false;
     const auto localPath = epub_->getSpineItem(spineIndex_).href;
     if (localPath.empty() || localPath.front() == '/') return false;
     const size_t lastSlash = localPath.rfind('/');
     chapterBasePath_ = lastSlash == std::string::npos ? "" : localPath.substr(0, lastSlash + 1);
     parseHtmlPath_.clear();
     size_t itemSize = 0;
-    if (epub_->getItemSize(localPath, &itemSize) && itemSize > Epub::MIN_CACHED_CHAPTER_SIZE) {
+    const bool haveItemSize = epub_->getItemSize(localPath, &itemSize, activeAbort_);
+    if (activeAbort_ && activeAbort_()) return false;
+    if (haveItemSize && itemSize > Epub::MIN_CACHED_CHAPTER_SIZE) {
       epub_->prepareChapterHtml(spineIndex_, config_.sourceFingerprint, parseHtmlPath_, activeDict_, &scratch,
-                                shouldAbort);
+                                activeAbort_);
     }
-    if (shouldAbort && shouldAbort()) return false;
+    if (activeAbort_ && activeAbort_()) return false;
 
     if (parseHtmlPath_.empty()) {
       tmpHtmlPath_ = epub_->getCachePath() + "/.tmp_" + std::to_string(spineIndex_) + ".html";
       bool extracted = false;
       for (int attempt = 0; attempt < 3 && !extracted; ++attempt) {
-        if (shouldAbort && shouldAbort()) return false;
+        if (activeAbort_ && activeAbort_()) return false;
         if (attempt > 0) {
           LOG_ERR(TAG, "Retrying stream (attempt %d)...", attempt + 1);
           delay(50);
@@ -130,30 +145,32 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
         FsFile tmpHtml;
         if (!SdMan.openFileForWrite("EPUB", tmpHtmlPath_, tmpHtml)) continue;
         const uint32_t extractionStarted = perfMsNow();
-        extracted = epub_->readItemContentsToStream(localPath, tmpHtml, 1024, activeDict_, &scratch, shouldAbort) &&
+        extracted = epub_->readItemContentsToStream(localPath, tmpHtml, 1024, activeDict_, &scratch, activeAbort_) &&
                     tmpHtml.sync();
         readerPerfLog("epub-extract", extractionStarted);
         tmpHtml.close();
         if (!extracted) SdMan.remove(tmpHtmlPath_.c_str());
       }
-      if (!extracted || (shouldAbort && shouldAbort())) return false;
+      if (!extracted || (activeAbort_ && activeAbort_())) return false;
 
       normalizedPath_ = epub_->getCachePath() + "/.norm_" + std::to_string(spineIndex_) + ".html";
       parseHtmlPath_ = tmpHtmlPath_;
       const uint32_t normalizationStarted = perfMsNow();
-      if (html5::normalizeHtmlForXml(tmpHtmlPath_, normalizedPath_, &scratch, shouldAbort)) {
+      if (html5::normalizeHtmlForXml(tmpHtmlPath_, normalizedPath_, &scratch, activeAbort_)) {
         parseHtmlPath_ = normalizedPath_;
       }
       readerPerfLog("epub-normalize", normalizationStarted);
-      if (shouldAbort && shouldAbort()) return false;
+      if (activeAbort_ && activeAbort_()) return false;
     }
 
     auto readItemFn = [this](const std::string& href, Print& out, size_t chunkSize,
                              BuildArena* arena) -> StreamReadResult {
-      return epub_->readItemContentsToStreamDetailed(href, out, chunkSize, activeDict_, arena);
+      return epub_->readItemContentsToStreamDetailed(href, out, chunkSize, activeDict_, arena, activeAbort_);
     };
     auto wrappedCallback = [this](std::unique_ptr<Page> page) -> bool {
-      if (hitMaxPages_) return false;
+      if (hitMaxPages_ || (activeAbort_ && activeAbort_())) return false;
+      sourceEnd_ = page->sourceEnd;
+      imageRetryRequired_ = imageRetryRequired_ || liveParser_->requiresImageRebuild();
       onPageComplete_(std::move(page));
       ++pagesCreated_;
       hitMaxPages_ = maxPages_ > 0 && pagesCreated_ >= maxPages_;
@@ -161,11 +178,11 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
     };
     liveParser_.reset(new ChapterHtmlSlimParser(parseHtmlPath_, renderer_, config_, wrappedCallback, nullptr,
                                                 chapterBasePath_, imageCachePath_, readItemFn, epub_->getCssParser(),
-                                                shouldAbort));
+                                                [this] { return activeAbort_ && activeAbort_(); }));
     initialized_ = true;
   }
 
-  liveParser_->setExternalAbortCallback(shouldAbort);
+  liveParser_->setExternalAbortCallback([this] { return activeAbort_ && activeAbort_(); });
   liveParser_->setBuildScratch(&scratch);
   const bool success = resume ? liveParser_->resumeParsing() : liveParser_->parseAndBuildPages();
   liveParser_->setBuildScratch(nullptr);
@@ -178,5 +195,5 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
     initialized_ = false;
     renderer_.clearWidthCache();
   }
-  return success || pagesCreated_ > 0;
+  return !abortRequested_ && (success || pagesCreated_ > 0);
 }

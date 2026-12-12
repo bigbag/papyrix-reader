@@ -233,6 +233,8 @@ struct ReaderState {
   bool storedChapterPartial = false;
   bool rebuiltPageReadable = true;
   bool failCacheBuild = false;
+  bool freshRetryImages = false;
+  bool loadMarkedCacheOnBuild = false;
   bool failCacheExtension = false;
   unsigned cacheBuildCalls = 0;
   unsigned backgroundStarts = 0;
@@ -297,11 +299,18 @@ struct ReaderState {
       return;
     }
     if (failCacheExtension && pageCache_) return;
+    if (!pageCache_ && loadMarkedCacheOnBuild) {
+      pageCache_ = std::make_unique<Cache>();
+      pageCache_->retryImages = true;
+      return;
+    }
     if (chapterPages < 0) return;
     if (!pageCache_) {
       pageCache_ = std::make_unique<Cache>();
       pageCache_->count = 0;
       pageCache_->readable = rebuiltPageReadable;
+      pageCache_->retryImages = freshRetryImages;
+      initialImageRetryPending_ = false;
     }
     pageCache_->count = std::min<unsigned>(pageCache_->count + 5, static_cast<unsigned>(chapterPages));
     pageCache_->partial = pageCache_->count < static_cast<unsigned>(chapterPages);
@@ -656,6 +665,23 @@ int main() {
   initialRetry.render(core);
   check(initialRetry.hasRenderedPage_ && initialRetry.backgroundStarts == 1,
         "the first rendered placeholder schedules the cancelled initial retry");
+  reset();
+  ReaderState freshRetry;
+  freshRetry.initialImageRetryPending_ = true;
+  freshRetry.pageCache_.reset();
+  freshRetry.chapterPages = 1;
+  freshRetry.freshRetryImages = true;
+  freshRetry.render(core);
+  check(freshRetry.hasRenderedPage_ && freshRetry.backgroundStarts == 0,
+        "a newly created placeholder does not schedule a post-render retry");
+  reset();
+  ReaderState transientLoadFailure;
+  transientLoadFailure.initialImageRetryPending_ = true;
+  transientLoadFailure.pageCache_.reset();
+  transientLoadFailure.loadMarkedCacheOnBuild = true;
+  transientLoadFailure.render(core);
+  check(transientLoadFailure.hasRenderedPage_ && transientLoadFailure.backgroundStarts == 1,
+        "a marked cache recovered by the second load schedules the initial image retry");
   reset();
   ReaderState retryReadFailure;
   retryReadFailure.pageCache_->readable = false;

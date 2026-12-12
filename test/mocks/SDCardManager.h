@@ -105,6 +105,7 @@ class SDCardManager {
     renameFailOnCall_ = 0;
     pathWriteLimits_.clear();
     pathSyncResults_.clear();
+    pathCloseResults_.clear();
     removeFailures_.clear();
     pathWriteOpenFailures_.clear();
   }
@@ -164,6 +165,7 @@ class SDCardManager {
   void clearPathWriteLimit(const std::string& path) { pathWriteLimits_.erase(path); }
   void failRemoveBeforeMutation(const std::string& path) { removeFailures_[path] = false; }
   void setPathSyncResult(const std::string& path, bool result) { pathSyncResults_[path] = result; }
+  void setPathCloseResult(const std::string& path, bool result) { pathCloseResults_[path] = result; }
   void failPathWriteOpens(const std::string& path, int count) { pathWriteOpenFailures_[path] = count; }
   void failRemoveAfterMutation(const std::string& path) { removeFailures_[path] = true; }
   void setFailBufferReadAfter(size_t successfulCalls) {
@@ -284,6 +286,12 @@ class SDCardManager {
     if (writeLimitActive_) file.setWriteLimit(writeLimit_);
     file.setSyncResult(syncResult_);
     file.setCloseResult(closeResult_);
+    auto pathLimit = pathWriteLimits_.find(path);
+    if (pathLimit != pathWriteLimits_.end()) file.setWriteLimit(pathLimit->second);
+    auto pathSync = pathSyncResults_.find(path);
+    if (pathSync != pathSyncResults_.end()) file.setSyncResult(pathSync->second);
+    auto pathClose = pathCloseResults_.find(path);
+    if (pathClose != pathCloseResults_.end()) file.setCloseResult(pathClose->second);
     file.setSeekEndResult(seekEndResult_);
     return true;
   }
@@ -403,6 +411,7 @@ class SDCardManager {
   std::map<std::string, size_t> pathWriteLimits_;
   std::map<std::string, int> pathWriteOpenFailures_;
   std::map<std::string, bool> pathSyncResults_;
+  std::map<std::string, bool> pathCloseResults_;
   std::map<std::string, bool> removeFailures_;
   std::string existsFailPath_;
   int openFailCount_ = 0;

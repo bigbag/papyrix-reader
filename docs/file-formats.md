@@ -390,13 +390,19 @@ An anchor map contains these fields in order:
 
 Integer fields use little-endian byte order. The LUT offset must match the selected cache snapshot. A missing map, an invalid header, or a different LUT offset causes a rebuild when PapyriX needs the anchors. A valid empty anchor map does not cause a rebuild.
 
+Before an extension replaces a valid map, PapyriX keeps it in `.anchors.bak`. The reader checks the current layout and the selected LUT offset before it uses either map. It rejects a map with missing or extra entries.
+
 The logical section path contains an append-only publication log. A legacy version 30 payload can precede the log. New payloads use `<section-path>.g<offset>`, where the decimal offset identifies the pending log record. Anchor maps use the selected payload path followed by `.anchors`.
 
 Log records start at multiples of 36 bytes. The writer pads an incomplete tail before it appends a record. Each record contains nine little-endian `uint32_t` values: magic `0x474C4350`, generation offset, type, page count, LUT offset, bytes consumed, total bytes, flags, and checksum. Types `0x10001`, `0x10002`, and `0x10003` mean pending, committed, and clear. Flag bit 0 means partial and bit 1 means image retry. The checksum is FNV-1a over the first 32 bytes.
 
+For EPUB chapters, the bytes consumed field records the source position at the end of the last published page. A page break inside a word counts only the part on the page. Empty pages do not reset the position. Each image contributes one position, including placeholders and decorative images. The total bytes field stays zero.
+
 The last valid committed record selects the payload and supplies its current page count and LUT offset. A clear record masks earlier records and legacy files. Pending records and damaged tails do not select a payload. The payload header and page format are version 30. Extensions append pages and a LUT to the selected payload, then publish a new record. Therefore, a payload header can contain an older page count and LUT offset.
 
-If a publication write or synchronization reports failure after the complete record reaches storage, the next load can select either the old or the new complete payload. Neither case selects a partial payload. Legacy `.bak` and `.tmp` files are not removed during recovery.
+After a rebuild, PapyriX keeps the preceding generation and its anchors. If the last commit record is damaged, the reader can use that generation. The next successful rebuild removes the older generation.
+
+If a publication write or synchronization reports failure after the complete record reaches storage, the next load can select either the old or the new complete payload. Neither case selects a partial payload. On a page turn, the reader uses the new page number only if recovery selects the new layout. Legacy `.bak` and `.tmp` files are not removed during recovery.
 
 The following ImHex pattern describes a selected payload, not the publication log. Use the committed log record for the current page count and LUT offset.
 

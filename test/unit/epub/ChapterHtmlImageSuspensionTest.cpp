@@ -176,6 +176,69 @@ int main() {
   const RenderConfig config(1, 1.0f, 0, 1, 0, false, true, 300, 120);
   cacheImage("tall.png", 90);
   cacheImage("small.png", 40);
+  {
+    const std::string markup =
+        "<img src='tall.png'/><p style='margin-top:56px;padding-top:56px'>after</p>";
+    for (unsigned batch : {0u, 1u}) {
+      Pages pages;
+      runner.expectTrue(parse(renderer, config, markup, batch, pages), "large inset after image parses");
+      runner.expectTrue(pages.size() == 2, "large inset after image does not create an empty page");
+      uint32_t previous = 0;
+      for (const auto& page : pages) {
+        runner.expectFalse(page->elements.empty(), "large inset emits no blank pages");
+        runner.expectTrue(page->sourceEnd >= previous, "large inset preserves source progress");
+        previous = page->sourceEnd;
+      }
+    }
+    for (unsigned batch : {0u, 1u}) {
+      Pages pages;
+      runner.expectTrue(parse(renderer, config, "<img src='tall.png'/>", batch, pages), "final image parses");
+      runner.expectTrue(pages.size() == 1 && !pages.front()->elements.empty(),
+                        "final tall image has no empty trailing page");
+    }
+  }
+  {
+    RenderConfig narrow = config;
+    narrow.hyphenation = true;
+    narrow.viewportWidth = 45;
+    narrow.viewportHeight = 30;
+    const std::string word = "e\xCC\x81-one-two-three-four-five-six";
+    SdMan.registerFile(CHAPTER, "<html><body><p id='split'>" + word + "</p></body></html>");
+    Pages pages;
+    ChapterHtmlSlimParser parser(CHAPTER, renderer, narrow, [&](std::unique_ptr<Page> page) {
+      pages.push_back(std::move(page));
+      return true;
+    });
+    runner.expectTrue(parser.parseAndBuildPages(), "normalized split word parses");
+    runner.expectTrue(pages.size() > 1, "normalized word spans pages");
+    for (size_t i = 1; i < pages.size(); ++i) {
+      runner.expectTrue(pages[i]->sourceEnd > pages[i - 1]->sourceEnd, "normalized word advances page progress");
+    }
+    runner.expectTrue(!pages.empty() && pages.back()->sourceEnd == word.size(),
+                      "normalized word retains its original source end");
+    const auto& anchors = parser.getAnchorMap();
+    runner.expectTrue(!anchors.empty() && anchors.front().first == "split" && anchors.front().second == 0,
+                      "split word anchor binds its first page");
+  }
+  {
+    RenderConfig narrow = config;
+    narrow.hyphenation = true;
+    narrow.viewportWidth = 90;
+    const std::string markup =
+        "<img src='recover.png' alt='例 hyphen&#173;ated&#173;description'/><p>A</p><img src='tall.png'/>";
+    Pages failed;
+    runner.expectTrue(parse(renderer, narrow, markup, 1, failed,
+                            [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::ReadError; }),
+                      "mixed-script placeholder suspends and resumes");
+    for (unsigned height : {1u, 90u}) {
+      cacheImage("recover.png", height);
+      Pages recovered;
+      runner.expectTrue(parse(renderer, narrow, markup, 1, recovered), "decorative and visible images recover");
+      runner.expectTrue(failed.size() >= 2 && recovered.size() >= 2 && failed.front()->sourceEnd > 0 &&
+                            failed[failed.size() - 2]->sourceEnd == recovered[recovered.size() - 2]->sourceEnd,
+                        "source position before the next image does not depend on placeholder fragments");
+    }
+  }
   const struct {
     const char* name;
     const char* markup;
@@ -613,7 +676,9 @@ int main() {
                                  "<img src=\"absent-c.jpg\"/><img src=\"absent-d.jpg\"/>"
                                  "<img src=\"small.png\"/>";
       Pages pages;
-      runner.expectTrue(parse(renderer, config, markup, 0, pages, missing), "image failures remain bounded");
+      bool retry = false;
+      runner.expectTrue(parse(renderer, config, markup, 0, pages, missing, &retry), "image failures remain bounded");
+      runner.expectTrue(retry, "suppressed uncached image requests a rebuild");
       runner.expectEq(3, attempts, "three failed extractions suppress another extraction");
       runner.expectTrue(markers(pages, {"[Image]", "IMAGE"}) ==
                             std::vector<std::string>{"[Image]", "[Image]", "[Image]", "[Image]", "IMAGE"},
@@ -692,6 +757,157 @@ int main() {
     runner.expectTrue(SdMan.exists(unreadableMarker), "marker read failure does not delete a permanent marker");
     runner.expectTrue(centeredPlaceholder(markerReadFailed, "[Image]"),
                       "marker read failure does not reconvert the image");
+
+    SdMan.setReadObserver([&](const char* path) {
+      if (unreadableMarker == path) SdMan.setReadLimit(0);
+    });
+    Pages shortMarker;
+    bool shortMarkerRetry = false;
+    runner.expectTrue(parse(renderer, config, "<img src=\"marker.jpg\"/>", 0, shortMarker, readStoredFile,
+                            &shortMarkerRetry),
+                      "short marker read preserves the chapter");
+    SdMan.setReadObserver({});
+    SdMan.setReadLimit(SIZE_MAX);
+    runner.expectTrue(shortMarkerRetry, "short marker read requests retry");
+    runner.expectTrue(SdMan.exists(unreadableMarker), "short marker read preserves the marker");
+
+    SdMan.registerFile("book/oversized-marker.jpg", jpeg);
+    SdMan.registerFile(markerFor("oversized-marker.jpg"), std::string("\1x", 2));
+    Pages oversizedMarker;
+    runner.expectTrue(parse(renderer, config, "<img src=\"oversized-marker.jpg\"/>", 0, oversizedMarker,
+                            readStoredFile),
+                      "oversized marker is retried");
+    runner.expectTrue(markers(oversizedMarker, {"IMAGE"}) == std::vector<std::string>{"IMAGE"},
+                      "oversized marker cannot hide an image");
+
+    for (int fault = 0; fault < 3; ++fault) {
+      const std::string source = "marker-write-" + std::to_string(fault) + ".jpg";
+      const std::string marker = markerFor(source.c_str());
+      if (fault == 0) SdMan.setPathWriteLimit(marker + ".tmp", 0);
+      if (fault == 1) SdMan.setPathSyncResult(marker + ".tmp", false);
+      if (fault == 2) SdMan.setPathCloseResult(marker + ".tmp", false);
+      Pages pages;
+      bool retry = false;
+      runner.expectTrue(parse(renderer, config, "<img src=\"" + source + "\"/>", 0, pages,
+                              [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::NotFound; },
+                              &retry),
+                        "marker write failure keeps the chapter");
+      runner.expectTrue(retry, "marker write failure requests retry");
+      runner.expectFalse(SdMan.exists(marker), "failed marker publication leaves no permanent marker");
+    }
+
+    {
+      const std::string marker = markerFor("existing-marker.jpg");
+      SdMan.registerFile(marker, std::string(1, '\1'));
+      SdMan.failNextExists(marker);
+      SdMan.setRenameResult(false);
+      Pages pages;
+      bool retry = false;
+      const bool parsed = parse(renderer, config, "<img src=\"existing-marker.jpg\"/>", 0, pages,
+                                [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::NotFound; },
+                                &retry);
+      SdMan.setRenameResult(true);
+      runner.expectTrue(parsed && retry, "failed marker publication requests retry");
+      FsFile markerFile;
+      uint8_t value = 0;
+      const bool opened = SdMan.openFileForRead("TEST", marker, markerFile);
+      runner.expectTrue(opened && markerFile.size() == 1 && markerFile.read(&value, 1) == 1 && value == 1,
+                        "failed marker publication preserves the existing permanent marker");
+      if (opened) markerFile.close();
+    }
+
+    for (bool closeFailure : {false, true}) {
+      const std::string source = closeFailure ? "temp-close.jpg" : "temp-sync.jpg";
+      SdMan.registerFile("book/" + source, jpeg);
+      const auto resolved = FsHelpers::normalisePath("/book/" + source);
+      const std::string temp = std::string(CACHE) + "/.tmp_" +
+                               std::to_string(std::hash<std::string>{}(resolved)) + ".jpg";
+      if (closeFailure) SdMan.setPathCloseResult(temp, false);
+      else SdMan.setPathSyncResult(temp, false);
+      int attempts = 0;
+      const auto extract = [&attempts](const std::string& path, Print& out, size_t chunk, BuildArena* scratch) {
+        ++attempts;
+        return readStoredFile(path, out, chunk, scratch);
+      };
+      const std::string image = "<img src=\"" + source + "\"/>";
+      Pages pages;
+      bool retry = false;
+      runner.expectTrue(parse(renderer, config, image + image + image + image, 0, pages, extract, &retry),
+                        "temporary extraction failure keeps the chapter");
+      runner.expectTrue(retry, "temporary extraction failure requests retry");
+      runner.expectEq(3, attempts, "three temporary file failures suppress a fourth extraction");
+      runner.expectTrue(markers(pages, {"[Image]"}) ==
+                            std::vector<std::string>{"[Image]", "[Image]", "[Image]", "[Image]"},
+                        "failed and suppressed extractions show placeholders");
+      runner.expectFalse(SdMan.exists(temp), "failed extraction removes the temporary file");
+      runner.expectFalse(SdMan.exists(markerFor(source.c_str())), "failed extraction leaves no marker");
+    }
+
+    SdMan.registerFile(CHAPTER, "<html><body><img src=\"one-shot.jpg\"/><p>later</p></body></html>");
+    bool fire = false;
+    Pages oneShotPages;
+    ChapterHtmlSlimParser oneShot(
+        CHAPTER, renderer, config, [&](std::unique_ptr<Page> page) {
+          oneShotPages.push_back(std::move(page));
+          return true;
+        }, nullptr, "/book/", CACHE,
+        [&](const std::string&, Print&, size_t, BuildArena*) {
+          fire = true;
+          return StreamReadResult::Aborted;
+        }, nullptr, [&] {
+          const bool result = fire;
+          fire = false;
+          return result;
+        });
+    runner.expectTrue(oneShot.parseAndBuildPages(), "one-shot cancellation terminates parsing");
+    runner.expectTrue(oneShot.wasAborted(), "one-shot cancellation remains latched");
+    runner.expectTrue(oneShotPages.empty(), "one-shot cancellation publishes no pages");
+    runner.expectFalse(SdMan.exists(markerFor("one-shot.jpg")), "one-shot cancellation leaves no marker");
+
+    SdMan.registerFile("book/convert-cancel.jpg", jpeg);
+    SdMan.registerFile(CHAPTER, "<html><body><img src=\"convert-cancel.jpg\"/><p>later</p></body></html>");
+    bool conversionStarted = false;
+    bool conversionCancelled = false;
+    Pages conversionPages;
+    SdMan.setReadObserver([&](const char* path) {
+      if (std::string(path).find("/.tmp_") != std::string::npos) conversionStarted = true;
+    });
+    ChapterHtmlSlimParser conversionParser(
+        CHAPTER, renderer, config, [&](std::unique_ptr<Page> page) {
+          conversionPages.push_back(std::move(page));
+          return true;
+        }, nullptr, "/book/", CACHE, readStoredFile, nullptr, [&] {
+          if (!conversionStarted || conversionCancelled) return false;
+          conversionCancelled = true;
+          return true;
+        });
+    runner.expectTrue(conversionParser.parseAndBuildPages(), "one-shot conversion cancellation terminates parsing");
+    SdMan.setReadObserver({});
+    runner.expectTrue(conversionCancelled && conversionParser.wasAborted(), "conversion cancellation is latched");
+    runner.expectTrue(conversionPages.empty(), "cancelled conversion publishes no pages");
+    runner.expectFalse(SdMan.exists(markerFor("convert-cancel.jpg")), "cancelled conversion leaves no marker");
+
+    {
+      const std::string source = "late-cancel.jpg";
+      const auto resolved = FsHelpers::normalisePath("/book/" + source);
+      const std::string bmp = std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + ".bmp";
+      SdMan.registerFile("book/" + source, jpeg);
+      SdMan.registerFile(CHAPTER, "<html><body><img src=\"" + source + "\"/></body></html>");
+      Pages pages;
+      ChapterHtmlSlimParser parser(
+          CHAPTER, renderer, config, [&](std::unique_ptr<Page> page) {
+            pages.push_back(std::move(page));
+            return true;
+          }, nullptr, "/book/", CACHE, readStoredFile, nullptr, [&] { return SdMan.exists(bmp); });
+      runner.expectTrue(parser.parseAndBuildPages() && parser.wasAborted(), "late image cancellation aborts parsing");
+      runner.expectTrue(pages.empty(), "late image cancellation publishes no pages");
+      runner.expectTrue(SdMan.exists(bmp), "late image cancellation preserves the published BMP");
+      Pages recovered;
+      runner.expectTrue(parse(renderer, config, "<img src=\"" + source + "\"/>", 0, recovered),
+                        "later parse uses the published BMP");
+      runner.expectTrue(markers(recovered, {"IMAGE"}) == std::vector<std::string>{"IMAGE"},
+                        "published BMP remains usable after cancellation");
+    }
 
     SdMan.registerFile("book/cancel.jpg", jpeg);
     SdMan.registerFile(CHAPTER, "<html><body><img src=\"cancel.jpg\"/></body></html>");

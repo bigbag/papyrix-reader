@@ -36,6 +36,7 @@ bool ImageBlock::serialize(FsFile&) const { return false; }
 std::unique_ptr<ImageBlock> ImageBlock::deserialize(FsFile&) { return nullptr; }
 
 unsigned parsedPages = 0;
+bool stopsAfterPrefix = false;
 class Parser : public ContentParser {
  public:
   template<class... Args> explicit Parser(Args&&...) {}
@@ -48,11 +49,12 @@ class Parser : public ContentParser {
       ++emitted;
       ++made;
       ++parsedPages;
+      if (stopsAfterPrefix && emitted == 2) return true;
     }
     return true;
   }
   bool hasMoreContent() const override { return emitted < 3; }
-  bool canResume() const override { return emitted > 0; }
+  bool canResume() const override { return !stopsAfterPrefix && emitted > 0; }
   void reset() override { emitted = 0; }
   uint32_t emitted = 0;
 };
@@ -71,11 +73,24 @@ using MarkdownParser = Parser;
 using HtmlParser = Parser;
 using PlainTextParser = Parser;
 
-enum class ContentType { Epub, Fb2, Markdown, Html, PlainText, Xtc };
+enum class ContentType { Epub, Fb2, Markdown, Html, Txt, Xtc };
 enum class EventType { ButtonPress };
 enum class Button { Back };
 struct Event { EventType type; Button button; };
-struct Events { bool pop(Event&) { return false; } };
+struct Events {
+  bool back = false;
+  int backAfterReads = -1;
+  bool pop(Event& event) {
+    if (backAfterReads >= 0 && gMockBufferReadCalls >= static_cast<unsigned>(backAfterReads)) {
+      backAfterReads = -1;
+      back = true;
+    }
+    if (!back) return false;
+    back = false;
+    event = {EventType::ButtonPress, Button::Back};
+    return true;
+  }
+};
 namespace papyrix::hal { struct Display { enum { HALF_REFRESH }; }; }
 struct Theme { int backgroundColor = 0; };
 struct Themes { Theme value; const Theme& current() const { return value; } } THEME_MANAGER;
@@ -90,7 +105,11 @@ struct Book {
   int getSpineItemsCount() const { return 3; }
   struct Item { std::string href; };
   Item getSpineItem(int) const { return {"chapter.xhtml"}; }
-  bool getItemSize(const std::string&, size_t* bytes) const { *bytes = 100; return true; }
+  bool getItemSize(const std::string&, size_t* bytes, const AbortCallback& abort) const {
+    if (abort && abort()) return false;
+    *bytes = 100;
+    return true;
+  }
   void getSpineItemSizes(std::vector<size_t>& sizes) const { sizes.assign(3, 100); }
   struct SectionOffset { size_t startOffset = 0; size_t endOffset = 0; };
   std::vector<SectionOffset> getSectionOffsets() const { return {{0, 100}, {100, 200}, {200, 300}}; }
@@ -141,6 +160,7 @@ class ReaderState {
   std::vector<SectionPageMetric> globalSectionPageMetrics_;
   bool globalSectionPageMetricsInitialized_ = false;
   void startFullBookIndexing(Core&);
+  bool isFullyIndexed(Core&);
   void processIndexingChunk(Core&);
   bool saveMetricsIndex(const std::string&, const RenderConfig&);
   bool loadMetricsIndex(const std::string&, const RenderConfig&, int);
@@ -153,7 +173,7 @@ class ReaderState {
     globalSectionPageMetricsInitialized_ = false;
   }
   void startBackgroundCaching(Core&) {}
-  static void saveAnchorMap(const ContentParser&, const PageCache&);
+  static void saveAnchorMap(const ContentParser&, const PageCache&, const AbortCallback& = nullptr);
 };
 @FUNCTIONS@
 
@@ -231,6 +251,59 @@ int main() {
     check(parsedPages == 6 && SdMan.getWrittenData(completePath) == completeBytes,
           "transient open failures preserve the existing chapter between two new chapters");
     checkPersistedMetrics(type, config, 3, 3, "already-complete sections keep exact persisted counts");
+    SdMan.reset();
+    Parser backupParser;
+    PageCache backupSeed(path);
+    check(backupSeed.create(backupParser, config, 0), "create backup fixture");
+    const std::string backupStorage = backupSeed.storagePath();
+    check(SdMan.rename(backupStorage.c_str(), (path + ".bak").c_str()), "move cache to backup");
+    SdMan.remove(path.c_str());
+    parsedPages = 0;
+    ReaderState backup;
+    backup.startFullBookIndexing(core);
+    finish(backup, core);
+    check(parsedPages == 6 && PageCache::probe(path, config).valid,
+          "a valid backup is not hidden by exclusive creation");
+
+    SdMan.reset();
+    ReaderState cancelled;
+    cancelled.startFullBookIndexing(core);
+    core.events.back = true;
+    cancelled.processIndexingChunk(core);
+    check(cancelled.indexingCancelled_ && !cancelled.indexingInProgress_,
+          "back remains latched when cache creation polls cancellation more than once");
+
+    SdMan.reset();
+    ReaderState stalled;
+    stopsAfterPrefix = true;
+    stalled.startFullBookIndexing(core);
+    stalled.processIndexingChunk(core);
+    stalled.processIndexingChunk(core);
+    stopsAfterPrefix = false;
+    check(stalled.indexingSpine_ == 1 && !stalled.indexingCache_, "indexing skips a stalled replay");
+    PageCache prefix(path);
+    check(prefix.load(config) && prefix.isPartial() && prefix.loadPage(1), "stalled chapter keeps its readable prefix");
+
+    for (bool hasBackup : {false, true}) {
+      SdMan.reset();
+      Parser seedParser;
+      PageCache seed(path);
+      check(seed.create(seedParser, config, 0), "create cache before damaged tail");
+      const auto damaged = SdMan.getWrittenData(path) + std::string(8192, '\0');
+      SdMan.registerFile(path, damaged);
+      if (hasBackup) SdMan.registerFile(path + ".bak", "bad");
+      ReaderState scanning;
+      gMockBufferReadCalls = 0;
+      check(!scanning.isFullyIndexed(core) && gMockBufferReadCalls < 64,
+            "preflight leaves the damaged log for cancellable indexing");
+      scanning.startFullBookIndexing(core);
+      gMockBufferReadCalls = 0;
+      core.events.backAfterReads = 28;
+      scanning.processIndexingChunk(core);
+      check(scanning.indexingCancelled_ && !scanning.indexingInProgress_ && scanning.indexingSpine_ == 0,
+            "back stops recovery before indexing advances");
+      check(gMockBufferReadCalls < 64, "back interrupts the scan of a damaged publication log");
+    }
 
     SdMan.reset();
     Parser partialParser;
@@ -357,10 +430,31 @@ int main() {
     check(PageCache::probe(path, config).valid && !PageCache::probe(path, otherConfig).valid,
           "full indexing replaces an incompatible cache with the current layout");
   }
+  for (ContentType type : {ContentType::Txt, ContentType::Html, ContentType::Markdown}) {
+    SdMan.reset();
+    Core core;
+    core.content.data.type = type;
+    const auto path = contentCachePath(core.content.cacheDir(), config.fontId);
+    Parser parser;
+    PageCache seed(path);
+    check(seed.create(parser, config, 0), "create complete flat document cache");
+    parsedPages = 0;
+    ReaderState cached;
+    cached.startFullBookIndexing(core);
+    cached.processIndexingChunk(core);
+    check(!cached.indexingInProgress_ && !cached.indexingParser_ && parsedPages == 0,
+          "complete flat document skips indexing before parser allocation");
+    ReaderState cancelled;
+    cancelled.startFullBookIndexing(core);
+    core.events.back = true;
+    cancelled.processIndexingChunk(core);
+    check(cancelled.indexingCancelled_ && !cancelled.indexingInProgress_,
+          "back is preserved while probing a complete flat document");
+  }
   {
     SdMan.reset();
     Core core;
-    core.content.data.type = ContentType::PlainText;
+    core.content.data.type = ContentType::Txt;
     ReaderState document;
     document.pageCache_ = std::make_unique<PageCache>("/plain.bin");
     Parser parser;
@@ -387,7 +481,8 @@ def main():
     paths = "\n".join(block(reader, signature) for signature in (
         "inline std::string epubSectionCachePath(", "inline std::string contentCachePath("))
     functions = "\n".join(block(reader, signature) for signature in (
-        "void ReaderState::saveAnchorMap(", "void ReaderState::startFullBookIndexing(",
+        "bool ReaderState::isFullyIndexed(",
+        "static bool anchorMapValid(", "void ReaderState::saveAnchorMap(", "void ReaderState::startFullBookIndexing(",
         "void ReaderState::processIndexingChunk(", "bool ReaderState::saveMetricsIndex(", "void ReaderState::deleteMetricsIndex(",
         "bool ReaderState::loadMetricsIndex(", "void ReaderState::initializeGlobalPageMetrics(",
         "void ReaderState::updateGlobalPageMetrics(", "ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics("))

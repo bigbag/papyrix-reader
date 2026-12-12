@@ -3,6 +3,7 @@
 #include <BackgroundTask.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -182,10 +183,12 @@ class ReaderState : public State {
   static int calcFirstContentSpine(bool hasCover, int textStartIndex, size_t spineCount);
 
   // Anchor-to-page persistence for intra-spine TOC navigation
-  static void saveAnchorMap(const ContentParser& parser, const PageCache& cache);
-  static bool anchorMapCurrent(const std::string& cachePath);
-  static int loadAnchorPage(const std::string& cachePath, const std::string& anchor);
-  static std::vector<std::pair<std::string, uint32_t>> loadAnchorMap(const std::string& cachePath);
+  static void saveAnchorMap(const ContentParser& parser, const PageCache& cache,
+                            const std::function<bool()>& shouldAbort = nullptr);
+  static bool anchorMapCurrent(const PageCache& cache, const std::function<bool()>& shouldAbort = nullptr);
+  static int loadAnchorPage(const std::string& cachePath, const std::string& anchor, const RenderConfig& config);
+  static std::vector<std::pair<std::string, uint32_t>> loadAnchorMap(const std::string& cachePath,
+                                                                     const RenderConfig& config);
 
   // Source state (where reader was opened from)
   StateId sourceState_ = StateId::Home;

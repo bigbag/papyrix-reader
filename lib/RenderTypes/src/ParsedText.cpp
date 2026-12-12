@@ -184,10 +184,17 @@ struct ParsedText::FixedLayoutWorkspace {
   }
 };
 
-void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle) {
-  if (word.empty()) return;
-  const uint32_t sourceIndex = nextSourceIndex_++;
+uint32_t ParsedText::splitSource(const WordInfo& info, const size_t prefixBytes) {
+  if (info.first >= info.source || prefixBytes == 0) return info.first;
+  return info.first + static_cast<uint32_t>(std::min<size_t>(prefixBytes - 1, info.source - info.first - 1));
+}
 
+void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle, uint32_t sourceIndex,
+                         const uint32_t sourceBytes) {
+  if (word.empty()) return;
+  if (sourceIndex == UINT32_MAX) sourceIndex = nextSourceIndex_++;
+  const uint32_t sourceFirst =
+      sourceBytes > 1 && sourceBytes <= sourceIndex ? sourceIndex - sourceBytes + 1 : sourceIndex;
   // Check if word contains any CJK characters
   bool hasCjk = false;
   const unsigned char* check = reinterpret_cast<const unsigned char*>(word.c_str());
@@ -202,20 +209,28 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle)
   if (!hasCjk) {
     // No CJK - keep as single word (Latin, accented Latin, Cyrillic, etc.)
     words.push_back(std::move(word));
-    wordInfos.push_back({fontStyle, sourceIndex});
+    wordInfos.push_back({fontStyle, sourceIndex, sourceFirst});
     return;
   }
 
   // Mixed content: group non-CJK runs together, split CJK individually
   const unsigned char* p = reinterpret_cast<const unsigned char*>(word.c_str());
   std::string nonCjkBuf;
+  uint32_t nextFirst = sourceFirst;
+  const auto* wordStart = reinterpret_cast<const unsigned char*>(word.c_str());
+  const WordInfo original{fontStyle, sourceIndex, sourceFirst};
 
-  while ((cp = utf8NextCodepoint(&p))) {
+  while (*p) {
+    const auto* codepointStart = p;
+    cp = utf8NextCodepoint(&p);
+    if (!cp) break;
     if (isCjkCodepoint(cp)) {
       // CJK character - flush non-CJK buffer first, then add this char alone
       if (!nonCjkBuf.empty()) {
         words.push_back(std::move(nonCjkBuf));
-        wordInfos.push_back({fontStyle, sourceIndex});
+        const uint32_t end = splitSource(original, static_cast<size_t>(codepointStart - wordStart));
+        wordInfos.push_back({fontStyle, end, nextFirst});
+        nextFirst = end < sourceIndex ? end + 1 : end;
         nonCjkBuf.clear();
       }
 
@@ -232,7 +247,9 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle)
         buf += static_cast<char>(0x80 | (cp & 0x3F));
       }
       words.push_back(buf);
-      wordInfos.push_back({fontStyle, sourceIndex});
+      const uint32_t end = *p ? splitSource(original, static_cast<size_t>(p - wordStart)) : sourceIndex;
+      wordInfos.push_back({fontStyle, end, nextFirst});
+      nextFirst = end < sourceIndex ? end + 1 : end;
     } else {
       // Non-CJK character - accumulate into buffer
       if (cp < 0x80) {
@@ -256,7 +273,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle)
   // Flush any remaining non-CJK buffer
   if (!nonCjkBuf.empty()) {
     words.push_back(std::move(nonCjkBuf));
-    wordInfos.push_back({fontStyle, sourceIndex});
+    wordInfos.push_back({fontStyle, sourceIndex, nextFirst});
   }
 }
 
@@ -269,6 +286,7 @@ void ParsedText::rejoinInterruptedWords() {
     if (nextWord != words.end() && hasTrailingSoftHyphen(*wordIt)) {
       wordIt->resize(wordIt->size() - 2);
       *wordIt += *nextWord;
+      infoIt->source = std::next(infoIt)->source;
       if (wordIndex + 1 < pendingWindowWords_) --pendingWindowWords_;
       words.erase(nextWord);
       wordInfos.erase(std::next(infoIt));
@@ -398,6 +416,7 @@ void ParsedText::applyIndentation() {
 
   indentApplied = true;
   std::string& firstWord = words.front();
+  indentBytes_ = indentLevel == 3 ? 6 : 3;
   switch (indentLevel) {
     case 2:  // Normal - em-space (U+2003)
       firstWord.insert(0, "\xe2\x80\x83");
@@ -715,7 +734,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
 
   auto wordIt = words.begin();
   auto infoIt = wordInfos.begin();
-  const uint32_t sourceFirst = infoIt->source;
+  const uint32_t sourceFirst = infoIt->first;
 
   if (isRtl) {
     // RTL: Position words from right to left
@@ -761,6 +780,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     }
   }
 
+  indentBytes_ = 0;
   // Remove consumed elements from lists; sources are non-decreasing, so the
   // last consumed word carries the line's highest source index.
   const uint32_t sourceLast = std::prev(infoIt)->source;
@@ -797,6 +817,7 @@ bool ParsedText::preSplitOversizedWords(const GfxRenderer& renderer, const int f
     }
 
     std::vector<std::string> fragments;
+    std::vector<size_t> fragmentOffsets;
 
     // Word is too wide - try to split at soft hyphen positions
     auto shyPositions = findSoftHyphenPositions(word);
@@ -843,12 +864,14 @@ bool ParsedText::preSplitOversizedWords(const GfxRenderer& renderer, const int f
 
           fragments.push_back(std::move(bestPrefix));
           prevOffset = breaks[bestIdx].byteOffset;
+          fragmentOffsets.push_back(prevOffset);
         }
       }
     } else {
       // Split word at soft hyphen positions
       std::string remaining = word;
       size_t splitIterations = 0;
+      size_t visibleBytes = 0;
       constexpr size_t MAX_SPLIT_ITERATIONS = 100;  // Safety limit
 
       while (splitIterations++ < MAX_SPLIT_ITERATIONS) {
@@ -892,6 +915,8 @@ bool ParsedText::preSplitOversizedWords(const GfxRenderer& renderer, const int f
         // Split at this position
         std::string prefix = getWordPrefix(remaining, localPositions[bestPos]);
         std::string suffix = getWordSuffix(remaining, localPositions[bestPos]);
+        visibleBytes += prefix.size() - 1;
+        fragmentOffsets.push_back(visibleBytes);
 
         fragments.push_back(std::move(prefix));  // Already includes visible hyphen "-"
 
@@ -910,10 +935,18 @@ bool ParsedText::preSplitOversizedWords(const GfxRenderer& renderer, const int f
 
     auto afterWord = std::next(wordIt);
     auto afterInfo = std::next(infoIt);
-    *wordIt = std::move(fragments.front());
-    for (size_t i = 1; i < fragments.size(); ++i) {
-      words.insert(afterWord, std::move(fragments[i]));
-      wordInfos.insert(afterInfo, WordInfo{wordStyle, infoIt->source});
+    const WordInfo original = *infoIt;
+    uint32_t first = original.first;
+    for (size_t i = 0; i < fragments.size(); ++i) {
+      const uint32_t end = i + 1 == fragments.size() ? original.source : splitSource(original, fragmentOffsets[i]);
+      if (i == 0) {
+        *wordIt = std::move(fragments[i]);
+        infoIt->source = end;
+      } else {
+        words.insert(afterWord, std::move(fragments[i]));
+        wordInfos.insert(afterInfo, WordInfo{wordStyle, end, first});
+      }
+      first = end < original.source ? end + 1 : end;
     }
     wordIt = afterWord;
     infoIt = afterInfo;
@@ -945,9 +978,13 @@ ParsedText::SplitResult ParsedText::trySplitWordForLineEnd(const GfxRenderer& re
     std::string suffix = word.substr(breaks[i].byteOffset);
     const int suffixWidth = renderer.getTextWidth(fontId, suffix.c_str(), fontStyle);
 
+    const size_t generated = wordIt == words.begin() ? indentBytes_ : 0;
+    const uint32_t end = splitSource(*infoIt, breaks[i].byteOffset > generated ? breaks[i].byteOffset - generated : 0);
+    const WordInfo suffixInfo{fontStyle, infoIt->source, end < infoIt->source ? end + 1 : end};
+    infoIt->source = end;
     *wordIt = std::move(prefix);
     words.insert(std::next(wordIt), std::move(suffix));
-    wordInfos.insert(std::next(infoIt), WordInfo{fontStyle, infoIt->source});
+    wordInfos.insert(std::next(infoIt), suffixInfo);
     workspace.widths[wordIndex] = static_cast<uint16_t>(prefixWidth);
     if (!workspace.insertWidth(wordIndex + 1, static_cast<uint16_t>(suffixWidth))) {
       return SplitResult::Exhausted;
@@ -981,11 +1018,15 @@ bool ParsedText::trySplitWordForLineEnd(const GfxRenderer& renderer, const int f
       std::string suffix = word.substr(breaks[i].byteOffset);
       const int suffixWidth = renderer.getTextWidth(fontId, suffix.c_str(), fontStyle);
 
-      // Replace current word with prefix, insert suffix after
+      const size_t generated = wordIt == words.begin() ? indentBytes_ : 0;
+      const uint32_t end =
+          splitSource(*infoIt, breaks[i].byteOffset > generated ? breaks[i].byteOffset - generated : 0);
+      const WordInfo suffixInfo{fontStyle, infoIt->source, end < infoIt->source ? end + 1 : end};
+      infoIt->source = end;
       *wordIt = std::move(prefix);
       auto nextWordIt = std::next(wordIt);
       words.insert(nextWordIt, std::move(suffix));
-      wordInfos.insert(std::next(infoIt), WordInfo{fontStyle, infoIt->source});
+      wordInfos.insert(std::next(infoIt), suffixInfo);
 
       // Update widths vector
       wordWidths[wordIndex] = static_cast<uint16_t>(prefixWidth);

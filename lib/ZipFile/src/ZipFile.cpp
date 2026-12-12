@@ -29,7 +29,7 @@ constexpr uint16_t ZIP_METHOD_DEFLATED = 8;
 constexpr uint16_t MAX_ZIP_ENTRIES = 10000;
 constexpr size_t CENTRAL_HEADER_SIZE = 46;
 
-enum class CentralEntryResult { Ok, Skip, Invalid, ReadError };
+enum class CentralEntryResult { Ok, Skip, Invalid, ReadError, Aborted };
 
 uint16_t readLe16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8)); }
 
@@ -39,7 +39,8 @@ uint32_t readLe32(const uint8_t* p) {
 }
 
 CentralEntryResult readCentralEntry(FsFile& file, ZipFile::FileStatSlim& stat, char* itemName, size_t itemNameSize,
-                                    size_t directoryEnd, const char* target = nullptr, bool* longMatch = nullptr) {
+                                    size_t directoryEnd, const char* target = nullptr, bool* longMatch = nullptr,
+                                    const std::function<bool()>* shouldAbort = nullptr) {
   uint8_t header[CENTRAL_HEADER_SIZE];
   const size_t start = file.position();
   if (start > directoryEnd || sizeof(header) > directoryEnd - start) return CentralEntryResult::Invalid;
@@ -59,16 +60,20 @@ CentralEntryResult readCentralEntry(FsFile& file, ZipFile::FileStatSlim& stat, c
   if (position > directoryEnd || variableSize > directoryEnd - position) return CentralEntryResult::Invalid;
   if (nameLen >= itemNameSize) {
     if (target && strlen(target) == nameLen) {
-      bool matches = true;
       size_t consumed = 0;
       while (consumed < nameLen) {
+        if (shouldAbort && *shouldAbort && (*shouldAbort)()) return CentralEntryResult::Aborted;
         const size_t count = std::min(itemNameSize, static_cast<size_t>(nameLen) - consumed);
         if (file.read(itemName, count) != count) return CentralEntryResult::ReadError;
-        if (memcmp(itemName, target + consumed, count) != 0) matches = false;
         consumed += count;
+        if (memcmp(itemName, target + consumed - count, count) != 0) {
+          return file.seekCur(static_cast<size_t>(nameLen) - consumed + extraLen + commentLen)
+                     ? CentralEntryResult::Skip
+                     : CentralEntryResult::ReadError;
+        }
       }
       if (!file.seekCur(static_cast<size_t>(extraLen) + commentLen)) return CentralEntryResult::ReadError;
-      *longMatch = matches;
+      *longMatch = true;
       return CentralEntryResult::Skip;
     }
     return file.seekCur(variableSize) ? CentralEntryResult::Skip : CentralEntryResult::ReadError;
@@ -141,8 +146,12 @@ bool ZipFile::loadAllFileStatSlims() {
   return valid;
 }
 
-bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
+bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat, const std::function<bool()>& shouldAbort) {
   lookupResult = StreamReadResult::Success;
+  if (shouldAbort && shouldAbort()) {
+    lookupResult = StreamReadResult::Aborted;
+    return false;
+  }
   if (!fileStatSlimCache.empty()) {
     const auto it = fileStatSlimCache.find(filename);
     if (it != fileStatSlimCache.end()) {
@@ -154,6 +163,11 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
   const bool wasOpen = isOpen();
   if (!wasOpen && !open()) {
     lookupResult = StreamReadResult::OpenFailed;
+    return false;
+  }
+  if (!wasOpen && shouldAbort && shouldAbort()) {
+    lookupResult = StreamReadResult::Aborted;
+    close();
     return false;
   }
 
@@ -176,9 +190,13 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
   bool longMatch = false;
 
   for (uint16_t i = 0; i < zipDetails.totalEntries; i++) {
+    if (i % 8 == 0 && shouldAbort && shouldAbort()) {
+      lookupResult = StreamReadResult::Aborted;
+      break;
+    }
     FileStatSlim current = {};
     const CentralEntryResult result =
-        readCentralEntry(file, current, itemName, sizeof(itemName), centralDirEnd, filename, &longMatch);
+        readCentralEntry(file, current, itemName, sizeof(itemName), centralDirEnd, filename, &longMatch, &shouldAbort);
     if (result == CentralEntryResult::Skip) {
       if (longMatch) {
         *fileStat = current;
@@ -189,8 +207,9 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
       continue;
     }
     if (result != CentralEntryResult::Ok) {
-      lookupResult =
-          result == CentralEntryResult::ReadError ? StreamReadResult::ReadError : StreamReadResult::InvalidOffset;
+      lookupResult = result == CentralEntryResult::Aborted     ? StreamReadResult::Aborted
+                     : result == CentralEntryResult::ReadError ? StreamReadResult::ReadError
+                                                               : StreamReadResult::InvalidOffset;
       break;
     }
     if (strcmp(itemName, filename) == 0) {
@@ -368,9 +387,9 @@ bool ZipFile::close() {
   return true;
 }
 
-bool ZipFile::getInflatedFileSize(const char* filename, size_t* size) {
+bool ZipFile::getInflatedFileSize(const char* filename, size_t* size, const std::function<bool()>& shouldAbort) {
   FileStatSlim fileStat = {};
-  if (!loadFileStatSlim(filename, &fileStat)) {
+  if (!loadFileStatSlim(filename, &fileStat, shouldAbort)) {
     return false;
   }
 
@@ -438,7 +457,7 @@ int ZipFile::findFirstExisting(const char* const* paths, int pathCount, const st
   int foundIndex = -1;
   int lowestPriority = pathCount;
   for (uint16_t entry = 0; entry < zipDetails.totalEntries; entry++) {
-    if (shouldAbort && shouldAbort()) {
+    if (entry % 8 == 0 && shouldAbort && shouldAbort()) {
       foundIndex = -1;
       break;
     }
@@ -605,7 +624,7 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
   }
 
   FileStatSlim fileStat = {};
-  if (!loadFileStatSlim(filename, &fileStat)) {
+  if (!loadFileStatSlim(filename, &fileStat, shouldAbort)) {
     if (!wasOpen) close();
     return lookupResult;
   }

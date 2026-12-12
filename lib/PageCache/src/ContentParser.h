@@ -70,9 +70,9 @@ class ContentParser {
   }
 
   /**
-   * Bytes consumed from the source by the parser so far. Used to extrapolate
-   * total page count while the cache is still partial. Returns 0 when not
-   * tracked (e.g. EpubChapterParser, where pages are chapter-relative).
+   * Return the source position at the last emitted page.
+   * EPUB counts text bytes and one position per image. It leaves totalBytes() at zero.
+   * Other parsers report file bytes for page-count estimates.
    */
   virtual uint32_t bytesConsumed() const { return 0; }
 

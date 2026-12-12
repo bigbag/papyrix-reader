@@ -23,7 +23,7 @@ constexpr const char* bookPath = "/books/anchors.epub";
 constexpr const char* chapterHref = "OEBPS/chapter.xhtml";
 using Snapshot = std::vector<std::string>;
 
-std::string storedChapter(const std::string& html, const std::string& css = "") {
+std::string storedChapter(const std::string& html, const std::string& css = "", const std::string& image = "") {
   const std::string opf =
       "<package xmlns='http://www.idpf.org/2007/opf'><metadata/><manifest>"
       "<item id='chapter' href='chapter.xhtml' media-type='application/xhtml+xml'/>" +
@@ -37,7 +37,8 @@ std::string storedChapter(const std::string& html, const std::string& css = "") 
        "</rootfiles></container>"},
       {"OEBPS/content.opf", opf}};
   if (!css.empty()) entries.emplace_back("OEBPS/style.css", css);
-  uint32_t offsets[4] = {};
+  if (!image.empty()) entries.emplace_back("OEBPS/pic.jpg", image);
+  uint32_t offsets[5] = {};
   std::string zip;
   auto put16 = [&](uint16_t n) {
     zip.push_back(static_cast<char>(n));
@@ -102,7 +103,7 @@ void appendPage(Snapshot& result, const Page& page) {
   }
 }
 
-void registerImage(const std::string& cachePath) {
+void registerImage(const std::string& cachePath, const std::string& href = "OEBPS/pic.png") {
   constexpr unsigned pixels = 60 * 40;
   std::string bmp(54 + pixels, '\0');
   auto put = [&](size_t offset, unsigned value, unsigned bytes) {
@@ -118,7 +119,7 @@ void registerImage(const std::string& cachePath) {
   put(26, 1, 2);
   put(28, 24, 2);
   put(34, pixels, 4);
-  SdMan.registerFile(cachePath + "/" + std::to_string(std::hash<std::string>{}("OEBPS/pic.png")) + ".bmp", bmp);
+  SdMan.registerFile(cachePath + "/" + std::to_string(std::hash<std::string>{}(href)) + ".bmp", bmp);
 }
 
 class TimedEpubParser : public EpubChapterParser {
@@ -141,6 +142,38 @@ int main() {
   papyrix::hal::Display display;
   GfxRenderer renderer(display);
   const RenderConfig config(1, 1.0f, 0, 0, 0, false, true, 400, 560, 11);
+
+  {
+    SdMan.reset();
+    const RenderConfig small(1, 1.0f, 0, 0, 0, true, true, 400, 64, 11);
+    SdMan.registerFile(bookPath, storedChapter("<html><body><img src='pic.png' alt='例'/>"
+                                              "<img src='next.png'/><img src='last.png'/></body></html>"));
+    auto epub = std::make_shared<Epub>(bookPath, "/image-turn");
+    runner.expectTrue(epub->load(), "Image reflow book loads");
+    const std::string images = epub->getCachePath() + "/images";
+    const auto bmp = [&](const char* href) {
+      return images + "/" + std::to_string(std::hash<std::string>{}(href)) + ".bmp";
+    };
+    SdMan.registerFile(bmp("OEBPS/pic.png"), "incomplete");
+    registerImage(images, "OEBPS/next.png");
+    registerImage(images, "OEBPS/last.png");
+    const std::string path = epub->getCachePath() + "/turn.bin";
+    EpubChapterParser parser(epub, 0, renderer, small, images);
+    PageCache original(path);
+    runner.expectTrue(original.create(parser, small, 1) && original.isPartial(),
+                      "Cache a mixed-script placeholder before the next image");
+    parser.reset();
+    registerImage(images);
+    PageCache resumed(path);
+    PageCache::PageTurn turn;
+    runner.expectTrue(resumed.load(small) && resumed.create(parser, small, 4, 0, nullptr, false, &turn),
+                      "Rebuild after the first image recovers");
+    const auto page = resumed.loadPage(turn.resolve(resumed, 1));
+    runner.expectTrue(page && page->elements.size() == 1 && page->hasImages() &&
+                          static_cast<const PageImage&>(*page->elements.front()).getImageBlock().getCachedBmpPath() ==
+                              bmp("OEBPS/next.png"),
+                      "The turn after a fragmented placeholder shows the next unread image");
+  }
 
   for (char quote : {'\'', '"'}) {
     SdMan.reset();
@@ -403,6 +436,88 @@ int main() {
     for (uint32_t page = 0; page < reopened.pageCount(); ++page) appendPage(restored, *reopened.loadPage(page));
     runner.expectTrue(restored == reference, "Retry keeps every source page and its styling");
     runner.expectTrue(parser.getAnchorMap() == referenceAnchors, "Retry recovers every source anchor");
+  }
+
+  {
+    SdMan.reset();
+    std::string html = "<html><body><p>";
+    for (unsigned i = 0; i < 3000; ++i) html += "word ";
+    html += "</p><img src='pic.jpg'/><p>after</p></body></html>";
+    SdMan.registerFile(bookPath, storedChapter(html, "", std::string(16384, 'x')));
+    auto epub = std::make_shared<Epub>(bookPath, "/image-abort");
+    runner.expectTrue(epub->load(), "Image cancellation book loads");
+    const std::string images = epub->getCachePath() + "/images";
+    EpubChapterParser parser(epub, 0, renderer, config, images);
+    unsigned pages = 0;
+    runner.expectTrue(parser.parsePages([&](auto) { ++pages; }, 1), "Chapter suspends before its image");
+    runner.expectTrue(parser.canResume(), "Image chapter can resume");
+    bool extracting = false;
+    bool cancelled = false;
+    unsigned pagesAtExtraction = 0;
+    size_t readsAtOpen = 0;
+    SdMan.setReadObserver([&](const char* path) {
+      if (std::string(path) == bookPath) {
+        extracting = true;
+        pagesAtExtraction = pages;
+        readsAtOpen = gMockBufferReadCalls;
+      }
+      if (std::string(path).find("/.tmp_") != std::string::npos) extracting = false;
+    });
+    const bool result = parser.parsePages([&](auto) { ++pages; }, 0, [&] {
+      if (!extracting || cancelled) return false;
+      cancelled = true;
+      return true;
+    });
+    SdMan.setReadObserver({});
+    runner.expectTrue(cancelled, "Resumed image extraction receives cancellation");
+    runner.expectFalse(result, "Cancelled extraction fails the batch");
+    runner.expectEq(pagesAtExtraction, pages, "Cancelled extraction publishes no page");
+    runner.expectTrue(gMockBufferReadCalls - readsAtOpen < 16,
+                      "Cancelled image extraction stops before reading the full payload");
+  }
+
+  {
+    SdMan.reset();
+    SdMan.registerFile(bookPath, storedChapter("<html><body><p>Retry after cancellation.</p></body></html>"));
+    auto epub = std::make_shared<Epub>(bookPath, "/stateful-abort");
+    runner.expectTrue(epub->load(), "Stateful cancellation book loads");
+    EpubChapterParser parser(epub, 0, renderer, config, "");
+    AbortCallback abort = [first = true]() mutable {
+      if (!first) return false;
+      first = false;
+      return true;
+    };
+    unsigned pages = 0;
+    runner.expectFalse(parser.parsePages([&](auto) { ++pages; }, 0, abort), "One-shot cancellation stops first batch");
+    runner.expectEq(0u, pages, "Cancelled batch emits no pages");
+    runner.expectTrue(parser.parsePages([&](auto) { ++pages; }, 0, abort), "Retry reuses the stateful callback");
+    runner.expectTrue(pages > 0, "Retry emits the chapter");
+  }
+
+  {
+    SdMan.reset();
+    SdMan.registerFile(bookPath, storedChapter("<html><body><p>Cancelled chapter.</p></body></html>"));
+    auto epub = std::make_shared<Epub>(bookPath, "/size-abort");
+    runner.expectTrue(epub->load(), "Size cancellation book loads");
+    runner.expectTrue(epub->prepareCssStyles(config.sourceFingerprint), "Size cancellation styles prepared");
+    EpubChapterParser parser(epub, 0, renderer, config, "");
+    bool opened = false;
+    size_t readsAtOpen = 0;
+    SdMan.setReadObserver([&](const char* path) {
+      if (std::string(path) == bookPath) {
+        opened = true;
+        readsAtOpen = gMockBufferReadCalls;
+      }
+    });
+    unsigned pages = 0;
+    const bool result = parser.parsePages([&](auto) { ++pages; }, 0, [&] { return opened; });
+    SdMan.setReadObserver({});
+    runner.expectTrue(opened, "Chapter size lookup opens archive");
+    runner.expectFalse(result, "Chapter size lookup cancellation fails the batch");
+    runner.expectEq(0u, pages, "Cancelled chapter size lookup emits no pages");
+    runner.expectTrue(gMockBufferReadCalls - readsAtOpen <= 1, "Cancellation stops before central entry reads");
+    runner.expectFalse(SdMan.exists((epub->getCachePath() + "/.tmp_0.html").c_str()),
+                       "Cancelled size lookup does not extract chapter");
   }
 
   {

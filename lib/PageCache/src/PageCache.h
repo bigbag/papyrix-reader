@@ -36,6 +36,7 @@ class PageCache {
   bool isPartial_ = false;
   RenderConfig config_;
   uint32_t lutOffset_ = 0;  // Cached LUT offset for extend operations
+  uint32_t previousLutOffset_ = 0;
   // Last sample of parser progress, used to extrapolate the total page count
   // while the cache is partial (see estimatedTotalPages()). Persisted in the
   // cache header so cold-loaded partial caches can show an estimate without
@@ -48,8 +49,13 @@ class PageCache {
   bool writeMutableHeader(uint32_t pageCount, bool isPartial, uint32_t lutOffset, uint32_t bytesConsumed,
                           uint32_t totalBytes, bool imageRetryRequired, bool allowInjectedFailure = true);
   bool writeLut(const uint32_t* lut, size_t count, bool imageRetryRequired);
+  struct Reflow {
+    uint32_t boundary = 0;
+    uint32_t nextPage = 0;
+  };
   bool createInternal(ContentParser& parser, const RenderConfig& config, uint32_t maxPages, uint32_t skipPages,
-                      const AbortCallback& shouldAbort, bool requireCompleteParse);
+                      const AbortCallback& shouldAbort, bool requireCompleteParse, bool* replayChanged = nullptr,
+                      Reflow* reflow = nullptr);
 
  public:
   explicit PageCache(std::string cachePath);
@@ -60,13 +66,22 @@ class PageCache {
    * @param config Render config to validate against
    * @return true if valid cache exists and was loaded
    */
-  bool load(const RenderConfig& config);
+  bool load(const RenderConfig& config, const AbortCallback& shouldAbort = nullptr);
 
   /**
    * Load cache header without config validation (for dump/debug tools).
    * @return true if valid cache exists and header was read
    */
   bool loadRaw();
+
+  struct PageTurn {
+    uint32_t generation = 0;
+    int page = -1;
+
+    int resolve(const PageCache& cache, int requested) const {
+      return page >= 0 && cache.hasGeneration_ && generation == cache.generation_ ? page : requested;
+    }
+  };
 
   /**
    * Create cache by parsing content.
@@ -75,10 +90,13 @@ class PageCache {
    * @param maxPages Maximum pages to cache (0 = unlimited)
    * @param skipPages Skip serializing first N pages (for extend)
    * @param shouldAbort Optional callback to check for cancellation
+   * @param requireImageRecovery Keep the committed layout if an image still needs a retry.
+   * @param turn Resolve the page after the caller selects the committed generation.
    * @return true on success
    */
   bool create(ContentParser& parser, const RenderConfig& config, uint32_t maxPages = DEFAULT_CACHE_CHUNK,
-              uint32_t skipPages = 0, const AbortCallback& shouldAbort = nullptr);
+              uint32_t skipPages = 0, const AbortCallback& shouldAbort = nullptr, bool requireImageRecovery = false,
+              PageTurn* turn = nullptr);
 
   /**
    * Extend cache with more pages.
@@ -86,10 +104,12 @@ class PageCache {
    * @param parser Content parser (will be reset)
    * @param additionalPages Number of additional pages to cache
    * @param shouldAbort Optional callback to check for cancellation
+   * @param required Allow a new layout when the requested page is not cached.
+   * @param turn Resolve the page after the caller selects the committed generation.
    * @return true on success
    */
   bool extend(ContentParser& parser, uint16_t additionalPages = DEFAULT_CACHE_CHUNK,
-              const AbortCallback& shouldAbort = nullptr);
+              const AbortCallback& shouldAbort = nullptr, bool required = true, PageTurn* turn = nullptr);
 
   /**
    * Load a specific page from cache.
@@ -109,11 +129,13 @@ class PageCache {
     bool partial = false;
     uint32_t pageCount = 0;
   };
-  static ProbeResult probe(const std::string& cachePath, const RenderConfig& config);
+  static ProbeResult probe(const std::string& cachePath, const RenderConfig& config,
+                           const AbortCallback& shouldAbort = nullptr);
 
   // Accessors
   uint32_t pageCount() const { return pageCount_; }
   uint32_t lutOffset() const { return lutOffset_; }
+  uint32_t previousLutOffset() const { return previousLutOffset_; }
   bool isPartial() const { return isPartial_; }
   bool requiresImageRebuild() const { return imageRetryRequired_; }
   bool needsExtension(uint32_t currentPage) const {

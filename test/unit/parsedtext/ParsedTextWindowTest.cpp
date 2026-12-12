@@ -108,6 +108,45 @@ static std::vector<std::string> expectedWords(int wordCount) {
 int main() {
   TestUtils::TestRunner runner("ParsedText Windowed Layout (Issue #137)");
   GfxRenderer renderer;
+  for (bool arenaLayout : {false, true}) {
+    for (const auto& [word, width] : std::vector<std::pair<std::string, uint16_t>>{
+             {"漢字漢字漢字漢字", 18}, {"ab\xC2\xAD" "cd\xC2\xAD" "ef\xC2\xAD" "gh", 18},
+             {"abcdefghijklmnopqrstuvwxyz", 60}, {"é漢字漢字漢字", 18}}) {
+      ParsedText parsed(TextBlock::LEFT_ALIGN, 0, true);
+      const uint32_t sourceBytes = static_cast<uint32_t>(word.size() + (word[0] == '\xC3' ? 1 : 0));
+      parsed.addWord(word, EpdFontFamily::REGULAR, sourceBytes, sourceBytes);
+      uint8_t memory[4096] = {};
+      BuildArena arena(memory, sizeof(memory));
+      std::vector<uint32_t> ends;
+      parsed.layoutAndExtractLines(renderer, kFontId, width,
+                                   [&](std::shared_ptr<TextBlock> line) { ends.push_back(line->sourceLast()); }, true,
+                                   nullptr, arenaLayout ? &arena : nullptr);
+      runner.expectTrue(ends.size() > 1, "split source creates multiple lines");
+      for (size_t i = 1; i < ends.size(); ++i) {
+        runner.expectTrue(ends[i] > ends[i - 1], "split source progress advances on each line");
+      }
+      runner.expectTrue(!ends.empty() && ends.back() == sourceBytes, "split source reaches original byte end");
+    }
+  }
+  for (bool arenaLayout : {false, true}) {
+    ParsedText parsed(TextBlock::LEFT_ALIGN, 0, true);
+    parsed.addWord("xx", EpdFontFamily::REGULAR, 2, 2);
+    parsed.addWord("abcdefghijklmnopqrstuvwxyz", EpdFontFamily::REGULAR, 28, 26);
+    uint8_t memory[4096] = {};
+    BuildArena arena(memory, sizeof(memory));
+    std::vector<uint32_t> ends;
+    parsed.layoutAndExtractLines(renderer, kFontId, 160,
+                                 [&](std::shared_ptr<TextBlock> line) { ends.push_back(line->sourceLast()); }, true,
+                                 nullptr, arenaLayout ? &arena : nullptr);
+    runner.expectTrue(ends == std::vector<uint32_t>({20, 28}), "inserted line-end hyphen consumes no source bytes");
+  }
+  {
+    ParsedText atomic(TextBlock::LEFT_ALIGN, 0, false);
+    atomic.addWord("漢字漢字漢字", EpdFontFamily::REGULAR, 1, 1);
+    atomic.layoutAndExtractLines(renderer, kFontId, 18, [&](std::shared_ptr<TextBlock> line) {
+      runner.expectEq<uint32_t>(1, line->sourceLast(), "placeholder fragments retain atomic source position");
+    });
+  }
 
   // --- Peak transient bounded for a block far larger than the cap ---
   // Hyphenation stays enabled so preprocessing and layout exercise their full

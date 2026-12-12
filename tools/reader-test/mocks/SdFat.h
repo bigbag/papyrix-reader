@@ -1,5 +1,11 @@
 #pragma once
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -61,7 +67,7 @@ class FsFile : public Print {
 
     fp_ = fopen(path, fmode);
     if (!fp_ && (mode & O_CREAT) && !(mode & O_EXCL)) {
-      fp_ = fopen(path, "w+b");
+      fp_ = fopen(path, "w+bx");
     }
     if (!fp_) return false;
 
@@ -122,6 +128,16 @@ class FsFile : public Print {
   }
 
   bool seekSet(size_t pos) { return seek(pos); }
+  bool truncate(size_t length) {
+    if (!fp_ || fflush(fp_) != 0 || !seek(length)) return false;
+#ifdef _WIN32
+    if (_chsize_s(_fileno(fp_), length) != 0) return false;
+#else
+    if (ftruncate(fileno(fp_), length) != 0) return false;
+#endif
+    fileSize_ = length;
+    return true;
+  }
 
   bool seekEnd() {
     if (!fp_) return false;

@@ -315,8 +315,16 @@ int main() {
     MockPrint output;
     uint8_t bytes[33024] = {};
     BuildArena arena(bytes, sizeof(bytes));
-    const auto result = zip.readFileToStreamDetailed("chapter.xhtml", output, 8, nullptr, [] { return true; }, &arena);
+    size_t usedOnAbort = 0;
+    const auto result = zip.readFileToStreamDetailed("chapter.xhtml", output, 8, nullptr, [&] {
+      if (output.data().empty()) return false;
+      usedOnAbort = arena.used();
+      return true;
+    }, &arena);
     runner.expectTrue(result == StreamReadResult::Aborted, "deflated extraction aborts");
+    runner.expectTrue(!output.data().empty(), "deflated abort occurs after output starts");
+    runner.expectTrue(usedOnAbort > 0, "deflated abort uses arena");
+    runner.expectEq<uint32_t>(0, arena.fallbackCount(), "deflated abort avoids fallback");
     runner.expectEq<size_t>(0, arena.used(), "deflated abort releases arena");
   }
 
@@ -512,6 +520,97 @@ int main() {
                       "missing long entry is reported after a complete search");
   }
 
+  {
+    SdMan.reset();
+    std::vector<std::pair<std::string, uint32_t>> entries(40, {"other.xhtml", 0});
+    SdMan.setFileData("/lookup-abort.zip", createZipWithNamedEntries(entries));
+    ZipFile zip("/lookup-abort.zip");
+    MockPrint output;
+    int checks = 0;
+    const auto result = zip.readFileToStreamDetailed("missing.xhtml", output, 64, nullptr,
+                                                     [&checks]() { return ++checks >= 3; });
+    runner.expectTrue(result == StreamReadResult::Aborted, "central directory lookup observes cancellation");
+    runner.expectTrue(output.data().empty(), "cancelled lookup writes no output");
+    runner.expectFalse(zip.isOpen(), "cancelled lookup closes archive");
+  }
+
+  {
+    SdMan.reset();
+    std::vector<std::pair<std::string, uint32_t>> entries(80, {"other.xhtml", 0});
+    entries.emplace_back("chapter.xhtml", 123);
+    SdMan.setFileData("/lookup-polling.zip", createZipWithNamedEntries(entries));
+    ZipFile zip("/lookup-polling.zip");
+    size_t size = 0;
+    int checks = 0;
+    runner.expectTrue(zip.getInflatedFileSize("chapter.xhtml", &size, [&] { ++checks; return false; }),
+                      "size lookup finds an entry after a long scan");
+    runner.expectEq<size_t>(123, size, "size lookup returns the correct size after a long scan");
+    runner.expectTrue(checks >= 5 && checks <= 15, "size lookup polls periodically rather than on every entry");
+    const char* paths[] = {"chapter.xhtml"};
+    checks = 0;
+    runner.expectEq<int>(0, zip.findFirstExisting(paths, 1, [&] { ++checks; return false; }),
+                         "cover lookup finds an entry after a long scan");
+    runner.expectTrue(checks >= 5 && checks <= 15, "cover lookup polls periodically rather than on every entry");
+  }
+
+  {
+    SdMan.reset();
+    const std::string name(4096, 'a');
+    SdMan.setFileData("/long-lookup-abort.zip", createStoredZip(name, "content"));
+    ZipFile zip("/long-lookup-abort.zip");
+    MockPrint output;
+    int checks = 0;
+    const auto result = zip.readFileToStreamDetailed(name.c_str(), output, 64, nullptr,
+                                                     [&checks]() { return ++checks >= 4; });
+    runner.expectTrue(result == StreamReadResult::Aborted, "long filename comparison observes cancellation");
+    runner.expectTrue(output.data().empty(), "cancelled long filename lookup writes no output");
+  }
+
+  {
+    SdMan.reset();
+    const std::string name(4096, 'a');
+    SdMan.setFileData("/long-lookup-read.zip", createStoredZip(name, "content"));
+    SdMan.setFailBufferReadAfter(2);
+    ZipFile zip("/long-lookup-read.zip");
+    MockPrint output;
+    runner.expectTrue(zip.readFileToStreamDetailed(name.c_str(), output, 64, nullptr, [] { return false; }) ==
+                          StreamReadResult::ReadError,
+                      "long filename read failure is not cancellation");
+    SdMan.setFailBufferReadAfter(SIZE_MAX);
+    runner.expectTrue(zip.readFileToStreamDetailed(name.c_str(), output, 64) == StreamReadResult::Success,
+                      "long filename lookup recovers after read failure");
+  }
+
+  {
+    SdMan.reset();
+    const std::string name(4096, 'a');
+    std::string missing = name;
+    missing[0] = 'b';
+    SdMan.setFileData("/long-mismatch.zip", createStoredZip(name, "content"));
+    SdMan.setFailBufferReadAfter(3);
+    ZipFile zip("/long-mismatch.zip");
+    MockPrint output;
+    runner.expectTrue(zip.readFileToStreamDetailed(missing.c_str(), output, 64) == StreamReadResult::NotFound,
+                      "long filename mismatch skips the remaining name");
+  }
+
+  {
+    SdMan.reset();
+    const std::string name(4096, 'a');
+    std::string missing = name;
+    missing[0] = 'b';
+    SdMan.setFileData("/long-mismatch-seek.zip", createStoredZip(name, "content"));
+    SdMan.setFailSeekAfter(2);
+    ZipFile zip("/long-mismatch-seek.zip");
+    MockPrint output;
+    runner.expectTrue(zip.readFileToStreamDetailed(missing.c_str(), output, 64, nullptr, [] { return false; }) ==
+                          StreamReadResult::ReadError,
+                      "long filename mismatch seek failure is retryable");
+    SdMan.setFailSeekAfter(SIZE_MAX);
+    runner.expectTrue(zip.readFileToStreamDetailed(missing.c_str(), output, 64) == StreamReadResult::NotFound,
+                      "long filename mismatch search recovers after seek failure");
+  }
+
   // ========================================================================
   // getInflatedFileSize - Error Cases
   // ========================================================================
@@ -523,6 +622,22 @@ int main() {
     ZipFile zip("/test.zip");
     size_t size = 0;
     runner.expectFalse(zip.getInflatedFileSize("nonexistent.txt", &size), "GetSizeNonExistent_ReturnsFalse");
+  }
+
+  {
+    SdMan.reset();
+    std::vector<std::pair<std::string, uint32_t>> entries(40, {"other.xhtml", 0});
+    entries.emplace_back("chapter.xhtml", 123);
+    SdMan.setFileData("/size-abort.zip", createZipWithNamedEntries(entries));
+    ZipFile zip("/size-abort.zip");
+    size_t size = 999;
+    int checks = 0;
+    runner.expectFalse(zip.getInflatedFileSize("chapter.xhtml", &size, [&checks] { return ++checks >= 4; }),
+                       "size lookup observes cancellation during directory scan");
+    runner.expectEq<size_t>(999, size, "cancelled size lookup leaves output unchanged");
+    runner.expectFalse(zip.isOpen(), "cancelled size lookup closes archive");
+    runner.expectTrue(zip.getInflatedFileSize("chapter.xhtml", &size), "size lookup succeeds after cancellation");
+    runner.expectEq<size_t>(123, size, "size lookup retry returns size");
   }
 
   // ========================================================================
@@ -695,8 +810,8 @@ int main() {
   // findFirstExisting observes cancellation while scanning the central directory.
   {
     SdMan.reset();
-    const std::vector<std::pair<std::string, uint32_t>> entries = {
-        {"chapter1.xhtml", 100}, {"chapter2.xhtml", 200}, {"cover.jpg", 300}};
+    std::vector<std::pair<std::string, uint32_t>> entries(40, {"chapter.xhtml", 100});
+    entries.emplace_back("cover.jpg", 300);
     SdMan.setFileData("/covers.zip", createZipWithNamedEntries(entries));
     std::string path = "/covers.zip";
     ZipFile zip(path);

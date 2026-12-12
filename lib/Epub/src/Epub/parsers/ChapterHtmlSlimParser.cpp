@@ -112,6 +112,14 @@ bool matches(const char* tag_name, const char* possible_tags[], const int possib
   return false;
 }
 
+// Count input bytes before normalization. Each image takes one position, even if it has no visible pixels.
+void ChapterHtmlSlimParser::addWord(std::string word, EpdFontFamily::Style style, uint32_t sourceBytes) {
+  const uint32_t sourceFirst = sourceEnd_ + 1;
+  sourceEnd_ += sourceBytes;
+  noteAnchorWord(sourceFirst);
+  currentTextBlock->addWord(std::move(word), style, sourceEnd_, sourceBytes);
+}
+
 void ChapterHtmlSlimParser::flushPartWordBuffer() {
   if (!currentTextBlock || partWordBufferIndex == 0) {
     partWordBufferIndex = 0;
@@ -131,9 +139,9 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
   }
 
   partWordBuffer[partWordBufferIndex] = '\0';
+  const uint32_t sourceBytes = partWordBufferIndex;
   partWordBufferIndex = utf8NormalizeNfc(partWordBuffer, partWordBufferIndex);
-  noteAnchorWord(currentTextBlock->sourceWordCount());
-  currentTextBlock->addWord(partWordBuffer, fontStyle);
+  addWord(partWordBuffer, fontStyle, sourceBytes);
   partWordBufferIndex = 0;
 }
 
@@ -253,13 +261,13 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     // Try to cache and display the image if we have image support configured
     if (!srcAttr.empty() && self->readItemFn && !self->imageCachePath.empty()) {
       // Check abort before and after image caching (conversion can take 10+ seconds for large JPEGs)
-      if (self->externalAbortCallback_ && self->externalAbortCallback_()) {
+      if (self->checkExternalAbort()) {
         self->deferAnchor(idAttr);
         self->depth += 1;
         return;
       }
       std::string cachedPath = self->cacheImage(srcAttr);
-      if (self->externalAbortCallback_ && self->externalAbortCallback_()) {
+      if (self->checkExternalAbort()) {
         self->deferAnchor(idAttr);
         self->depth += 1;
         return;
@@ -273,6 +281,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
           if (headerResult == BmpReaderError::Ok && bitmap.hasCompletePixelData()) {
             // Skip tiny decorative images (e.g. 1px-tall line separators) - invisible on e-paper
             if (bitmap.getWidth() < 20 || bitmap.getHeight() < 20) {
+              ++self->sourceEnd_;
               bmpFile.close();
               self->deferAnchor(idAttr);
               self->depth += 1;
@@ -317,18 +326,11 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     // id defers after the drain above so the placeholder word adopts it.
     self->startNewTextBlock(TextBlock::CENTER_ALIGN);
     self->deferAnchor(idAttr);
+    std::string placeholder = altText.empty() ? "[Image]" : "[Image: " + altText + "]";
     if (self->currentTextBlock && !self->pendingNewTextBlock_) {
-      self->noteAnchorWord(self->currentTextBlock->sourceWordCount());
-      if (!altText.empty()) {
-        std::string placeholder = "[Image: " + altText + "]";
-        self->currentTextBlock->addWord(placeholder.c_str(), EpdFontFamily::ITALIC);
-      } else {
-        self->currentTextBlock->addWord("[Image]", EpdFontFamily::ITALIC);
-      }
-    } else if (!altText.empty()) {
-      self->pendingPlaceholder_ = "[Image: " + altText + "]";
+      self->addWord(std::move(placeholder), EpdFontFamily::ITALIC);
     } else {
-      self->pendingPlaceholder_ = "[Image]";
+      self->pendingPlaceholder_ = std::move(placeholder);
     }
 
     self->depth += 1;
@@ -354,8 +356,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     self->deferAnchor(std::move(idAttr));
     self->startNewTextBlock(TextBlock::CENTER_ALIGN);
     if (self->currentTextBlock && !self->pendingNewTextBlock_) {
-      self->noteAnchorWord(self->currentTextBlock->sourceWordCount());
-      self->currentTextBlock->addWord("[Table omitted]", EpdFontFamily::ITALIC);
+      self->addWord("[Table omitted]", EpdFontFamily::ITALIC);
     } else {
       self->pendingPlaceholder_ = "[Table omitted]";
     }
@@ -554,8 +555,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
           strcpy(marker, "\xe2\x80\xa2");  // U+2022 BULLET
         }
         if (self->currentTextBlock && !self->pendingNewTextBlock_) {
-          self->noteAnchorWord(self->currentTextBlock->sourceWordCount());
-          self->currentTextBlock->addWord(marker, EpdFontFamily::REGULAR);
+          self->addWord(marker, EpdFontFamily::REGULAR);
         } else {
           memcpy(self->pendingListMarker_, marker, sizeof(self->pendingListMarker_));
         }
@@ -764,12 +764,13 @@ void XMLCALL ChapterHtmlSlimParser::defaultHandler(void* userData, const XML_Cha
   // comments, and processing instructions which must not become visible text.
 }
 
-bool ChapterHtmlSlimParser::shouldAbort() const {
-  // Check external abort callback first (cooperative cancellation)
-  if (externalAbortCallback_ && externalAbortCallback_()) {
-    LOG_DBG(TAG, "External abort requested");
-    return true;
-  }
+bool ChapterHtmlSlimParser::checkExternalAbort() {
+  if (!aborted_ && externalAbortCallback_ && externalAbortCallback_()) aborted_ = true;
+  return aborted_;
+}
+
+bool ChapterHtmlSlimParser::shouldAbort() {
+  if (checkExternalAbort()) return true;
 
   // Check timeout
   if (millis() - parseStartTime_ > MAX_PARSE_TIME_MS) {
@@ -811,6 +812,8 @@ void ChapterHtmlSlimParser::cleanupParser() {
 
 bool ChapterHtmlSlimParser::initParser() {
   parseStartTime_ = millis();
+  sourceEnd_ = 0;
+  placedSourceEnd_ = 0;
   pendingEmergencySplit_ = false;
   pendingNewTextBlock_ = false;
   pendingSpacing_ = 0;
@@ -917,6 +920,10 @@ bool ChapterHtmlSlimParser::parseLoop() {
     done = file_.available() == 0;
 
     const auto status = XML_ParseBuffer(xmlParser_, static_cast<int>(len), done);
+    if (aborted_) {
+      cleanupParser();
+      return true;
+    }
     if (status == XML_STATUS_ERROR) {
       LOG_ERR(TAG, "Parse error at line %lu: %s", XML_GetCurrentLineNumber(xmlParser_),
               XML_ErrorString(XML_GetErrorCode(xmlParser_)));
@@ -969,8 +976,10 @@ bool ChapterHtmlSlimParser::parseLoop() {
     }
     // Anchors with no content bind to the final page; none exists yet only
     // when nothing was placed, then the last completed page is the closest.
-    resolvePendingAnchors(currentPage ? pagesCreated_ : (pagesCreated_ > 0 ? pagesCreated_ - 1 : 0), false);
-    if (currentPage) {
+    resolvePendingAnchors(
+        currentPage && !currentPage->elements.empty() ? pagesCreated_ : (pagesCreated_ > 0 ? pagesCreated_ - 1 : 0),
+        false);
+    if (currentPage && !currentPage->elements.empty() && !checkExternalAbort()) {
       completePageFn(std::move(currentPage));
     }
     currentPage.reset();
@@ -992,8 +1001,7 @@ bool ChapterHtmlSlimParser::resumeParsing() {
   if (!suspended_ || !xmlParser_) {
     return false;
   }
-  if (externalAbortCallback_ && externalAbortCallback_()) {
-    aborted_ = true;
+  if (checkExternalAbort()) {
     cleanupParser();
     return true;
   }
@@ -1026,8 +1034,10 @@ bool ChapterHtmlSlimParser::resumeParsing() {
       }
     }
 
-    resolvePendingAnchors(currentPage ? pagesCreated_ : (pagesCreated_ > 0 ? pagesCreated_ - 1 : 0), false);
-    if (currentPage) {
+    resolvePendingAnchors(
+        currentPage && !currentPage->elements.empty() ? pagesCreated_ : (pagesCreated_ > 0 ? pagesCreated_ - 1 : 0),
+        false);
+    if (currentPage && !currentPage->elements.empty() && !checkExternalAbort()) {
       completePageFn(std::move(currentPage));
     }
     cleanupParser();
@@ -1095,18 +1105,20 @@ bool ChapterHtmlSlimParser::resumeParsing() {
     currentTextBlock.reset(
         new ParsedText(pendingBlockStyle_, config.indentLevel, config.hyphenation, true, pendingRtl_));
     if (pendingListMarker_[0] != '\0') {
-      noteAnchorWord(currentTextBlock->sourceWordCount());
-      currentTextBlock->addWord(pendingListMarker_, EpdFontFamily::REGULAR);
+      addWord(pendingListMarker_, EpdFontFamily::REGULAR);
       pendingListMarker_[0] = '\0';
     }
     if (!pendingPlaceholder_.empty()) {
-      noteAnchorWord(currentTextBlock->sourceWordCount());
-      currentTextBlock->addWord(pendingPlaceholder_.c_str(), EpdFontFamily::ITALIC);
-      std::string{}.swap(pendingPlaceholder_);
+      addWord(std::move(pendingPlaceholder_), EpdFontFamily::ITALIC);
+      pendingPlaceholder_.clear();
     }
   }
 
   const auto status = XML_ResumeParser(xmlParser_);
+  if (aborted_) {
+    cleanupParser();
+    return true;
+  }
   if (status == XML_STATUS_ERROR) {
     LOG_ERR(TAG, "Resume error: %s", XML_ErrorString(XML_GetErrorCode(xmlParser_)));
     cleanupParser();
@@ -1137,8 +1149,10 @@ bool ChapterHtmlSlimParser::resumeParsing() {
         file_.close();
         return true;
       }
-      resolvePendingAnchors(currentPage ? pagesCreated_ : (pagesCreated_ > 0 ? pagesCreated_ - 1 : 0), false);
-      if (currentPage) {
+      resolvePendingAnchors(
+          currentPage && !currentPage->elements.empty() ? pagesCreated_ : (pagesCreated_ > 0 ? pagesCreated_ - 1 : 0),
+          false);
+      if (currentPage && !currentPage->elements.empty() && !checkExternalAbort()) {
         completePageFn(std::move(currentPage));
       }
       currentPage.reset();
@@ -1174,9 +1188,9 @@ void ChapterHtmlSlimParser::noteAnchorWord(const uint32_t sourceIndex) {
   }
 }
 
-// A placed line binds the ids whose source word occurs in it. Split pieces
-// share the source index, so a hyphenated target binds where it starts.
+// A placed line binds the ids whose source word starts in it.
 void ChapterHtmlSlimParser::bindAnchorsInLine(const TextBlock& line, const uint32_t page) {
+  currentPage->sourceEnd = placedSourceEnd_ = line.sourceLast();
   for (auto& pending : pendingAnchors_) {
     if (pending.page == kPageUnset && pending.sourceIndex != kNoSource && pending.sourceIndex >= line.sourceFirst() &&
         pending.sourceIndex <= line.sourceLast()) {
@@ -1208,21 +1222,27 @@ void ChapterHtmlSlimParser::flushResolvedAnchors() {
 }
 
 void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line) {
-  if (stopRequested_) return;
+  if (stopRequested_ || checkExternalAbort()) return;
 
   if (!currentPage) {
     currentPage.reset(new Page());
+    currentPage->sourceEnd = placedSourceEnd_;
     currentPageNextY = 0;
   }
 
   const int lineHeight = renderer.getEffectiveLineHeight(config.fontId) * config.lineCompression;
 
-  if (currentPageNextY + lineHeight > config.viewportHeight) {
+  if (currentPageNextY + lineHeight > config.viewportHeight && currentPage->elements.empty()) {
+    currentPageNextY = 0;
+  }
+  if (currentPageNextY + lineHeight > config.viewportHeight && !currentPage->elements.empty()) {
     ++pagesCreated_;
     if (!completePageFn(std::move(currentPage))) {
+      if (checkExternalAbort()) return;
       // Preserve this line for the next batch — it's already been
       // extracted from the text block and would be lost otherwise
       currentPage.reset(new Page());
+      currentPage->sourceEnd = placedSourceEnd_;
       currentPageNextY = 0;
       currentPage->elements.push_back(std::make_shared<PageLine>(line, currentLeftInset_, currentPageNextY));
       currentPageNextY += lineHeight;
@@ -1236,6 +1256,7 @@ void ChapterHtmlSlimParser::addLineToPage(std::shared_ptr<TextBlock> line) {
     }
     parseStartTime_ = millis();
     currentPage.reset(new Page());
+    currentPage->sourceEnd = placedSourceEnd_;
     currentPageNextY = 0;
   }
 
@@ -1286,6 +1307,7 @@ void ChapterHtmlSlimParser::makePages() {
 
   if (!currentPage) {
     currentPage.reset(new Page());
+    currentPage->sourceEnd = placedSourceEnd_;
     currentPageNextY = 0;
   }
 
@@ -1364,26 +1386,36 @@ enum class ImageMarkerState { Legacy, Permanent, ReadError };
 ImageMarkerState readImageMarker(const std::string& path) {
   FsFile file;
   if (!SdMan.openFileForRead(TAG, path, file)) return ImageMarkerState::ReadError;
+  const auto size = file.size();
   uint8_t value = 0;
-  const int count = file.read(&value, 1);
-  file.close();
-  if (count < 0) return ImageMarkerState::ReadError;
-  return count == 1 && value == 1 ? ImageMarkerState::Permanent : ImageMarkerState::Legacy;
+  const int count = size == 1 ? file.read(&value, 1) : 0;
+  const bool closed = file.close();
+  if (!closed || (size == 1 && count != 1)) return ImageMarkerState::ReadError;
+  return size == 1 && value == 1 ? ImageMarkerState::Permanent : ImageMarkerState::Legacy;
 }
 
 bool writePermanentImageMarker(const std::string& path) {
+  const std::string temp = path + ".tmp";
   FsFile file;
-  if (!SdMan.openFileForWrite(TAG, path, file)) return false;
+  if (!SdMan.openFileForWrite(TAG, temp, file)) return false;
   const uint8_t value = 1;
   const bool written = file.write(&value, 1) == 1 && file.sync();
-  file.close();
-  return written;
+  const bool closed = file.close();
+  if (!written || !closed) {
+    SdMan.remove(temp.c_str());
+    return false;
+  }
+  if (!SdMan.rename(temp.c_str(), path.c_str())) {
+    SdMan.remove(temp.c_str());
+    return false;
+  }
+  return true;
 }
 }  // namespace
 
 std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
   // Check abort before starting image processing
-  if (externalAbortCallback_ && externalAbortCallback_()) {
+  if (checkExternalAbort()) {
     LOG_DBG(TAG, "Abort requested, skipping image");
     return "";
   }
@@ -1415,11 +1447,15 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
       if (marker == ImageMarkerState::ReadError) imageRetryRequired_ = true;
       return "";
     }
-    SdMan.remove(failedMarker.c_str());
+    if (!SdMan.remove(failedMarker.c_str())) {
+      imageRetryRequired_ = true;
+      return "";
+    }
   }
 
   // Bound actual extraction and conversion attempts, not cache hits.
   if (consecutiveImageFailures_ >= MAX_CONSECUTIVE_IMAGE_FAILURES) {
+    imageRetryRequired_ = true;
     LOG_DBG(TAG, "Skipping image - too many failures");
     return "";
   }
@@ -1446,8 +1482,8 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
   if (extractionResult != StreamReadResult::Success) {
     tempFile.close();
     SdMan.remove(tempPath.c_str());
-    const bool externallyAborted = externalAbortCallback_ && externalAbortCallback_();
-    if (externallyAborted || extractionResult == StreamReadResult::Aborted) {
+    if (extractionResult == StreamReadResult::Aborted) aborted_ = true;
+    if (checkExternalAbort()) {
       LOG_DBG(TAG, "Image extraction cancelled: %s", resolvedPath.c_str());
       return "";
     }
@@ -1463,14 +1499,25 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
     consecutiveImageFailures_++;
     return "";
   }
-  tempFile.close();
+  const bool synced = tempFile.sync();
+  const bool closed = tempFile.close();
+  if (!synced || !closed) {
+    SdMan.remove(tempPath.c_str());
+    imageRetryRequired_ = true;
+    consecutiveImageFailures_++;
+    return "";
+  }
+  if (checkExternalAbort()) {
+    SdMan.remove(tempPath.c_str());
+    return "";
+  }
 
   const int maxImageHeight = config.viewportHeight;
   ImageConvertConfig convertConfig;
   convertConfig.maxWidth = static_cast<int>(config.viewportWidth);
   convertConfig.maxHeight = maxImageHeight;
   convertConfig.logTag = "EHP";
-  convertConfig.shouldAbort = externalAbortCallback_;
+  convertConfig.shouldAbort = [this] { return checkExternalAbort(); };
   bool transientFailure = false;
   convertConfig.transientFailure = &transientFailure;
 
@@ -1479,8 +1526,7 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
 
   if (!success) {
     SdMan.remove((cachedBmpPath + ".part").c_str());
-    const bool externallyAborted = externalAbortCallback_ && externalAbortCallback_();
-    if (externallyAborted) {
+    if (checkExternalAbort()) {
       LOG_DBG(TAG, "Image conversion cancelled: %s", resolvedPath.c_str());
       return "";
     }
@@ -1494,6 +1540,9 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
     consecutiveImageFailures_++;
     return "";
   }
+  if (checkExternalAbort()) {
+    return "";
+  }
 
   consecutiveImageFailures_ = 0;  // Reset on success
   LOG_DBG(TAG, "Cached image: %s", cachedBmpPath.c_str());
@@ -1501,6 +1550,7 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
 }
 
 void ChapterHtmlSlimParser::addImageToPage(std::shared_ptr<ImageBlock> image) {
+  if (checkExternalAbort()) return;
   if (stopRequested_) {
     // Batch limit hit while flushing the preceding text block: retain the image
     // so resumeParsing() can drain that text first and then insert it.
@@ -1514,13 +1564,17 @@ void ChapterHtmlSlimParser::addImageToPage(std::shared_ptr<ImageBlock> image) {
 
   if (!currentPage) {
     currentPage.reset(new Page());
+    currentPage->sourceEnd = placedSourceEnd_;
     currentPageNextY = 0;
   }
 
   // Tall images get a dedicated page: flush current page if it has content
-  if (isTallImage && currentPageNextY > 0) {
+  if (isTallImage && currentPage->elements.empty()) currentPageNextY = 0;
+  if (isTallImage && !currentPage->elements.empty()) {
+    if (checkExternalAbort()) return;
     ++pagesCreated_;
     if (!completePageFn(std::move(currentPage))) {
+      if (checkExternalAbort()) return;
       // Page before the image was submitted; the image itself is not on any
       // page yet — retain it for insertion on resume.
       pendingImage_ = std::move(image);
@@ -1532,13 +1586,19 @@ void ChapterHtmlSlimParser::addImageToPage(std::shared_ptr<ImageBlock> image) {
     }
     parseStartTime_ = millis();
     currentPage.reset(new Page());
+    currentPage->sourceEnd = placedSourceEnd_;
     currentPageNextY = 0;
   }
 
   // Check if image fits on current page
-  if (currentPageNextY + imageHeight > config.viewportHeight) {
+  if (currentPageNextY + imageHeight > config.viewportHeight && currentPage->elements.empty()) {
+    currentPageNextY = 0;
+  }
+  if (currentPageNextY + imageHeight > config.viewportHeight && !currentPage->elements.empty()) {
+    if (checkExternalAbort()) return;
     ++pagesCreated_;
     if (!completePageFn(std::move(currentPage))) {
+      if (checkExternalAbort()) return;
       // Current page submitted to make room; image not on any page yet — retain it.
       pendingImage_ = std::move(image);
       stopRequested_ = true;
@@ -1549,6 +1609,7 @@ void ChapterHtmlSlimParser::addImageToPage(std::shared_ptr<ImageBlock> image) {
     }
     parseStartTime_ = millis();
     currentPage.reset(new Page());
+    currentPage->sourceEnd = placedSourceEnd_;
     currentPageNextY = 0;
   }
 
@@ -1563,13 +1624,16 @@ void ChapterHtmlSlimParser::addImageToPage(std::shared_ptr<ImageBlock> image) {
   }
 
   currentPage->elements.push_back(std::make_shared<PageImage>(std::move(image), xPos, yPos));
+  currentPage->sourceEnd = placedSourceEnd_ = ++sourceEnd_;
   currentPageNextY = yPos + imageHeight + lineHeight;
   resolvePendingAnchors(pagesCreated_, true);
 
   // Complete the page after a tall image so text continues on the next page
   if (isTallImage) {
+    if (checkExternalAbort()) return;
     ++pagesCreated_;
     if (!completePageFn(std::move(currentPage))) {
+      if (checkExternalAbort()) return;
       stopRequested_ = true;
       if (xmlParser_) {
         XML_StopParser(xmlParser_, XML_TRUE);  // Resumable suspend
@@ -1577,7 +1641,7 @@ void ChapterHtmlSlimParser::addImageToPage(std::shared_ptr<ImageBlock> image) {
       return;
     }
     parseStartTime_ = millis();
-    currentPage.reset(new Page());
+    currentPage.reset();
     currentPageNextY = 0;
   }
 }

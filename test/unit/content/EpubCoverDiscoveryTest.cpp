@@ -739,6 +739,38 @@ int main() {
     runner.expectTrue(home_thumbnail::validateCover(epub.getCoverBmpPath()), "cancellation: cover valid");
   }
 
+  for (const int targetOpen : {1, 3, 5}) {
+    SdMan.clearFiles();
+    SdMan.clearWrittenFiles();
+    SdMan.reset();
+    const std::string path = "/books/scan-cancel.epub";
+    const std::string opf = buildOpf("3.0", "", opfItem("main", "images/main.png", "image/png", "cover-image"));
+    std::vector<ZipEntry> entries;
+    for (int i = 0; i < 80; ++i) entries.push_back({"filler" + std::to_string(i), ""});
+    entries.push_back({"META-INF/container.xml", containerXml()});
+    entries.push_back({"OEBPS/content.opf", opf});
+    entries.push_back({"OEBPS/images/main.png", buildPng(40, 24, 255)});
+    SdMan.registerFile(path, buildStoredZip(entries));
+    Epub epub(path, "/cache-scan-cancel");
+    int opens = 0;
+    size_t startReads = 0;
+    bool cancelled = false;
+    SdMan.setReadObserver([&](const char* opened) {
+      if (path == opened && ++opens == targetOpen) startReads = gMockBufferReadCalls;
+    });
+    const bool generated = epub.generateCoverBmp(true, [&] {
+      if (opens == targetOpen && gMockBufferReadCalls - startReads > 10) cancelled = true;
+      return cancelled;
+    });
+    SdMan.setReadObserver({});
+    runner.expectTrue(cancelled, "cover lookup cancellation reaches the selected archive scan");
+    runner.expectFalse(generated, "cover lookup cancellation stops generation");
+    runner.expectTrue(gMockBufferReadCalls - startReads < 50, "cover lookup cancellation stops the directory scan");
+    runner.expectFalse(SdMan.exists(epub.getCoverBmpPath()), "cover lookup cancellation publishes no cover");
+    runner.expectFalse(SdMan.exists(epub.getCachePath() + "/.cover-source.tmp"),
+                       "cover lookup cancellation leaves no extracted source");
+  }
+
   {
     SdMan.reset();
     const std::string opf = buildOpf("3.0", "", opfItem("main", "images/main.png", "image/png", "cover-image"));

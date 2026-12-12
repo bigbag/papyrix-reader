@@ -71,7 +71,8 @@ class ZipFile {
 #ifdef TEST_BUILD
  public:
 #endif
-  bool loadFileStatSlim(const char* filename, FileStatSlim* fileStat);
+  bool loadFileStatSlim(const char* filename, FileStatSlim* fileStat,
+                        const std::function<bool()>& shouldAbort = nullptr);
   long getDataOffset(const FileStatSlim& fileStat);
   bool loadZipDetails();
 
@@ -86,7 +87,7 @@ class ZipFile {
   bool loadAllFileStatSlims();
   const std::unordered_map<std::string, FileStatSlim>& getFileStatSlimCache() const { return fileStatSlimCache; }
   uint16_t getTotalEntries();
-  bool getInflatedFileSize(const char* filename, size_t* size);
+  bool getInflatedFileSize(const char* filename, size_t* size, const std::function<bool()>& shouldAbort = nullptr);
   // Batch lookup: scan ZIP central dir once and fill sizes for matching targets.
   // targets must be sorted by (hash, len). sizes[target.index] receives uncompressedSize.
   // Returns number of targets matched.
