@@ -42,9 +42,14 @@ def main():
               1, "must have distinct labels")
         # Three fixed values use 14 bytes including their terminators.
         boundary = "GO_PLAY=Go\nLANDSCAPE_CW=Right\nLANDSCAPE_CCW=Left\nTITLE="
-        check("fr.txt", boundary + "é" * 2296 + "x\n_METADATA=" + "a" * 5000,
-              0, "4608/4608 bytes")
-        check("fr.txt", boundary + "é" * 2296 + "xx\n", 1, "override bytes: 4609/4608")
+        limit = validator.BUFFER_SIZE
+        value = "é" * ((limit - 16) // 2) + "x"
+        check("fr.txt", boundary + value + "\n_METADATA=" + "a" * 5000, 0, f"{limit}/{limit} bytes")
+        check("fr.txt", boundary + value + "x\n", 1, f"override bytes: {limit + 1}/{limit}")
+
+        expected.update({"SHOW_PASSWORD", "HIDE_PASSWORD"})
+        check("es.txt", base + "SHOW_PASSWORD=Ver ya\nHIDE_PASSWORD=No ver\n", 0, "PASS:")
+        check("es.txt", base + "SHOW_PASSWORD=Ver ya\nHIDE_PASSWORD=Ver ya i\n", 1, "does not fit")
 
 
 if __name__ == "__main__":

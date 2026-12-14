@@ -114,10 +114,12 @@ void confirm(GfxRenderer& r, const Theme& t, bool) {
   ui::render(r, t, v);
 }
 
+template <bool visible>
 void keyboard(GfxRenderer& r, const Theme& t, bool) {
   ui::KeyboardView v;
   v.setTitle(tr(ENTER_PASSWORD));
   v.setPassword(true);
+  v.showPassword = visible;
   for (const char c : "booklover")
     if (c) v.appendChar(c);
   ui::render(r, t, v);
@@ -126,7 +128,25 @@ void keyboard(GfxRenderer& r, const Theme& t, bool) {
 void networkMode(GfxRenderer& r, const Theme& t, bool) {
   ui::NetworkModeView v;
   v.showSaved = true;
-  v.itemCount = 3;
+  v.itemCount = 4;
+  ui::render(r, t, v);
+}
+
+void phoneSetup(GfxRenderer& r, const Theme& t, bool) {
+  ui::WifiSetupView v;
+  strcpy(v.password, "123456abcdef");
+  ui::render(r, t, v);
+}
+
+void phoneJoined(GfxRenderer& r, const Theme& t, bool) {
+  ui::WifiSetupView v;
+  v.joined = true;
+  ui::render(r, t, v);
+}
+
+void phoneStopFailed(GfxRenderer& r, const Theme& t, bool) {
+  ui::WifiSetupView v;
+  v.stopFailed = true;
   ui::render(r, t, v);
 }
 
@@ -149,8 +169,10 @@ void wifi(GfxRenderer& r, const Theme& t, bool) {
   ui::render(r, t, v);
 }
 
+template <bool phone>
 void wifiScanning(GfxRenderer& r, const Theme& t, bool) {
   ui::WifiListView v;
+  v.phoneSetup = phone;
   v.setScanning(true, tr(SCANNING));
   ui::render(r, t, v);
 }
@@ -207,11 +229,16 @@ const Scene settingsScenes[] = {
     {"settings-firmware-progress", "Firmware update progress", "Settings", "FirmwareUpdateView", firmwareUpdate},
     {"message", "Message", "Utilities", "MessageView", message},
     {"confirm", "Confirmation", "Utilities", "ConfirmView", confirm},
-    {"keyboard", "Keyboard", "Utilities", "KeyboardView", keyboard},
+    {"keyboard", "Keyboard", "Utilities", "KeyboardView", keyboard<false>},
+    {"keyboard-visible", "Visible password", "Utilities", "KeyboardView", keyboard<true>},
     {"network-mode", "Network mode", "Network", "NetworkModeView", networkMode},
+    {"wifi-phone-scanning", "Phone setup scan", "Network", "WifiListView", wifiScanning<true>},
+    {"wifi-phone", "Phone setup", "Network", "WifiSetupView", phoneSetup},
+    {"wifi-phone-joined", "Phone connected", "Network", "WifiSetupView", phoneJoined},
+    {"wifi-phone-stop-failed", "Hotspot shutdown failed", "Network", "WifiSetupView", phoneStopFailed},
     {"wifi-saved", "Saved networks", "Network", "WifiMenuView", wifiMenu},
     {"wifi", "WiFi networks", "Network", "WifiListView", wifi},
-    {"wifi-scanning", "Scanning for networks", "Network", "WifiListView", wifiScanning},
+    {"wifi-scanning", "Scanning for networks", "Network", "WifiListView", wifiScanning<false>},
     {"wifi-empty", "No networks found", "Network", "WifiListView", wifiEmpty},
     {"wifi-connecting", "Connecting to WiFi", "Network", "WifiConnectingView", wifiConnecting},
     {"wifi-failed", "WiFi connection failed", "Network", "WifiConnectingView", wifiFailed},

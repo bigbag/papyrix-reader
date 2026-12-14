@@ -13,6 +13,7 @@ namespace papyrix {
 struct Event;
 
 class PapyrixWebServer;
+class WifiSetupPortal;
 
 enum class NetworkScreen : uint8_t {
   ModeSelect,
@@ -22,6 +23,7 @@ enum class NetworkScreen : uint8_t {
   EditPassword,
   ForgetPrompt,
   WifiList,
+  PhoneSetup,
   PasswordEntry,
   Connecting,
   SavePrompt,
@@ -50,6 +52,7 @@ class NetworkState : public State {
   ui::WifiMenuView savedMenu_ = {};
   ui::WifiMenuView actionsMenu_ = {};
   ui::WifiListView wifiListView_ = {};
+  ui::WifiSetupView setupView_ = {};
   ui::KeyboardView keyboardView_ = {};
   ui::WifiConnectingView connectingView_ = {};
   ui::ConfirmView confirmView_ = {};
@@ -57,6 +60,7 @@ class NetworkState : public State {
 
   // WebServer: heap-allocated ONLY when running
   std::unique_ptr<PapyrixWebServer> server_;
+  std::unique_ptr<WifiSetupPortal> portal_;
 
   // State tracking
   char selectedSSID_[33];
@@ -95,6 +99,8 @@ class NetworkState : public State {
   void connectToNetwork(Core& core, const char* ssid, const char* password);
   void updateConnection(Core& core);
   void tryAutoConnect(Core& core);
+  void startPhoneSetup(Core& core);
+  void cancelPhoneSetup(Core& core);
   void startHotspot(Core& core);
   void startWebServer(Core& core);
   void stopWebServer(Core& core);

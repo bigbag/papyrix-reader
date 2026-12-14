@@ -60,6 +60,7 @@ Result<void> WifiRadio::init() {
 void WifiRadio::shutdown() {
   if (WiFi.getMode() != WIFI_OFF && !WiFi.mode(WIFI_OFF)) {
     initialized_ = true;
+    apMode_ = (WiFi.getMode() & WIFI_AP) != 0;
     LOG_ERR(TAG, "Could not stop WiFi");
     return;
   }
@@ -181,7 +182,7 @@ bool WifiRadio::isScanComplete() const {
   return result != WIFI_SCAN_RUNNING;
 }
 
-int WifiRadio::getScanResults(WifiNetwork* out, int maxCount) {
+int WifiRadio::getScanResults(WifiNetwork* out, int maxCount, bool synchronousFallback) {
   if (!out || maxCount <= 0 || !scanInProgress_) {
     return 0;
   }
@@ -198,7 +199,7 @@ int WifiRadio::getScanResults(WifiNetwork* out, int maxCount) {
     return 0;
   }
 
-  if (result == 0) {
+  if (result == 0 && synchronousFallback) {
     LOG_INF(TAG, "Async scan returned 0 networks, retrying synchronously");
     WiFi.scanDelete();
     result = WiFi.scanNetworks(false, false, false, 500);
@@ -229,10 +230,8 @@ int WifiRadio::getScanResults(WifiNetwork* out, int maxCount) {
     }
 
     if (existing >= 0) {
-      if (rssi > unique[existing].rssi) {
-        unique[existing].rssi = rssi;
-        unique[existing].secured = secured;
-      }
+      if (rssi > unique[existing].rssi) unique[existing].rssi = rssi;
+      unique[existing].secured = unique[existing].secured || secured;
       continue;
     }
 

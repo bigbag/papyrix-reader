@@ -13,7 +13,7 @@ namespace {
 constexpr int QR_VERSION = 4;
 constexpr int QR_MODULES = 4 * QR_VERSION + 17;  // QR version formula
 constexpr int QR_MODULE_SIZE = 6;
-constexpr int QR_PADDING = 6;
+constexpr int QR_PADDING = 4 * QR_MODULE_SIZE;
 
 void drawQRCode(const GfxRenderer& r, int x, int y, const char* data, bool fgBlack) {
   QRCode qrcode;
@@ -44,28 +44,38 @@ void render(const GfxRenderer& r, const Theme& t, const NetworkModeView& v) {
   title(r, t, t.screenMarginTop, tr(NETWORK_MODE));
 
   const int joinIdx = v.itemCount - 2;
+  const int setupIdx = joinIdx - 1;
   const int hotspotIdx = v.itemCount - 1;
 
   const int startY = NetworkModeView::LIST_START_Y;
+  const int pitch = v.rowPitch(r.getScreenHeight(), t.itemHeight + NetworkModeView::ROW_SPACING);
+  Theme rowTheme = t;
+  rowTheme.itemHeight = pitch - NetworkModeView::ROW_SPACING;
   for (int i = 0; i < v.itemCount; i++) {
-    const int y = startY + i * (t.itemHeight + NetworkModeView::ROW_SPACING);
+    const int y = startY + i * pitch;
     const char* label;
     if (v.showSaved && i == 0)
       label = tr(SAVED_NETWORKS);
-    else if (i < joinIdx)
+    else if (i == setupIdx)
+      label = tr(SETUP_VIA_PHONE);
+    else if (i < setupIdx)
       label = tr(RECENT_NETWORK);
     else if (i == joinIdx)
       label = tr(JOIN_NETWORK);
     else
       label = tr(CREATE_HOTSPOT);
-    menuItem(r, t, y, label, i == v.selected);
+    menuItem(r, rowTheme, y, label, i == v.selected);
   }
 
-  const int descY = startY + v.itemCount * (t.itemHeight + NetworkModeView::ROW_SPACING) + 40;
-  if (v.selected == hotspotIdx) {
-    centeredText(r, t, descY, tr(CREATE_WIFI_HOTSPOT));
-  } else if (!v.showSaved || v.selected != 0) {
-    centeredText(r, t, descY, tr(CONNECT_WIFI));
+  const int descY = startY + v.itemCount * pitch + 40;
+  if (descY + r.getLineHeight(t.uiFontId) <= r.getScreenHeight() - 70) {
+    if (v.selected == setupIdx) {
+      centeredText(r, t, descY, tr(SETUP_CONNECT_PHONE));
+    } else if (v.selected == hotspotIdx) {
+      centeredText(r, t, descY, tr(CREATE_WIFI_HOTSPOT));
+    } else if (!v.showSaved || v.selected != 0) {
+      centeredText(r, t, descY, tr(CONNECT_WIFI));
+    }
   }
 
   ButtonBar btns{tr(BACK), tr(SELECT), "", ""};
@@ -74,11 +84,51 @@ void render(const GfxRenderer& r, const Theme& t, const NetworkModeView& v) {
   r.displayBuffer();
 }
 
+void render(const GfxRenderer& r, const Theme& t, const WifiSetupView& v) {
+  r.clearScreen(t.backgroundColor);
+  title(r, t, t.screenMarginTop, tr(SETUP_VIA_PHONE));
+  if (v.stopFailed) {
+    centeredText(r, t, r.getScreenHeight() / 2, tr(WIFI_STOP_FAILED));
+    buttonBar(r, t, ButtonBar{tr(BACK), tr(RETRY)});
+    r.displayBuffer();
+    return;
+  }
+
+  char data[64];
+  if (v.joined) {
+    snprintf(data, sizeof(data), "http://192.168.4.1/");
+  } else {
+    snprintf(data, sizeof(data), "WIFI:T:WPA;S:%s;P:%s;;", WifiSetupView::SSID, v.password);
+  }
+
+  constexpr int qrSize = QR_MODULES * QR_MODULE_SIZE + QR_PADDING * 2;
+  const int qrX = (r.getScreenWidth() - qrSize) / 2;
+  const int qrY = 80;
+  drawQRCode(r, qrX + QR_PADDING, qrY + QR_PADDING, data, true);
+
+  const int labelY = qrY + qrSize + 15;
+  const int lineHeight = r.getLineHeight(t.uiFontId);
+  const int lines = centeredText(r, t, labelY, v.joined ? tr(SETUP_OPEN_PAGE) : tr(SETUP_CONNECT_PHONE));
+  const int detailY = labelY + std::max(30, std::max(1, lines) * lineHeight + 1);
+  if (v.joined) {
+    centeredText(r, t, detailY, "http://192.168.4.1/");
+  } else {
+    const int ssidLines = centeredText(r, t, detailY, WifiSetupView::SSID);
+    centeredText(r, t, detailY + std::max(30, std::max(1, ssidLines) * lineHeight + 1), v.password);
+  }
+
+  buttonBar(r, t, ButtonBar{tr(BACK)});
+  r.displayBuffer();
+}
+
 void render(const GfxRenderer& r, const Theme& t, const WifiMenuView& v) {
   r.clearScreen(t.backgroundColor);
   title(r, t, t.screenMarginTop, v.title);
+  const int pitch = v.rowPitch(r.getScreenHeight(), t.itemHeight + t.itemSpacing);
+  Theme rowTheme = t;
+  rowTheme.itemHeight = std::min<int>(t.itemHeight, pitch);
   for (int i = 0; i < v.count; ++i) {
-    menuItem(r, t, 60 + i * (t.itemHeight + t.itemSpacing), v.items[i], i == v.selected);
+    menuItem(r, rowTheme, 60 + i * pitch, v.items[i], i == v.selected);
   }
   buttonBar(r, t, v.buttons);
   r.displayBuffer();
@@ -87,7 +137,7 @@ void render(const GfxRenderer& r, const Theme& t, const WifiMenuView& v) {
 void render(const GfxRenderer& r, const Theme& t, const WifiListView& v) {
   r.clearScreen(t.backgroundColor);
 
-  title(r, t, t.screenMarginTop, tr(SELECT_NETWORK));
+  title(r, t, t.screenMarginTop, v.phoneSetup ? tr(SETUP_VIA_PHONE) : tr(SELECT_NETWORK));
 
   if (v.scanning) {
     const int centerY = r.getScreenHeight() / 2;
@@ -109,7 +159,7 @@ void render(const GfxRenderer& r, const Theme& t, const WifiListView& v) {
     }
   }
 
-  ButtonBar btns{tr(BACK), tr(CONNECT), "", tr(SCAN)};
+  ButtonBar btns = v.phoneSetup ? ButtonBar{tr(BACK)} : ButtonBar{tr(BACK), tr(CONNECT), "", tr(SCAN)};
   buttonBar(r, t, btns);
 
   r.displayBuffer();

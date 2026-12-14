@@ -41,6 +41,14 @@ struct TestWifi {
   int16_t scanCount = 0;
   const char* scannedSsid = "fixture";
   int scannedEncryption = WIFI_AUTH_OPEN;
+  struct ScanEntry {
+    const char* ssid;
+    int rssi;
+    int encryption;
+  };
+  std::vector<ScanEntry> scanEntries;
+  int synchronousScans = 0;
+  int apStarts = 0;
   std::vector<std::string> attemptedSsids;
 
   void reset() { *this = TestWifi{}; }
@@ -73,12 +81,20 @@ struct TestWifi {
     return linkStatus;
   }
   void scanDelete() {}
-  int16_t scanNetworks(bool, bool = false, bool = false, uint32_t = 0) { return scanCount; }
+  int16_t scanNetworks(bool async, bool = false, bool = false, uint32_t = 0) {
+    if (!async) ++synchronousScans;
+    return scanCount;
+  }
   int16_t scanComplete() const { return scanCount; }
-  String SSID(int) const { return String(scannedSsid); }
-  int RSSI(int = 0) const { return -45; }
-  int encryptionType(int) const { return scannedEncryption; }
-  bool softAP(const char*, const char* = nullptr) { return mode(WIFI_AP) && !failAP; }
+  String SSID(int i) const { return String(scanEntries.empty() ? scannedSsid : scanEntries[i].ssid); }
+  int RSSI(int i = 0) const { return scanEntries.empty() ? -45 : scanEntries[i].rssi; }
+  int encryptionType(int i) const { return scanEntries.empty() ? scannedEncryption : scanEntries[i].encryption; }
+  std::string apPassword;
+  bool softAP(const char*, const char* password = nullptr) {
+    ++apStarts;
+    apPassword = password ? password : "";
+    return mode(WIFI_AP) && !failAP;
+  }
   bool softAPdisconnect(bool off) { return !off || mode(WIFI_OFF); }
   TestIpAddress localIP() const { return {}; }
   TestIpAddress softAPIP() const { return {}; }

@@ -284,7 +284,6 @@ enum class StrId : uint16_t {
   STR_ENTER_SSID,
   STR_SAVE_FAILED,
   STR_INVALID_SSID,
-  STR_NETWORK_LIMIT,
   STR_SSID_ALREADY_SAVED,
   STR_FILENAME_VAL,
   STR_LOW_SPACE_WARNING,
@@ -347,6 +346,12 @@ enum class StrId : uint16_t {
   STR_SOKOBAN_SOLVED,
   STR_SOKOBAN_BUTTON_HINT,
   STR_SOKOBAN_TOUCH_HINT,
+  STR_SETUP_VIA_PHONE,
+  STR_SETUP_CONNECT_PHONE,
+  STR_SETUP_OPEN_PAGE,
+  STR_SHOW_PASSWORD,
+  STR_HIDE_PASSWORD,
+  STR_WIFI_STOP_FAILED,
   STR__COUNT
 };
 
@@ -360,7 +365,7 @@ class I18n {
   void resetToDefaults();
 
   int bufferUsed() const { return bufferUsed_; }
-  static constexpr int BUFFER_SIZE = 4608;
+  static constexpr int BUFFER_SIZE = 4864;
 
  private:
   I18n();

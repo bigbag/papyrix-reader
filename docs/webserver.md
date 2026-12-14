@@ -25,6 +25,7 @@ PapyriX Reader includes a built-in web server that lets you:
 
 1. Open **Apps > File Transfer** or **Settings > Device > WiFi**.
 2. Select **Join Network** to scan, or select **Recent** to try saved networks in order.
+3. To enter the network name and password on your phone instead, select [Setup via phone](user_guide.md#34-file-transfer-sync).
 
 ---
 
@@ -53,7 +54,7 @@ If the network needs a password:
    - **Rows 4-6:** Uppercase letters (A-Z) and symbols (! # $ %)
    - **Row 7:** Numbers (0-9)
    - **Row 8:** More symbols (^ & * ( ) + [ ] \)
-   - **Bottom row:** SPACE and BACKSPACE controls
+   - **Top row:** Backspace, Space, Show or Hide for a new password, and Confirm
 3. Use **Up/Down/Left/Right** to move on the grid.
 4. Press **Confirm** to enter the selected character.
 5. Press **Back** to cancel and go back.
@@ -68,12 +69,14 @@ If you cancel **Recent**, the device returns to network mode selection. If you c
 
 ### Saving Credentials
 
-In **Apps > File Transfer**, the device asks you to save the password for a new network:
+In **Apps > File Transfer**, the device asks before it saves a new or changed password:
 
 - Select **Yes** to save credentials for the next connection. The device stores passwords on the SD card with reversible obfuscation, not encryption. Do not save sensitive passwords.
-- Select **No** to connect with no save
+- Select **No** or press **Back** to connect without saving. The device keeps the previous password.
 
 In **Settings > Device > WiFi**, the device saves a new password after a successful connection. Use **Saved networks > Add network** to save a password without connecting.
+
+The reader keeps eight networks. When the list is full, saving a new network removes the last network in **Recent**. Updating a password does not remove a network.
 
 The credential file format does not change. Valid credentials from older firmware remain usable. The device rejects incomplete records and lengths above the supported limits. A failed load does not overwrite the file or replace the last complete credentials in memory.
 

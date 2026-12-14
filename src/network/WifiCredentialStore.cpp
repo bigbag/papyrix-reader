@@ -62,7 +62,7 @@ bool WifiCredentialStore::saveToFile() const {
   }
 
   ok = file.sync() && ok;
-  file.close();
+  ok = file.close() && ok;
   if (!ok) {
     SdMan.remove(WIFI_TMP_FILE);
     LOG_ERR(TAG, "Failed to write wifi.bin");
@@ -72,11 +72,14 @@ bool WifiCredentialStore::saveToFile() const {
   if (hadFile) {
     SdMan.remove(WIFI_BACKUP_FILE);
     if (!SdMan.rename(PAPYRIX_WIFI_FILE, WIFI_BACKUP_FILE)) {
+      if (!SdMan.exists(PAPYRIX_WIFI_FILE)) SdMan.rename(WIFI_BACKUP_FILE, PAPYRIX_WIFI_FILE);
       SdMan.remove(WIFI_TMP_FILE);
       return false;
     }
   }
   if (!SdMan.rename(WIFI_TMP_FILE, PAPYRIX_WIFI_FILE)) {
+    // SdFat can report a sync error after it moves the file.
+    if (!SdMan.exists(WIFI_TMP_FILE)) SdMan.remove(PAPYRIX_WIFI_FILE);
     if (hadFile) SdMan.rename(WIFI_BACKUP_FILE, PAPYRIX_WIFI_FILE);
     SdMan.remove(WIFI_TMP_FILE);
     return false;
@@ -146,24 +149,30 @@ bool WifiCredentialStore::loadFromFile() {
 
 bool WifiCredentialStore::addCredential(const char* ssid, const char* password) {
   if (!ssid || !password || !ssid[0] || strlen(ssid) > 32 || strlen(password) > 64) return false;
-  for (int i = 0; i < count_; i++) {
-    if (strcmp(credentials_[i].ssid, ssid) != 0) continue;
-    const WifiCredential previous = credentials_[i];
-    strncpy(credentials_[i].password, password, sizeof(credentials_[i].password) - 1);
-    credentials_[i].password[sizeof(credentials_[i].password) - 1] = '\0';
-    if (saveToFile()) return true;
-    credentials_[i] = previous;
-    return false;
-  }
+  WifiCredential credential{};
+  strcpy(credential.ssid, ssid);
+  strcpy(credential.password, password);
+  int index = 0;
+  while (index < count_ && strcmp(credentials_[index].ssid, ssid) != 0) ++index;
+  return saveFirst(index, credential);
+}
 
-  if (count_ >= MAX_NETWORKS) return false;
-  strncpy(credentials_[count_].ssid, ssid, sizeof(credentials_[count_].ssid) - 1);
-  credentials_[count_].ssid[sizeof(credentials_[count_].ssid) - 1] = '\0';
-  strncpy(credentials_[count_].password, password, sizeof(credentials_[count_].password) - 1);
-  credentials_[count_].password[sizeof(credentials_[count_].password) - 1] = '\0';
-  count_++;
+bool WifiCredentialStore::saveFirst(int index, WifiCredential credential) {
+  if (index == 0 && count_ && strcmp(credentials_[0].password, credential.password) == 0) return true;
+  const auto previousCount = count_;
+  if (index == count_) {
+    if (count_ < MAX_NETWORKS)
+      ++count_;
+    else
+      --index;
+  }
+  const WifiCredential previous = credentials_[index];
+  for (int i = index; i > 0; --i) credentials_[i] = credentials_[i - 1];
+  credentials_[0] = credential;
   if (saveToFile()) return true;
-  memset(&credentials_[--count_], 0, sizeof(WifiCredential));
+  for (int i = 0; i < index; ++i) credentials_[i] = credentials_[i + 1];
+  credentials_[index] = previous;
+  count_ = previousCount;
   return false;
 }
 
@@ -220,15 +229,7 @@ bool WifiCredentialStore::moveCredential(const char* ssid, int direction) {
 
 bool WifiCredentialStore::promoteCredential(const char* ssid) {
   for (int i = 0; i < count_; i++) {
-    if (strcmp(credentials_[i].ssid, ssid) != 0) continue;
-    if (i == 0) return true;
-    const WifiCredential connected = credentials_[i];
-    for (int j = i; j > 0; j--) credentials_[j] = credentials_[j - 1];
-    credentials_[0] = connected;
-    if (saveToFile()) return true;
-    for (int j = 0; j < i; j++) credentials_[j] = credentials_[j + 1];
-    credentials_[i] = connected;
-    return false;
+    if (strcmp(credentials_[i].ssid, ssid) == 0) return i == 0 || saveFirst(i, credentials_[i]);
   }
   return false;
 }

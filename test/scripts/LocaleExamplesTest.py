@@ -6,18 +6,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 KEY_MAP = ROOT / "lib/I18n/src/I18n.cpp"
 LOCALE_DIR = ROOT / "docs/examples/locale"
-BUFFER_SIZE = 4608
+BUFFER_SIZE = 4864
+UI_FONT = ROOT / "lib/EpdFont/src/builtinFonts/ui_12.h"
+
+
+def ui_advances() -> dict[str, int]:
+    font = UI_FONT.read_text(encoding="utf-8")
+    glyphs = font.split("ui_12Glyphs[] = {", 1)[1].split("};", 1)[0]
+    intervals = font.split("ui_12Intervals[] = {", 1)[1].split("};", 1)[0]
+    widths = [int(width) for width in re.findall(r"\{\s*\d+,\s*\d+,\s*(\d+),", glyphs)]
+    advances = {}
+    for interval in re.findall(r"\{([^}]+)\}", intervals):
+        first, last, offset = (int(value, 16) for value in interval.split(","))
+        for code in range(first, last + 1):
+            advances[chr(code)] = widths[offset + code - first]
+    return advances
 
 
 def i18n_keys() -> set[str]:
-    return set(re.findall(r'\{"([A-Z0-9_]+)", StrId::STR_', KEY_MAP.read_text()))
+    return set(re.findall(r'\{"([A-Z0-9_]+)", StrId::STR_', KEY_MAP.read_text(encoding="utf-8")))
 
 
 def locale_data(path: Path) -> tuple[set[str], int, dict[str, str]]:
     keys = set()
     values = {}
     used = 0
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         if not line or line.startswith(("#", ";")) or "=" not in line:
             continue
         key, value = line.split("=", 1)
@@ -33,6 +47,7 @@ def locale_data(path: Path) -> tuple[set[str], int, dict[str, str]]:
 def main() -> int:
     expected = i18n_keys()
     failed = False
+    advances = ui_advances()
     for locale in sorted(LOCALE_DIR.glob("*.txt")):
         actual, used, values = locale_data(locale)
         missing = sorted(
@@ -49,7 +64,12 @@ def main() -> int:
             and "LANDSCAPE_CCW" in values
             and values["LANDSCAPE_CW"] == values["LANDSCAPE_CCW"]
         )
-        if missing or unexpected or capacity_exceeded or orientation_ambiguous:
+        visibility_too_wide = any(
+            any(char not in advances for char in values.get(key, ""))
+            or sum(advances.get(char, 0) for char in values.get(key, "")) + 12 > 88
+            for key in ("SHOW_PASSWORD", "HIDE_PASSWORD")
+        )
+        if missing or unexpected or capacity_exceeded or orientation_ambiguous or visibility_too_wide:
             failed = True
             print(f"FAIL: {locale.relative_to(ROOT)}")
             if missing:
@@ -60,6 +80,8 @@ def main() -> int:
                 print(f"  override bytes: {used}/{BUFFER_SIZE}")
             if orientation_ambiguous:
                 print("  LANDSCAPE_CW and LANDSCAPE_CCW must have distinct labels")
+            if visibility_too_wide:
+                print("  password visibility label does not fit the 480px keyboard")
         else:
             print(f"PASS: {locale.relative_to(ROOT)} ({len(actual)} keys, {used}/{BUFFER_SIZE} bytes)")
     return 1 if failed else 0

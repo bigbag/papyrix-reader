@@ -1,6 +1,5 @@
 #include <SDCardManager.h>
 
-#include <cassert>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -15,9 +14,9 @@ int main() {
   SdMan.reset();
   store.clearAll();
 
-  runner.expectTrue(store.addCredential("First", "one"), "Save first network without connecting");
-  runner.expectTrue(store.addCredential("Second", "two"), "Save second network without connecting");
   runner.expectTrue(store.addCredential("Third", "three"), "Save third network without connecting");
+  runner.expectTrue(store.addCredential("Second", "two"), "Save second network without connecting");
+  runner.expectTrue(store.addCredential("First", "one"), "Save first network without connecting");
 
   runner.expectTrue(store.moveCredential("Third", -1), "Manually move saved network up");
   runner.expectTrue(strcmp(store.getCredentials()[1].ssid, "Third") == 0, "Moved network comes before Second");
@@ -59,6 +58,41 @@ int main() {
   runner.expectTrue(store.loadFromFile(), "Failed forget keeps credential file readable");
   runner.expectTrue(store.findCredential("First") != nullptr, "Failed forget does not erase stored password");
 
+  store.clearAll();
+  for (int i = 1; i <= 8; ++i) {
+    if (!store.addCredential(std::to_string(i).c_str(), "old")) return 1;
+  }
+  auto checkOrder = [&](const char* order) {
+    if (!runner.expectEq(8, store.getCount(), "Recent stays full")) return;
+    for (int i = 0; i < 8; ++i) {
+      runner.expectEqual(std::string(1, order[i]), std::string(store.getCredentials()[i].ssid), "Recent order");
+    }
+  };
+  checkOrder("87654321");
+  runner.expectTrue(store.moveCredential("1", -1), "manual order changes the next eviction");
+  SdMan.setCloseResult(false);
+  runner.expectFalse(store.addCredential("9", "new"), "a failed close must not evict the last network");
+  SdMan.setCloseResult(true);
+  runner.expectTrue(store.loadFromFile(), "reload after failed close");
+  checkOrder("87654312");
+  for (const auto failure : {RenameFailMode::FailBeforeMutation, RenameFailMode::FailAfterMutation}) {
+    for (const size_t call : {1u, 2u}) {
+      SdMan.setRenameFailOnCall(0);
+      SdMan.queueRenameFailure(call, failure);
+      runner.expectFalse(store.addCredential("9", "new"), "failed rename rejects replacement");
+      checkOrder("87654312");
+      runner.expectTrue(store.loadFromFile(), "reload after interrupted replacement");
+      checkOrder("87654312");
+      SdMan.queueRenameFailure(call, RenameFailMode::Succeed);
+    }
+  }
+  runner.expectTrue(store.addCredential("9", "new") && store.addCredential("A", ""), "two successive additions");
+  runner.expectTrue(store.loadFromFile(), "reload after two evictions");
+  checkOrder("A9876543");
+  runner.expectTrue(store.addCredential("5", "changed") && store.loadFromFile(), "update a saved password");
+  checkOrder("5A987643");
+  runner.expectEqual("changed", std::string(store.getCredentials()[0].password), "updated password survives reload");
+
   auto record = [](const std::string& ssid, const std::string& password) {
     constexpr char key[] = {'P', 'a', 'p', 'y', 'r', 'i', 'x'};
     std::string data(1, static_cast<char>(ssid.size()));
@@ -86,7 +120,7 @@ int main() {
   };
   for (const auto& data : damaged) {
     SdMan.registerFile(PAPYRIX_WIFI_FILE, valid);
-    assert(store.loadFromFile());
+    if (!store.loadFromFile()) return 1;
     SdMan.registerFile(PAPYRIX_WIFI_FILE, data);
     runner.expectFalse(store.loadFromFile(), "Reject damaged credential file");
     const auto* kept = store.findCredential("Keep");

@@ -100,6 +100,9 @@ int main() {
                "add-network row accepts touch after eight saved networks");
   savedHit = saved.hitTest({20, 360}, 800, 480, 30);
   r.expectTrue(savedHit.type == ui::WifiMenuView::Hit::None, "saved menu ignores rows beyond its count");
+  savedHit = saved.hitTest({20, 380}, 800, 480, 80);
+  r.expectTrue(savedHit.type == ui::WifiMenuView::Hit::Row && savedHit.index == 8,
+               "Add stays above the footer with tall menu rows");
   saved.buttons = ui::ButtonBar{"Back", "Open", "<", ">"};
   const auto up = saved.hitTest({438, 430}, 800, 480, 30);
   const auto down = saved.hitTest({619, 430}, 800, 480, 30);
@@ -117,6 +120,16 @@ int main() {
   modes.itemCount = 3;
   auto mode = modes.hitTest({20, 160}, 800, 480, 52);
   r.expectTrue(mode.type == ui::NetworkModeView::Hit::Type::Row && mode.index == 1, "network mode row");
+  modes.itemCount = 5;
+  const int modePitch = modes.rowPitch(800, 160);
+  for (int row = 0; row < modes.itemCount; ++row) {
+    const int y = ui::NetworkModeView::LIST_START_Y + row * modePitch;
+    const auto hit = modes.hitTest({20, static_cast<int16_t>(y + modePitch - 1)}, 480, 800, 160);
+    r.expectTrue(hit.type == ui::NetworkModeView::Hit::Type::Row && hit.index == row,
+                 "each network mode row fits and accepts touch");
+  }
+  r.expectTrue(ui::NetworkModeView::LIST_START_Y + modes.itemCount * modePitch <= 730,
+               "network mode rows fit above the button bar");
 
   ui::WifiListView wifi;
   wifi.networkCount = 12;
@@ -138,6 +151,10 @@ int main() {
   for (int i = 0; i < 64; ++i) password.appendChar('a');
   r.expectEq(uint8_t{64}, password.inputLen, "Wi-Fi keyboard accepts 64-byte passwords");
 
+  keyboard.setPassword(true);
+  key = keyboard.hitTest({420, 128}, 800, 480, 20);
+  r.expectTrue(key.type == ui::KeyboardView::Hit::Type::Key && key.row == 0 && key.column == 5,
+               "password visibility control accepts touch");
   ui::ConfirmView confirm;
   const auto dialog = ui::touch::confirmationDialogLayout(800, 480, 160);
   r.expectTrue(

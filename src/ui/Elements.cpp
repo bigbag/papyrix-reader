@@ -257,6 +257,10 @@ void KeyboardState::moveUp() {
     if (cursorY == CONTROL_ROW) {
       if (cursorX <= BACKSPACE_END) {
         cursorX = (BACKSPACE_START + BACKSPACE_END) / 2;
+      } else if (password && cursorX <= 4) {
+        cursorX = 3;
+      } else if (password && cursorX <= 6) {
+        cursorX = 5;
       } else if (cursorX <= SPACE_END) {
         cursorX = (SPACE_START + SPACE_END) / 2;
       } else {
@@ -275,7 +279,11 @@ void KeyboardState::moveDown() {
 void KeyboardState::moveLeft() {
   if (cursorY == CONTROL_ROW) {
     // Snap between control buttons
-    if (cursorX >= CONFIRM_START) {
+    if (password && cursorX >= CONFIRM_START) {
+      cursorX = 5;
+    } else if (password && cursorX >= 5) {
+      cursorX = 3;
+    } else if (cursorX >= CONFIRM_START) {
       cursorX = (SPACE_START + SPACE_END) / 2;
     } else if (cursorX >= SPACE_START) {
       cursorX = (BACKSPACE_START + BACKSPACE_END) / 2;
@@ -294,7 +302,9 @@ void KeyboardState::moveRight() {
   if (cursorY == CONTROL_ROW) {
     // Snap between control buttons
     if (cursorX <= BACKSPACE_END) {
-      cursorX = (SPACE_START + SPACE_END) / 2;
+      cursorX = password ? 3 : (SPACE_START + SPACE_END) / 2;
+    } else if (password && cursorX <= 4) {
+      cursorX = 5;
     } else if (cursorX <= SPACE_END) {
       cursorX = (CONFIRM_START + CONFIRM_END) / 2;
     }
@@ -308,7 +318,7 @@ void KeyboardState::moveRight() {
   }
 }
 
-void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& state) {
+void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& state, bool showPassword) {
   const int screenW = r.getScreenWidth();
   const int borderPadding = 10;
   const int gridWidth = screenW - 2 * t.screenMarginSide - 2 * borderPadding;
@@ -324,7 +334,6 @@ void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& 
 
   for (int row = 0; row < KeyboardState::NUM_ROWS; row++) {
     if (row == KeyboardState::CONTROL_ROW) {
-      // Control row: Backspace, Space, Confirm
       int currentX = startX;
 
       // Backspace (3 keys wide)
@@ -337,8 +346,8 @@ void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& 
       }
       currentX += bsWidth + keySpacingH;
 
-      // Space (4 keys wide)
-      const int spWidth = 4 * keyW + 3 * keySpacingH;
+      // Space
+      const int spWidth = (state.password ? 2 : 4) * keyW + (state.password ? 1 : 3) * keySpacingH;
       const bool spSelected = state.isOnSpace();
       const int spTextX = currentX + (spWidth - r.getTextWidth(t.uiFontId, "Space")) / 2;
       if (spSelected) {
@@ -347,6 +356,21 @@ void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& 
         r.drawText(t.uiFontId, spTextX, currentY, "Space", t.primaryTextBlack);
       }
       currentX += spWidth + keySpacingH;
+
+      if (state.password) {
+        const int visibilityWidth = 2 * keyW + keySpacingH;
+        const char* label = showPassword ? tr(HIDE_PASSWORD) : tr(SHOW_PASSWORD);
+        int width = r.getTextWidth(t.uiFontId, label);
+        if (width + 12 > visibilityWidth) {
+          label = showPassword ? "Hide" : "Show";
+          width = r.getTextWidth(t.uiFontId, label);
+        }
+        const int textX = currentX + (visibilityWidth - width) / 2;
+        if (state.isOnVisibility()) r.drawText(t.uiFontId, textX - 6, currentY, "[", t.primaryTextBlack);
+        r.drawText(t.uiFontId, textX, currentY, label, t.primaryTextBlack);
+        if (state.isOnVisibility()) r.drawText(t.uiFontId, textX + width, currentY, "]", t.primaryTextBlack);
+        currentX += visibilityWidth + keySpacingH;
+      }
 
       // Confirm (3 keys wide)
       const bool cfSelected = state.isOnConfirm();

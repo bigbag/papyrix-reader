@@ -5,6 +5,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <WiFi.h>
+#include <esp_system.h>
 
 #include <new>
 
@@ -12,6 +13,7 @@
 #include "../core/Core.h"
 #include "../network/PapyrixWebServer.h"
 #include "../network/WifiCredentialStore.h"
+#include "../network/WifiSetupPortal.h"
 #include "../ui/Elements.h"
 #include "ThemeManager.h"
 
@@ -54,6 +56,7 @@ void NetworkState::enter(Core& core) {
   needsRender_ = true;
   goBack_ = false;
   passwordJustEntered_ = false;
+  wifiListView_.phoneSetup = false;
   goCalibreSync_ = false;
   goApp_ = false;
   scanRetryCount_ = 0;
@@ -70,7 +73,7 @@ void NetworkState::enter(Core& core) {
   // Load saved credentials
   WIFI_STORE.loadFromFile();
   modeView_.showSaved = core.pendingSync == SyncMode::WifiSetup;
-  modeView_.itemCount = (WIFI_STORE.getCount() > 0 ? 3 : 2) + (modeView_.showSaved ? 1 : 0);
+  modeView_.itemCount = 3 + (WIFI_STORE.getCount() > 0) + modeView_.showSaved;
   // NtpSync: skip mode select, go straight to WiFi scan (hotspot is useless for NTP)
   if (core.pendingSync == SyncMode::NtpSync) {
     startWifiScan(core);
@@ -83,8 +86,9 @@ void NetworkState::exit(Core& core) {
 
   // Stop web server if running
   stopWebServer(core);
-  memset(keyboardView_.input, 0, sizeof(keyboardView_.input));
-  keyboardView_.inputLen = 0;
+  portal_.reset();
+  setupView_ = {};
+  keyboardView_.clear();
 
   // Don't shutdown WiFi if transitioning to CalibreSync or app that needs connection
   if (!goCalibreSync_ && !goApp_) {
@@ -142,6 +146,12 @@ void NetworkState::handleTap(Core& core, const Event& event) {
     return;
   }
 
+  if (currentScreen_ == NetworkScreen::PhoneSetup) {
+    const int action = ui::touch::semanticButtonBarIndex({event.touch.x, event.touch.y}, width, height, frontLrbc);
+    if (action == 0 || (action == 1 && setupView_.stopFailed)) cancelPhoneSetup(core);
+    return;
+  }
+
   if (currentScreen_ == NetworkScreen::WifiList) {
     const auto hit = wifiListView_.hitTest({event.touch.x, event.touch.y}, width, height,
                                            THEME.itemHeight + THEME.itemSpacing, frontLrbc);
@@ -171,9 +181,7 @@ void NetworkState::handleTap(Core& core, const Event& event) {
     button = Button::Center;
     switch (hit.type) {
       case HitType::Key:
-        keyboardView_.keyboard.cursorY = static_cast<int8_t>(hit.row);
-        keyboardView_.keyboard.cursorX =
-            static_cast<int8_t>(hit.row == 0 ? (hit.column <= 2 ? 1 : (hit.column <= 6 ? 4 : 8)) : hit.column);
+        keyboardView_.selectKey(hit.row, hit.column);
         break;
       case HitType::Select:
         break;
@@ -274,9 +282,9 @@ StateTransition NetworkState::update(Core& core) {
   if (currentScreen_ == NetworkScreen::WifiList && wifiListView_.scanning && scanRetryAt_ == 0) {
     if (core.wifi.isScanComplete()) {
       hal::WifiNetwork networks[ui::WifiListView::MAX_NETWORKS];
-      int count = core.wifi.getScanResults(networks, ui::WifiListView::MAX_NETWORKS);
+      int count = core.wifi.getScanResults(networks, ui::WifiListView::MAX_NETWORKS, !wifiListView_.phoneSetup);
 
-      if (count == 0 && scanRetryCount_ < MAX_SCAN_RETRIES) {
+      if (!wifiListView_.phoneSetup && count == 0 && scanRetryCount_ < MAX_SCAN_RETRIES) {
         scanRetryCount_++;
         LOG_DBG(TAG, "Scan returned 0 results, retry %d/%d", scanRetryCount_, MAX_SCAN_RETRIES);
         wifiListView_.setScanning(true, tr(INITIALIZING_WIFI));
@@ -337,6 +345,9 @@ StateTransition NetworkState::update(Core& core) {
       case NetworkScreen::WifiList:
         handleWifiList(core, e.button);
         break;
+      case NetworkScreen::PhoneSetup:
+        if (e.button == Button::Back || (e.button == Button::Center && setupView_.stopFailed)) cancelPhoneSetup(core);
+        break;
       case NetworkScreen::PasswordEntry:
         handlePasswordEntry(core, e.button);
         break;
@@ -349,6 +360,23 @@ StateTransition NetworkState::update(Core& core) {
       case NetworkScreen::ServerRunning:
         handleServerRunning(core, e.button);
         break;
+    }
+  }
+  if (!goBack_ && !goCalibreSync_ && !goApp_) {
+    if (wifiListView_.phoneSetup && currentScreen_ == NetworkScreen::WifiList && !wifiListView_.scanning)
+      startPhoneSetup(core);
+    if (portal_) {
+      if (portal_->poll(selectedSSID_, keyboardView_.input)) {
+        portal_.reset();
+        setupView_ = {};
+        connectToNetwork(core, selectedSSID_, keyboardView_.input);
+      } else {
+        const bool joined = portal_->joined();
+        if (joined != setupView_.joined) {
+          setupView_.joined = joined;
+          needsRender_ = true;
+        }
+      }
     }
   }
 
@@ -398,6 +426,9 @@ void NetworkState::render(Core& core) {
       case NetworkScreen::WifiList:
         viewNeedsRender = wifiListView_.needsRender;
         break;
+      case NetworkScreen::PhoneSetup:
+        viewNeedsRender = setupView_.needsRender;
+        break;
       case NetworkScreen::PasswordEntry:
         viewNeedsRender = keyboardView_.needsRender;
         break;
@@ -440,6 +471,10 @@ void NetworkState::render(Core& core) {
       ui::render(renderer_, THEME, wifiListView_);
       wifiListView_.needsRender = false;
       break;
+    case NetworkScreen::PhoneSetup:
+      ui::render(renderer_, THEME, setupView_);
+      setupView_.needsRender = false;
+      break;
     case NetworkScreen::PasswordEntry:
       ui::render(renderer_, THEME, keyboardView_);
       keyboardView_.needsRender = false;
@@ -481,9 +516,11 @@ void NetworkState::handleModeSelect(Core& core, Button button) {
         refreshSavedNetworks();
         currentScreen_ = NetworkScreen::SavedNetworks;
         needsRender_ = true;
-      } else if (modeView_.selected < joinIdx) {
+      } else if (modeView_.selected < joinIdx - 1) {
         tryAutoConnect(core);
-      } else if (modeView_.selected == joinIdx) {
+      } else if (modeView_.selected <= joinIdx) {
+        wifiListView_.phoneSetup = modeView_.selected == joinIdx - 1;
+        passwordJustEntered_ = false;
         startWifiScan(core);
         currentScreen_ = NetworkScreen::WifiList;
         needsRender_ = true;
@@ -510,7 +547,7 @@ void NetworkState::refreshSavedNetworks() {
   savedMenu_.items[WIFI_STORE.getCount()] = tr(ADD);
   if (savedMenu_.selected >= savedMenu_.count) savedMenu_.selected = savedMenu_.count - 1;
   savedMenu_.needsRender = true;
-  modeView_.itemCount = (WIFI_STORE.getCount() > 0 ? 3 : 2) + (modeView_.showSaved ? 1 : 0);
+  modeView_.itemCount = 3 + (WIFI_STORE.getCount() > 0) + modeView_.showSaved;
 }
 
 void NetworkState::startEdit(const char* ssid) {
@@ -549,12 +586,7 @@ void NetworkState::handleSavedNetworks(Core& core, Button button) {
     }
     case Button::Center:
       if (savedMenu_.selected == WIFI_STORE.getCount()) {
-        if (WIFI_STORE.getCount() >= WifiCredentialStore::MAX_NETWORKS) {
-          savedMenu_.title = tr(NETWORK_LIMIT);
-          savedMenu_.needsRender = true;
-        } else {
-          startEdit(nullptr);
-        }
+        startEdit(nullptr);
       } else {
         const auto& credential = WIFI_STORE.getCredentials()[savedMenu_.selected];
         snprintf(selectedSSID_, sizeof(selectedSSID_), "%s", credential.ssid);
@@ -689,7 +721,7 @@ void NetworkState::handleEditPassword(Core& core, Button button) {
     } else {
       keyboardView_.clear();
       refreshSavedNetworks();
-      if (!editOriginalSSID_[0]) savedMenu_.selected = WIFI_STORE.getCount() - 1;
+      if (!editOriginalSSID_[0]) savedMenu_.selected = 0;
       currentScreen_ = NetworkScreen::SavedNetworks;
     }
   }
@@ -730,6 +762,10 @@ void NetworkState::handleForgetPrompt(Core& core, Button button) {
 }
 
 void NetworkState::handleWifiList(Core& core, Button button) {
+  if (wifiListView_.phoneSetup) {
+    if (button == Button::Back) cancelPhoneSetup(core);
+    return;
+  }
   switch (button) {
     case Button::Up:
       wifiListView_.moveUp();
@@ -753,8 +789,8 @@ void NetworkState::handleWifiList(Core& core, Button button) {
           connectToNetwork(core, cred->ssid, cred->password);
         } else if (wifiListView_.networks[wifiListView_.selected].secured) {
           keyboardView_.setTitle(tr(ENTER_PASSWORD));
-          keyboardView_.setPassword(true);
           keyboardView_.clear();
+          keyboardView_.setPassword(true);
           keyboardView_.needsRender = true;
           currentScreen_ = NetworkScreen::PasswordEntry;
           needsRender_ = true;
@@ -809,7 +845,10 @@ void NetworkState::handlePasswordEntry(Core& core, Button button) {
 
     case Button::Center:
       if (keyboardView_.confirmKey()) {
-        // Input confirmed - try to connect
+        if (keyboardView_.inputLen == 0) {
+          const auto* saved = WIFI_STORE.findCredential(selectedSSID_);
+          if (saved && saved->password[0]) break;
+        }
         passwordJustEntered_ = true;
         connectToNetwork(core, selectedSSID_, keyboardView_.input);
       }
@@ -817,6 +856,7 @@ void NetworkState::handlePasswordEntry(Core& core, Button button) {
       break;
 
     case Button::Back:
+      keyboardView_.clear();
       currentScreen_ = NetworkScreen::WifiList;
       wifiListView_.needsRender = true;
       needsRender_ = true;
@@ -828,6 +868,20 @@ void NetworkState::handlePasswordEntry(Core& core, Button button) {
 }
 
 void NetworkState::handleConnecting(Core& core, Button button) {
+  if (wifiListView_.phoneSetup) {
+    if (button == Button::Back) {
+      cancelPhoneSetup(core);
+      return;
+    }
+    if (button == Button::Center && connectingView_.status == ui::WifiConnectingView::Status::Failed) {
+      cancelPhoneSetup(core);
+      if (setupView_.stopFailed) return;
+      wifiListView_.phoneSetup = true;
+      startWifiScan(core);
+      currentScreen_ = NetworkScreen::WifiList;
+      return;
+    }
+  }
   if (button == Button::Back) {
     if (connectingView_.buttons.isActive(0)) {
       core.wifi.shutdown();
@@ -848,66 +902,36 @@ void NetworkState::handleConnecting(Core& core, Button button) {
   } else if (button == Button::Center) {
     if (connectingView_.buttons.isActive(1)) {
       if (connectingView_.status == ui::WifiConnectingView::Status::Connected) {
-        if (core.pendingSync == SyncMode::WifiSetup) {
-          if (!WIFI_STORE.hasSavedCredential(selectedSSID_) && passwordJustEntered_) {
-            if (WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input))
-              WIFI_STORE.promoteCredential(selectedSSID_);
-          }
-          startWebServer(core);
-          return;
-        }
-
-        if (core.pendingSync == SyncMode::CalibreWireless) {
-          if (!WIFI_STORE.hasSavedCredential(selectedSSID_) && passwordJustEntered_) {
-            if (WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input))
-              WIFI_STORE.promoteCredential(selectedSSID_);
-          }
-          memset(keyboardView_.input, 0, sizeof(keyboardView_.input));
-          keyboardView_.inputLen = 0;
-          goCalibreSync_ = true;
-          return;
-        }
-
-        if (core.pendingSync == SyncMode::NtpSync) {
-          if (!WIFI_STORE.hasSavedCredential(selectedSSID_) && passwordJustEntered_) {
-            if (WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input))
-              WIFI_STORE.promoteCredential(selectedSSID_);
-          }
-          memset(keyboardView_.input, 0, sizeof(keyboardView_.input));
-          keyboardView_.inputLen = 0;
-          goApp_ = true;
-          return;
-        }
-
-        if (core.pendingSync == SyncMode::PrinterSetup) {
-          if (!WIFI_STORE.hasSavedCredential(selectedSSID_) && passwordJustEntered_) {
-            if (WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input))
-              WIFI_STORE.promoteCredential(selectedSSID_);
-          }
-          memset(keyboardView_.input, 0, sizeof(keyboardView_.input));
-          keyboardView_.inputLen = 0;
-          goApp_ = true;
-          return;
-        }
-
-        if (core.pendingSync == SyncMode::LocalsendSetup) {
-          if (!WIFI_STORE.hasSavedCredential(selectedSSID_) && passwordJustEntered_) {
-            if (WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input))
-              WIFI_STORE.promoteCredential(selectedSSID_);
-          }
-          memset(keyboardView_.input, 0, sizeof(keyboardView_.input));
-          keyboardView_.inputLen = 0;
-          goApp_ = true;
-          return;
-        }
-
-        if (!WIFI_STORE.hasSavedCredential(selectedSSID_) && passwordJustEntered_) {
+        const auto* credential = WIFI_STORE.findCredential(selectedSSID_);
+        const bool changed = (wifiListView_.phoneSetup || passwordJustEntered_) &&
+                             (!credential || strcmp(credential->password, keyboardView_.input) != 0);
+        if (changed && core.pendingSync == SyncMode::FileTransfer && (credential || keyboardView_.input[0])) {
           confirmView_.setTitle(tr(SAVE_PASSWORD_Q));
           confirmView_.setMessage(tr(SAVE_PASSWORD_MSG));
           confirmView_.selectYes();
           confirmView_.needsRender = true;
           currentScreen_ = NetworkScreen::SavePrompt;
           needsRender_ = true;
+          return;
+        }
+        if (changed && !WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input)) {
+          LOG_ERR(TAG, "Could not save connected network");
+          if (core.pendingSync == SyncMode::WifiSetup) {
+            keyboardView_.clear();
+            core.wifi.shutdown();
+            connectingView_.setFailed(tr(SAVE_FAILED));
+            needsRender_ = true;
+            return;
+          }
+        } else if (!changed && credential && !WIFI_STORE.promoteCredential(selectedSSID_)) {
+          LOG_ERR(TAG, "Could not save connected network priority");
+        }
+        keyboardView_.clear();
+        if (core.pendingSync == SyncMode::CalibreWireless) {
+          goCalibreSync_ = true;
+        } else if (core.pendingSync == SyncMode::NtpSync || core.pendingSync == SyncMode::PrinterSetup ||
+                   core.pendingSync == SyncMode::LocalsendSetup) {
+          goApp_ = true;
         } else {
           startWebServer(core);
         }
@@ -918,6 +942,8 @@ void NetworkState::handleConnecting(Core& core, Button button) {
           actionsMenu_.needsRender = true;
         } else {
           keyboardView_.clear();
+          keyboardView_.setPassword(true);
+          keyboardView_.setTitle(tr(ENTER_PASSWORD));
           keyboardView_.needsRender = true;
           currentScreen_ = NetworkScreen::PasswordEntry;
         }
@@ -940,30 +966,16 @@ void NetworkState::handleSavePrompt(Core& core, Button button) {
       break;
 
     case Button::Center:
-      if (confirmView_.isYesSelected()) {
-        if (WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input)) WIFI_STORE.promoteCredential(selectedSSID_);
+      if (confirmView_.isYesSelected() && !WIFI_STORE.addCredential(selectedSSID_, keyboardView_.input)) {
+        confirmView_.setTitle(tr(SAVE_FAILED));
+        confirmView_.needsRender = true;
+        needsRender_ = true;
+        break;
       }
-      if (core.pendingSync == SyncMode::NtpSync) {
-        goApp_ = true;
-      } else if (core.pendingSync == SyncMode::PrinterSetup) {
-        goApp_ = true;
-      } else if (core.pendingSync == SyncMode::LocalsendSetup) {
-        goApp_ = true;
-      } else {
-        startWebServer(core);
-      }
-      break;
-
+      [[fallthrough]];
     case Button::Back:
-      if (core.pendingSync == SyncMode::NtpSync) {
-        goApp_ = true;
-      } else if (core.pendingSync == SyncMode::PrinterSetup) {
-        goApp_ = true;
-      } else if (core.pendingSync == SyncMode::LocalsendSetup) {
-        goApp_ = true;
-      } else {
-        startWebServer(core);
-      }
+      keyboardView_.clear();
+      startWebServer(core);
       break;
 
     default:
@@ -1037,12 +1049,8 @@ void NetworkState::updateConnection(Core& core) {
   char ip[16];
   core.wifi.getIpAddress(ip, sizeof(ip));
   connectingView_.setConnected(ip);
-  if (WIFI_STORE.hasSavedCredential(selectedSSID_)) {
-    if (!WIFI_STORE.promoteCredential(selectedSSID_)) LOG_ERR(TAG, "Could not save connected network priority");
-    if (connectingFromSaved_) savedMenu_.selected = 0;
-  }
   needsRender_ = true;
-  if (autoConnectIndex_ >= 0) {
+  if (autoConnectIndex_ >= 0 || core.pendingSync == SyncMode::WifiSetup || core.pendingSync == SyncMode::FileTransfer) {
     autoConnectIndex_ = -1;
     handleConnecting(core, Button::Center);
   }
@@ -1055,6 +1063,42 @@ void NetworkState::tryAutoConnect(Core& core) {
   autoConnectIndex_ = 0;
   const auto& credential = WIFI_STORE.getCredentials()[0];
   connectToNetwork(core, credential.ssid, credential.password);
+}
+
+void NetworkState::startPhoneSetup(Core& core) {
+  snprintf(setupView_.password, sizeof(setupView_.password), "%08lx%04lx", static_cast<unsigned long>(esp_random()),
+           static_cast<unsigned long>(esp_random() & 0xffff));
+  needsRender_ = true;
+  if (core.wifi.startAP(ui::WifiSetupView::SSID, setupView_.password).ok()) {
+    portal_.reset(new (std::nothrow) WifiSetupPortal());
+    if (portal_ && portal_->begin(wifiListView_)) {
+      currentScreen_ = NetworkScreen::PhoneSetup;
+      return;
+    }
+    portal_.reset();
+    core.wifi.shutdown();
+  }
+  connectingView_.setSsid(ui::WifiSetupView::SSID);
+  connectingView_.setFailed(tr(HOTSPOT_FAILED));
+  currentScreen_ = NetworkScreen::Connecting;
+}
+
+void NetworkState::cancelPhoneSetup(Core& core) {
+  portal_.reset();
+  core.wifi.shutdown();
+  setupView_ = {};
+  connectionStarted_ = false;
+  keyboardView_.clear();
+  if (core.wifi.isInitialized()) {
+    setupView_.stopFailed = true;
+    currentScreen_ = NetworkScreen::PhoneSetup;
+    needsRender_ = true;
+    return;
+  }
+  wifiListView_.phoneSetup = false;
+  wifiListView_.setScanning(false);
+  currentScreen_ = NetworkScreen::ModeSelect;
+  needsRender_ = true;
 }
 
 void NetworkState::startHotspot(Core& core) {

@@ -7,21 +7,42 @@
 #include <builtinFonts/ui_12.h>
 #include <builtinFonts/ui_bold_12.h>
 
-#include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 
 #include "../settings/MurphyM4SettingsFixture.h"
 #include "network/PapyrixWebServer.h"
 #include "network/WifiCredentialStore.h"
+#include "network/WifiSetupPortal.h"
 #include "states/NetworkState.h"
 #include "test_utils.h"
+#include "PasswordVisibility.h"
 
 namespace {
 int serverStarts = 0;
+bool portalRunning = false;
+bool failPortal = false;
+bool submitted = false;
+const char* submittedSsid = "First";
+const char* submittedPassword = "replacement";
 }
 
 namespace papyrix {
+WifiSetupPortal::~WifiSetupPortal() { portalRunning = false; }
+bool WifiSetupPortal::begin(const ui::WifiListView&) {
+  if (failPortal) return false;
+  portalRunning = true;
+  return true;
+}
+bool WifiSetupPortal::joined() const { return true; }
+bool WifiSetupPortal::poll(char* ssid, char* password) {
+  if (!submitted) return false;
+  submitted = false;
+  strcpy(ssid, submittedSsid);
+  strcpy(password, submittedPassword);
+  return true;
+}
 PapyrixWebServer::PapyrixWebServer() = default;
 PapyrixWebServer::~PapyrixWebServer() = default;
 void PapyrixWebServer::begin() {
@@ -34,6 +55,7 @@ void PapyrixWebServer::handleClient() {}
 
 int main(int argc, char** argv) {
   TestUtils::TestRunner runner("Network connection cancellation and handoff");
+  testPasswordVisibility(runner);
   auto& core = papyrix::core;
   auto& store = papyrix::WIFI_STORE;
   auto prepare = [&](papyrix::SyncMode purpose) {
@@ -41,12 +63,16 @@ int main(int argc, char** argv) {
     WiFi.reset();
     SdMan.reset();
     store.clearAll();
-    assert(store.addCredential("First", "first-password"));
-    assert(store.addCredential("Second", "second-password"));
+    if (!store.addCredential("Second", "second-password") || !store.addCredential("First", "first-password"))
+      throw std::runtime_error("cannot prepare saved networks");
     core.pendingSync = purpose;
     core.pendingAppId = -1;
     testSetManualMillis(0);
     serverStarts = 0;
+    failPortal = false;
+    submitted = false;
+    submittedSsid = "First";
+    submittedPassword = "replacement";
   };
   GfxRenderer renderer(core.display);
   renderer.begin();
@@ -64,22 +90,491 @@ int main(int argc, char** argv) {
     for (int y = 0; y < renderer.getScreenHeight(); ++y) {
       for (int x = 0; x < renderer.getScreenWidth(); ++x) {
         papyrix::board::PanelPoint point{};
-        assert(papyrix::board::panelFromLogical(
-            static_cast<papyrix::board::DisplayOrientation>(renderer.getOrientation()), 800, 480, x, y, point));
+        if (!papyrix::board::panelFromLogical(
+                static_cast<papyrix::board::DisplayOrientation>(renderer.getOrientation()), 800, 480, x, y, point))
+          throw std::runtime_error("invalid display coordinates");
         file << ((core.display.getFrameBuffer()[point.y * 100 + point.x / 8] & (0x80 >> (point.x % 8))) ? 0 : 1) << ' ';
       }
       file << '\n';
     }
-    assert(file.good());
+    if (!file.good()) throw std::runtime_error("cannot save test image");
+  };
+  auto push = [&](const papyrix::Event& event) {
+    if (!core.events.push(event)) throw std::runtime_error("input queue full");
+  };
+  auto pushTap = [&](ui::touch::Rect bounds) {
+    push(papyrix::Event::tap({int16_t(bounds.x + bounds.width / 2), int16_t(bounds.y + bounds.height / 2)}));
   };
   auto press = [&](papyrix::NetworkState& state, papyrix::Button button) {
-    assert(core.events.push(papyrix::Event::buttonPress(button)));
+    push(papyrix::Event::buttonPress(button));
     return state.update(core);
   };
   using papyrix::Button;
   using papyrix::StateId;
   using papyrix::SyncMode;
+  auto pushBack = [&](bool touch) {
+    if (touch)
+      pushTap(ui::buttonBarButtonBounds(renderer, core.settings.frontButtonLayout == papyrix::Settings::FrontLRBC ? 2 : 0));
+    else
+      push(papyrix::Event::buttonPress(Button::Back));
+  };
 
+  auto openPhoneSetup = [&](papyrix::NetworkState& state) {
+    state.enter(core);
+    if (core.pendingSync == SyncMode::WifiSetup) press(state, Button::Down);
+    if (store.getCount()) press(state, Button::Down);
+    press(state, Button::Center);
+    state.update(core);
+  };
+  auto fillStore = [&]() {
+    for (int i = store.getCount(); i < papyrix::WifiCredentialStore::MAX_NETWORKS; ++i) {
+      if (!store.addCredential(std::to_string(i).c_str(), "password")) throw std::runtime_error("cannot fill Recent");
+    }
+  };
+
+  {
+    prepare(SyncMode::FileTransfer);
+    store.clearAll();
+    WiFi.scanCount = WIFI_SCAN_RUNNING;
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    press(state, Button::Back);
+    WiFi.scanCount = 1;
+    state.update(core);
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF && !portalRunning && WiFi.attemptedSsids.empty(),
+                      "a late scan result cannot reopen cancelled phone setup");
+    press(state, Button::Center);
+    state.update(core);
+    runner.expectTrue(portalRunning, "phone setup is the first transfer option without saved networks");
+    state.exit(core);
+    runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "leaving the active portal releases the radio");
+  }
+  {
+    prepare(SyncMode::WifiSetup);
+    store.clearAll();
+    WiFi.scanCount = WIFI_SCAN_FAILED;
+    WiFi.failAP = true;
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "failed phone hotspot leaves the radio off");
+    WiFi.failAP = false;
+    failPortal = true;
+    press(state, Button::Center);
+    state.update(core);
+    runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "portal startup failure stops the hotspot");
+    failPortal = false;
+    press(state, Button::Center);
+    state.update(core);
+    runner.expectTrue(portalRunning, "manual phone entry remains available when scanning fails");
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(serverStarts == 1 && store.getCount() == 1 && store.loadFromFile() &&
+                          store.hasSavedCredential("First") && WiFi.getMode() == WIFI_STA,
+                      "first phone setup persists a manual network and opens the admin server without Done");
+    state.exit(core);
+  }
+  for (const bool save : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submittedSsid = "New protected";
+    submittedPassword = "new-password";
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(core.wifi.isConnected() && !serverStarts && !store.hasSavedCredential(submittedSsid),
+                      "new protected phone connection asks before saving or starting the server");
+    if (!save) press(state, Button::Right);
+    if (save) {
+      SdMan.setSyncResult(false);
+      press(state, Button::Center);
+      runner.expectTrue(!serverStarts && !store.hasSavedCredential(submittedSsid),
+                        "save failure keeps the prompt open without saving credentials");
+      SdMan.setSyncResult(true);
+    }
+    press(state, Button::Center);
+    runner.expectTrue(serverStarts == 1 && store.loadFromFile() &&
+                          store.hasSavedCredential(submittedSsid) == save,
+                      save ? "Yes saves and opens file transfer" : "No opens file transfer without saving");
+    state.exit(core);
+  }
+  for (const char* previous : {"second-password", ""}) {
+    for (const auto answer : {Button::Center, Button::Right, Button::Back}) {
+      prepare(SyncMode::FileTransfer);
+      if (!store.updateCredential("Second", "Second", previous)) return 1;
+      papyrix::NetworkState state(renderer);
+      openPhoneSetup(state);
+      submittedSsid = "Second";
+      submitted = true;
+      state.update(core);
+      runner.expectTrue(core.wifi.isConnected() && !serverStarts && store.loadFromFile() &&
+                            std::string(store.findCredential("Second")->password) == previous &&
+                            std::string(store.getCredentials()[0].ssid) == "First",
+                        "a replacement waits for consent before changing the saved password or priority");
+      press(state, answer);
+      if (answer == Button::Right) press(state, Button::Center);
+      const bool save = answer == Button::Center;
+      runner.expectTrue(serverStarts == 1 && store.loadFromFile() &&
+                            std::string(store.findCredential("Second")->password) == (save ? submittedPassword : previous) &&
+                            std::string(store.getCredentials()[0].ssid) == (save ? "Second" : "First"),
+                        "only Yes saves and promotes the replacement, and all answers start file transfer");
+      state.exit(core);
+    }
+  }
+  {
+    prepare(SyncMode::FileTransfer);
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submittedPassword = "first-password";
+    submitted = true;
+    SdMan.setSyncResult(false);
+    state.update(core);
+    runner.expectTrue(serverStarts == 1 && core.wifi.isConnected(),
+                      "an unchanged phone password starts file transfer without a prompt or a rewrite");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::WifiSetup);
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submittedSsid = "Second";
+    submittedPassword = "second-password";
+    submitted = true;
+    SdMan.setSyncResult(false);
+    state.update(core);
+    runner.expectTrue(serverStarts == 1 && core.wifi.isConnected() && store.loadFromFile() &&
+                          std::string(store.getCredentials()[0].ssid) == "First",
+                      "failure to promote an unchanged Settings network does not stop WiFi");
+    state.exit(core);
+  }
+  for (const bool touch : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    store.clearAll();
+    WiFi.scanCount = WIFI_SCAN_RUNNING;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    press(state, Button::Center);
+    WiFi.scanCount = 1;
+    pushBack(touch);
+    state.update(core);
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF && !portalRunning && WiFi.apStarts == 0,
+                      "cancellation at scan completion does not start the phone hotspot");
+    state.exit(core);
+  }
+  for (const bool touch : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submitted = true;
+    pushBack(touch);
+    state.update(core);
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF && WiFi.attemptedSsids.empty() && !serverStarts,
+                      "cancellation at phone submission does not start a station connection");
+    state.exit(core);
+  }
+  for (const bool afterSubmission : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    runner.expectEq(0, WiFi.synchronousScans, "phone setup does not synchronously rescan an empty result");
+    WiFi.failMode = true;
+    if (afterSubmission) {
+      submitted = true;
+      state.update(core);
+    }
+    press(state, Button::Back);
+    capture(state, "stop-failed.pbm");
+    runner.expectTrue(core.wifi.isAPMode() && WiFi.getMode() == WIFI_AP && !portalRunning &&
+                          WiFi.attemptedSsids.empty() && !serverStarts,
+                      "failed shutdown reports the active radio without offering a dead portal");
+    WiFi.failMode = false;
+    press(state, afterSubmission ? Button::Center : Button::Back);
+    runner.expectTrue(!core.wifi.isAPMode() && WiFi.getMode() == WIFI_OFF && !portalRunning,
+                      "Back and Retry stop the hotspot without restarting setup");
+    state.exit(core);
+  }
+  for (const bool stillBlocked : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    WiFi.failMode = true;
+    submitted = true;
+    state.update(core);
+    WiFi.failMode = stillBlocked;
+    WiFi.scanCount = WIFI_SCAN_RUNNING;
+    press(state, Button::Center);
+    if (stillBlocked) {
+      runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_AP, "failed Retry keeps the shutdown error");
+      WiFi.failMode = false;
+      press(state, Button::Center);
+      runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "shutdown Retry only stops the radio");
+    } else {
+      runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_STA, "Retry stops the old hotspot before scanning");
+      WiFi.scanCount = 1;
+      state.update(core);
+      runner.expectTrue(portalRunning && WiFi.getMode() == WIFI_AP, "the new hotspot waits for the scan to finish");
+    }
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::FileTransfer);
+    store.clearAll();
+    WiFi.scanCount = WIFI_SCAN_FAILED;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    press(state, Button::Center);
+    runner.expectTrue(portalRunning, "immediate scan failure starts phone setup in the selection frame");
+    state.exit(core);
+  }
+  for (const bool cancel : {true, false}) {
+    prepare(SyncMode::FileTransfer);
+    WiFi.connectDelayMs = 20000;
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(!portalRunning && WiFi.attemptActive && !serverStarts &&
+                          std::string(store.findCredential("First")->password) == "first-password",
+                      "pending station connection has not committed the submitted password");
+    if (cancel) press(state, Button::Back);
+    delay(20000);
+    state.update(core);
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF && !serverStarts && store.loadFromFile() &&
+                          std::string(store.findCredential("First")->password) == "first-password",
+                      cancel ? "cancel prevents a late credential update" : "timeout prevents a late credential update");
+    press(state, Button::Center);
+    state.update(core);
+    runner.expectTrue(portalRunning, "phone setup restarts after cancellation or timeout");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::FileTransfer);
+    WiFi.scanCount = 1;
+    WiFi.scannedSsid = "First";
+    WiFi.failBegin = true;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    press(state, Button::Down);
+    press(state, Button::Down);
+    press(state, Button::Center);
+    press(state, Button::Center);
+    WiFi.failBegin = false;
+    press(state, Button::Center);
+    pushTap(ui::KeyboardView{}.keyBounds(0, 8, renderer.getScreenWidth(), THEME.screenMarginSide));
+    state.update(core);
+    runner.expectTrue(!serverStarts && WiFi.attemptedSsids.size() == 1 && store.loadFromFile() &&
+                          std::string(store.getCredentials()[0].password) == "first-password",
+                      "an empty retry cannot erase a saved password for an SSID that now scans as open");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::NtpSync);
+    fillStore();
+    WiFi.scanCount = 1;
+    WiFi.scannedSsid = "Clock";
+    WiFi.scannedEncryption = WIFI_AUTH_WPA2_PSK;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    press(state, Button::Center);
+    for (int i = 0; i < 8; ++i) press(state, Button::Center);
+    pushTap(ui::KeyboardView{}.keyBounds(0, 8, renderer.getScreenWidth(), THEME.screenMarginSide));
+    state.update(core);
+    runner.expectTrue(press(state, Button::Center).next == StateId::AppLauncher && store.loadFromFile() &&
+                          store.getCount() == 8 && !store.hasSavedCredential("Second") &&
+                          std::string(store.getCredentials()[0].ssid) == "Clock",
+                      "Clock saves a new password in a full list and keeps the station");
+    state.exit(core);
+    runner.expectTrue(core.wifi.isConnected(), "Clock inherits the connected station");
+  }
+  for (const auto answer : {Button::Right, Button::Back}) {
+    prepare(SyncMode::FileTransfer);
+    fillStore();
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submittedSsid = "Ninth";
+    submitted = true;
+    state.update(core);
+    press(state, answer);
+    if (answer == Button::Right) press(state, Button::Center);
+    runner.expectTrue(serverStarts == 1 && store.loadFromFile() && store.getCount() == 8 &&
+                          store.hasSavedCredential("Second") && !store.hasSavedCredential("Ninth"),
+                      "declining a password save does not evict a network");
+    state.exit(core);
+  }
+  for (const bool secured : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    fillStore();
+    if (!store.promoteCredential("Second")) return 1;
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    submittedSsid = "Ninth";
+    submittedPassword = secured ? "new-password" : "";
+    submitted = true;
+    SdMan.setRenameFailOnCall(3);
+    state.update(core);
+    if (secured) {
+      runner.expectTrue(!serverStarts && store.hasSavedCredential("First"), "replacement waits for consent");
+      SdMan.setSyncResult(false);
+      press(state, Button::Center);
+      runner.expectTrue(!serverStarts && store.hasSavedCredential("First"), "failed replacement keeps the last network");
+      SdMan.setSyncResult(true);
+      press(state, Button::Center);
+    }
+    runner.expectTrue(serverStarts == 1 && core.wifi.isConnected() && store.loadFromFile() &&
+                          store.getCount() == papyrix::WifiCredentialStore::MAX_NETWORKS &&
+                          std::string(store.getCredentials()[0].ssid) == "Ninth" &&
+                          std::string(store.getCredentials()[0].password) == submittedPassword &&
+                          !store.hasSavedCredential("First") && store.hasSavedCredential("Second"),
+                      "phone transfer replaces the last network in Recent and promotes the new one");
+    state.exit(core);
+  }
+  for (const auto purpose : {SyncMode::WifiSetup, SyncMode::CalibreWireless, SyncMode::PrinterSetup,
+                             SyncMode::LocalsendSetup, SyncMode::FileTransfer}) {
+    for (const bool writeFails : {false, true}) {
+      prepare(purpose);
+      fillStore();
+      papyrix::NetworkState state(renderer);
+      openPhoneSetup(state);
+      submittedSsid = "Ninth";
+      if (purpose == SyncMode::FileTransfer) submittedPassword = "";
+      submitted = true;
+      SdMan.setSyncResult(!writeFails);
+      state.update(core);
+      const bool transfer = purpose == SyncMode::WifiSetup || purpose == SyncMode::FileTransfer;
+      if (!transfer) {
+        const auto destination = purpose == SyncMode::CalibreWireless ? StateId::CalibreSync : StateId::AppLauncher;
+        runner.expectTrue(!serverStarts && !portalRunning && press(state, Button::Center).next == destination,
+                          "phone setup returns to the requesting app even if saving fails");
+      }
+      SdMan.setSyncResult(true);
+      runner.expectTrue(store.loadFromFile() && store.getCount() == 8 &&
+                            store.hasSavedCredential("Second") == writeFails &&
+                            std::string(store.getCredentials()[0].ssid) == (writeFails ? "7" : "Ninth"),
+                        "phone setup replaces only the last network and only after a successful write");
+      if (purpose == SyncMode::WifiSetup && writeFails) {
+        runner.expectTrue(WiFi.getMode() == WIFI_OFF && !serverStarts, "Settings requires a saved network");
+        press(state, Button::Center);
+        state.update(core);
+        submittedSsid = "First";
+        submitted = true;
+        state.update(core);
+        runner.expectTrue(store.loadFromFile() && store.hasSavedCredential("Second") &&
+                              std::string(store.getCredentials()[0].ssid) == "First" &&
+                              std::string(store.getCredentials()[0].password) == "replacement",
+                          "retry updates an existing network without eviction");
+      }
+      if (transfer) {
+        runner.expectTrue(serverStarts == 1 && core.wifi.isConnected(), "transfer opens without Done");
+        state.exit(core);
+      } else {
+        state.exit(core);
+        runner.expectTrue(core.wifi.isConnected() && WiFi.getMode() == WIFI_STA, "the app inherits the live station");
+      }
+    }
+  }
+  {
+    prepare(SyncMode::WifiSetup);
+    fillStore();
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    press(state, Button::Center);
+    for (int i = 0; i < 8; ++i) press(state, Button::Down);
+    capture(state, "full-recent.pbm");
+    press(state, Button::Center);
+    for (const int column : {0, 8, 8}) {
+      pushTap(ui::KeyboardView{}.keyBounds(column == 0 ? 1 : 0, column, renderer.getScreenWidth(),
+                                           THEME.screenMarginSide));
+      state.update(core);
+    }
+    runner.expectTrue(store.loadFromFile() && store.getCount() == 8 && !store.hasSavedCredential("Second") &&
+                          std::string(store.getCredentials()[0].ssid) == "a" && WiFi.attemptedSsids.empty(),
+                      "Saved networks adds an open network to a full list without connecting");
+    state.exit(core);
+  }
+
+  {
+    papyrix::NetworkState state(renderer);
+    auto clockPicker = [&]() {
+      prepare(SyncMode::NtpSync);
+      WiFi.scanCount = 1;
+      state.enter(core);
+      state.update(core);
+      capture(state, "clock-picker.pbm");
+      const auto* frame = core.display.getFrameBuffer();
+      std::vector<uint8_t> pixels(frame, frame + 800 * 480 / 8);
+      state.exit(core);
+      return pixels;
+    };
+    const auto expected = clockPicker();
+    prepare(SyncMode::FileTransfer);
+    WiFi.scanCount = 1;
+    state.enter(core);
+    press(state, Button::Down);
+    press(state, Button::Center);
+    state.update(core);
+    runner.expectTrue(portalRunning, "the phone portal starts before cancellation");
+    press(state, Button::Back);
+    WiFi.failAP = true;
+    press(state, Button::Down);
+    press(state, Button::Down);
+    press(state, Button::Center);
+    press(state, Button::Back);
+    capture(state, "picker-after-hotspot-failure.pbm");
+    runner.expectTrue(memcmp(core.display.getFrameBuffer(), expected.data(), expected.size()) == 0,
+                      "Back after hotspot failure restores the normal picker after phone setup cancellation");
+    press(state, Button::Back);
+    press(state, Button::Back);
+    state.exit(core);
+    runner.expectTrue(clockPicker() == expected, "Clock keeps its scan and connect controls after phone setup");
+  }
+  {
+    prepare(SyncMode::WifiSetup);
+    WiFi.scanCount = 1;
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    runner.expectTrue(portalRunning && WiFi.getMode() == WIFI_AP && WiFi.apPassword.size() == 12 && !serverStarts,
+                      "phone setup starts a protected hotspot without file access");
+    press(state, Button::Back);
+    runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "Back closes phone setup");
+    press(state, Button::Center);
+    state.update(core);
+    WiFi.failBegin = true;
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF &&
+                          std::string(store.findCredential("First")->password) == "first-password",
+                      "a failed phone connection preserves saved credentials");
+    WiFi.failBegin = false;
+    press(state, Button::Center);
+    state.update(core);
+    runner.expectTrue(portalRunning, "Retry restarts phone setup");
+    SdMan.setSyncResult(false);
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF &&
+                          std::string(store.findCredential("First")->password) == "first-password",
+                      "a storage failure rolls back the password and allows retry");
+    SdMan.setSyncResult(true);
+    press(state, Button::Center);
+    state.update(core);
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(!portalRunning && core.wifi.isConnected() && serverStarts == 1 &&
+                          std::string(store.findCredential("First")->password) == "replacement",
+                      "phone setup replaces credentials only after connection");
+    runner.expectTrue(press(state, Button::Back).next == StateId::Settings, "Back closes the server after phone setup");
+    state.exit(core);
+    prepare(SyncMode::FileTransfer);
+    WiFi.scanCount = 1;
+    openPhoneSetup(state);
+    submittedSsid = "Guest";
+    submittedPassword = "";
+    submitted = true;
+    state.update(core);
+    runner.expectTrue(serverStarts == 1 && store.hasSavedCredential("Guest") &&
+                          std::string(store.getCredentials()[0].ssid) == "Guest",
+                      "phone setup saves an open network and makes it first");
+    state.exit(core);
+  }
   {
     prepare(SyncMode::WifiSetup);
     WiFi.connectDelayMs = 60000;
@@ -158,16 +653,14 @@ int main(int argc, char** argv) {
     press(state, Button::Center);
     press(state, Button::Center);
     press(state, Button::Center);
-    runner.expectTrue(core.wifi.isConnected() && serverStarts == 0,
-                      "manual success waits for Done before opening the web server");
-    capture(state, "connected.pbm");
-    press(state, Button::Center);
-    runner.expectEq(1, serverStarts, "Done starts the web server after a manual connection");
+    runner.expectTrue(core.wifi.isConnected() && serverStarts == 1,
+                      "a manual connection opens the web server without waiting for Done");
     state.exit(core);
     runner.expectEq(WIFI_OFF, WiFi.getMode(), "leaving WiFi setup releases the radio");
   }
   for (const uint8_t layout : {papyrix::Settings::FrontBCLR, papyrix::Settings::FrontLRBC}) {
     prepare(SyncMode::WifiSetup);
+    fillStore();
     WiFi.scanCount = 1;
     WiFi.scannedSsid = "Secured";
     WiFi.scannedEncryption = WIFI_AUTH_WPA2_PSK;
@@ -178,14 +671,18 @@ int main(int argc, char** argv) {
     state.enter(core);
     press(state, Button::Down);
     press(state, Button::Down);
+    press(state, Button::Down);
     press(state, Button::Center);
     press(state, Button::Center);
     const bool lrbc = layout == papyrix::Settings::FrontLRBC;
+    if (lrbc) {
+      I18N.setOverride("SHOW_PASSWORD", "Show the password that I just entered");
+      I18N.setOverride("HIDE_PASSWORD", "Hide the password that I just entered");
+    }
     capture(state, lrbc ? "password-lrbc.pbm" : "password-bclr.pbm");
 
     const auto tap = [&](ui::touch::Rect bounds) {
-      assert(core.events.push(papyrix::Event::tap(
-          {int16_t(bounds.x + bounds.width / 2), int16_t(bounds.y + bounds.height / 2)})));
+      pushTap(bounds);
       state.update(core);
     };
     const auto tapKey = [&](int row, int column) {
@@ -200,10 +697,14 @@ int main(int argc, char** argv) {
     tap(right);
     tap(right);
     tap(select);
+    tapKey(0, 5);
+    capture(state, lrbc ? "visible-lrbc.pbm" : "visible-bclr.pbm");
+    if (lrbc) I18N.resetToDefaults();
     tapKey(0, 8);
-    press(state, Button::Center);
+    if (!store.loadFromFile()) return 1;
     const auto* credential = store.findCredential("Secured");
-    runner.expectTrue(credential && std::string(credential->password) == "bac",
+    runner.expectTrue(credential && std::string(credential->password) == "bac" && store.getCount() == 8 &&
+                          !store.hasSavedCredential("Second") && credential == store.getCredentials(),
                       lrbc ? "LRBC keyboard footer enters the selected characters"
                            : "BCLR keyboard footer enters the selected characters");
 
@@ -218,12 +719,13 @@ int main(int argc, char** argv) {
     papyrix::NetworkState state(renderer);
     state.enter(core);
     press(state, Button::Down);
+    press(state, Button::Down);
     press(state, Button::Center);
     press(state, Button::Center);
-    assert(core.wifi.isConnected());
+    runner.expectTrue(core.wifi.isConnected(), "station connects before the handoff");
 
-    assert(core.events.push(papyrix::Event::buttonPress(Button::Center)));
-    assert(core.events.push(papyrix::Event::buttonPress(Button::Back)));
+    push(papyrix::Event::buttonPress(Button::Center));
+    push(papyrix::Event::buttonPress(Button::Back));
     const auto next = state.update(core).next;
     const auto destination = purpose == SyncMode::CalibreWireless ? StateId::CalibreSync : StateId::AppLauncher;
     runner.expectTrue(next == destination, "Done commits the selected WiFi handoff before queued Back");

@@ -39,7 +39,7 @@ class WifiRadio {
   // WiFi scanning
   Result<void> startScan();
   bool isScanComplete() const;
-  int getScanResults(WifiNetwork* out, int maxCount);
+  int getScanResults(WifiNetwork* out, int maxCount, bool synchronousFallback = true);
 
   // Access Point mode
   Result<void> startAP(const char* ssid, const char* password = nullptr);

@@ -291,6 +291,12 @@ Touch:
 
 `KeyboardView`
 
+### Visible password
+
+<img src="images/screens/x4/keyboard-visible.png" alt="Visible password" width="240">
+
+`KeyboardView`
+
 ## Network
 
 ### Network mode
@@ -298,6 +304,30 @@ Touch:
 <img src="images/screens/x4/network-mode.png" alt="Network mode" width="240">
 
 `NetworkModeView`
+
+### Phone setup scan
+
+<img src="images/screens/x4/wifi-phone-scanning.png" alt="Phone setup scan" width="240">
+
+`WifiListView`
+
+### Phone setup
+
+<img src="images/screens/x4/wifi-phone.png" alt="Phone setup" width="240">
+
+`WifiSetupView`
+
+### Phone connected
+
+<img src="images/screens/x4/wifi-phone-joined.png" alt="Phone connected" width="240">
+
+`WifiSetupView`
+
+### Hotspot shutdown failed
+
+<img src="images/screens/x4/wifi-phone-stop-failed.png" alt="Hotspot shutdown failed" width="240">
+
+`WifiSetupView`
 
 ### Saved networks
 

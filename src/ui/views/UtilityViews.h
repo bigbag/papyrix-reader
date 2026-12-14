@@ -112,6 +112,7 @@ struct KeyboardView {
   uint8_t inputLen = 0;
   KeyboardState keyboard;
   bool isPassword = false;
+  bool showPassword = false;
   bool needsRender = true;
 
   void setTitle(const char* t) {
@@ -119,7 +120,18 @@ struct KeyboardView {
     title[MAX_TITLE_LEN - 1] = '\0';
   }
 
-  void setPassword(bool pw) { isPassword = pw; }
+  void setPassword(bool pw) {
+    isPassword = pw;
+    keyboard.password = pw && inputLen == 0;
+    showPassword = false;
+    needsRender = true;
+  }
+
+  void selectKey(int row, int column) {
+    keyboard.cursorY = static_cast<int8_t>(row);
+    keyboard.cursorX = static_cast<int8_t>(column);
+    needsRender = true;
+  }
 
   void appendChar(char c) {
     if (inputLen < MAX_INPUT_LEN - 1) {
@@ -132,13 +144,16 @@ struct KeyboardView {
   void backspace() {
     if (inputLen > 0) {
       input[--inputLen] = '\0';
+      if (inputLen == 0) keyboard.password = isPassword;
       needsRender = true;
     }
   }
 
   void clear() {
-    input[0] = '\0';
+    memset(input, 0, sizeof(input));
     inputLen = 0;
+    showPassword = false;
+    keyboard.password = isPassword;
     needsRender = true;
   }
 
@@ -164,6 +179,11 @@ struct KeyboardView {
 
   // Returns true if confirm was pressed
   bool confirmKey() {
+    if (keyboard.isOnVisibility()) {
+      showPassword = !showPassword;
+      needsRender = true;
+      return false;
+    }
     char c = getKeyboardChar(keyboard);
     if (c == CTRL_BACKSPACE) {
       backspace();
@@ -206,7 +226,10 @@ struct KeyboardView {
     }
     for (int row = 0; row < KeyboardState::NUM_ROWS; ++row) {
       for (int column = 0; column < KeyboardState::KEYS_PER_ROW; ++column) {
-        if (keyBounds(row, column, screenWidth, screenMarginSide).contains(point)) {
+        auto bounds = keyBounds(row, column, screenWidth, screenMarginSide);
+        if (row == KeyboardState::CONTROL_ROW && keyboard.password && column == 5) bounds.width += 2;
+        if (row == KeyboardState::CONTROL_ROW) bounds.height = 34;
+        if (bounds.contains(point)) {
           return {Hit::Type::Key, row, column};
         }
       }

@@ -42,7 +42,7 @@ void render(const GfxRenderer& r, const Theme& t, const KeyboardView& v) {
   if (v.inputLen > 0) {
     // Build display text (password mode shows asterisks)
     char displayBuf[KeyboardView::MAX_INPUT_LEN + 2];
-    if (v.isPassword) {
+    if (v.isPassword && !v.showPassword) {
       // Show asterisks for password
       for (int i = 0; i < v.inputLen && i < KeyboardView::MAX_INPUT_LEN - 1; i++) {
         displayBuf[i] = '*';
@@ -75,7 +75,7 @@ void render(const GfxRenderer& r, const Theme& t, const KeyboardView& v) {
 
   // Keyboard below input
   const int keyboardY = KeyboardView::KEYBOARD_Y;
-  keyboard(r, t, keyboardY, v.keyboard);
+  keyboard(r, t, keyboardY, v.keyboard, v.showPassword);
 
   ButtonBar kbBtns{tr(BACK), tr(SELECT), "<", ">"};
   buttonBar(r, t, kbBtns);

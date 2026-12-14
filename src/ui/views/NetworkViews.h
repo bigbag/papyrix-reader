@@ -13,7 +13,7 @@
 namespace ui {
 
 // ============================================================================
-// NetworkModeView - WiFi mode selection (Recent / Join / Hotspot)
+// NetworkModeView - WiFi mode selection
 // ============================================================================
 
 struct NetworkModeView {
@@ -27,7 +27,7 @@ struct NetworkModeView {
   ButtonBar buttons;
   int8_t selected = 0;
   bool showSaved = false;
-  int8_t itemCount = 2;
+  int8_t itemCount = 3;
   bool needsRender = true;
 
   void moveUp() {
@@ -44,6 +44,11 @@ struct NetworkModeView {
     }
   }
 
+  int rowPitch(int16_t screenHeight, int16_t requestedPitch) const {
+    const int available = (screenHeight - LIST_START_Y - 70) / itemCount;
+    return requestedPitch < available ? requestedPitch : available;
+  }
+
   Hit hitTest(touch::Point point, int16_t screenWidth, int16_t screenHeight, int16_t rowPitch,
               bool frontLrbc = false) const {
     const int action = touch::semanticButtonBarIndex(point, screenWidth, screenHeight, frontLrbc);
@@ -51,12 +56,22 @@ struct NetworkModeView {
     if (action == 1) return {Hit::Type::Open, -1};
     const int row =
         touch::rowAt(point, {0, LIST_START_Y, screenWidth, static_cast<int16_t>(screenHeight - LIST_START_Y - 70)},
-                     rowPitch, itemCount);
+                     this->rowPitch(screenHeight, rowPitch), itemCount);
     return row < 0 ? Hit{} : Hit{Hit::Type::Row, row};
   }
 };
 
 void render(const GfxRenderer& r, const Theme& t, const NetworkModeView& v);
+
+struct WifiSetupView {
+  static constexpr const char* SSID = "PapyriX-Setup";
+  char password[13] = {};
+  bool joined = false;
+  bool stopFailed = false;
+  bool needsRender = true;
+};
+
+void render(const GfxRenderer& r, const Theme& t, const WifiSetupView& v);
 
 struct WifiMenuView {
   struct Hit {
@@ -84,13 +99,20 @@ struct WifiMenuView {
       needsRender = true;
     }
   }
+  int rowPitch(int height, int requested) const {
+    if (!count) return requested;
+    const int available = (height - 130) / count;
+    return requested < available ? requested : available;
+  }
+
   Hit hitTest(touch::Point point, int16_t width, int16_t height, int16_t pitch, bool frontLrbc = false) const {
     const int action = touch::semanticButtonBarIndex(point, width, height, frontLrbc);
     if (action == 0) return {Hit::Back, -1};
     if (action == 1) return {Hit::Open, -1};
     if (action == 2 && buttons.isActive(2)) return {Hit::MoveUp, -1};
     if (action == 3 && buttons.isActive(3)) return {Hit::MoveDown, -1};
-    const int row = touch::rowAt(point, {0, 60, width, static_cast<int16_t>(height - 130)}, pitch, count);
+    const int row =
+        touch::rowAt(point, {0, 60, width, static_cast<int16_t>(height - 130)}, rowPitch(height, pitch), count);
     return row < 0 ? Hit{} : Hit{Hit::Row, row};
   }
 };
@@ -124,6 +146,7 @@ struct WifiListView {
   uint8_t selected = 0;
   uint8_t page = 0;
   bool scanning = false;
+  bool phoneSetup = false;
   char statusText[32] = "";
   bool needsRender = true;
 

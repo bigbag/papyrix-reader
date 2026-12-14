@@ -84,6 +84,43 @@ int main() {
     radio.shutdown();
     runner.expectEq(WIFI_OFF, WiFi.getMode(), "successful hotspot shutdown releases the radio");
   }
+  for (bool securedFirst : {false, true}) {
+    for (bool securedStronger : {false, true}) {
+      WiFi.reset();
+      WiFi.scanCount = 2;
+      const TestWifi::ScanEntry secured{"shared", securedStronger ? -30 : -70, WIFI_AUTH_WPA2_PSK};
+      const TestWifi::ScanEntry open{"shared", securedStronger ? -70 : -30, WIFI_AUTH_OPEN};
+      WiFi.scanEntries = securedFirst ? std::vector<TestWifi::ScanEntry>{secured, open}
+                                      : std::vector<TestWifi::ScanEntry>{open, secured};
+      papyrix::hal::WifiRadio radio;
+      runner.expectTrue(radio.startScan().ok(), "duplicate SSID scan starts");
+      papyrix::hal::WifiNetwork result[2]{};
+      runner.expectTrue(radio.getScanResults(result, 2) == 1 && result[0].secured && result[0].rssi == -30,
+                        "any protected access point protects the shared SSID regardless of scan order");
+      radio.shutdown();
+    }
+  }
+  {
+    WiFi.reset();
+    papyrix::hal::WifiRadio radio;
+    radio.startScan();
+    papyrix::hal::WifiNetwork result[1]{};
+    radio.getScanResults(result, 1);
+    runner.expectEq(1, WiFi.synchronousScans, "ordinary empty scans retain the synchronous fallback");
+    radio.shutdown();
+  }
+  {
+    WiFi.reset();
+    papyrix::hal::WifiRadio radio;
+    runner.expectTrue(radio.startAP("fixture-ap").ok(), "AP starts before shutdown failure");
+    WiFi.failMode = true;
+    radio.shutdown();
+    runner.expectTrue(radio.isAPMode() && radio.isInitialized() && WiFi.getMode() == WIFI_AP,
+                      "failed shutdown retains active AP ownership");
+    WiFi.failMode = false;
+    radio.stopAP();
+    runner.expectTrue(!radio.isAPMode() && WiFi.getMode() == WIFI_OFF, "AP shutdown can be retried");
+  }
 
   testManualMillisEnabled = false;
   return runner.allPassed() ? 0 : 1;

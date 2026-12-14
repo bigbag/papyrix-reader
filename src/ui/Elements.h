@@ -77,6 +77,9 @@ struct KeyboardState {
 
   int8_t cursorX = 0;
   int8_t cursorY = 1;  // Start on first letter row, not control row
+  bool password = false;
+
+  bool isOnVisibility() const { return password && cursorY == CONTROL_ROW && cursorX >= 5 && cursorX <= 6; }
 
   void moveUp();
   void moveDown();
@@ -86,11 +89,13 @@ struct KeyboardState {
   bool isOnBackspace() const {
     return cursorY == CONTROL_ROW && cursorX >= BACKSPACE_START && cursorX <= BACKSPACE_END;
   }
-  bool isOnSpace() const { return cursorY == CONTROL_ROW && cursorX >= SPACE_START && cursorX <= SPACE_END; }
+  bool isOnSpace() const {
+    return cursorY == CONTROL_ROW && cursorX >= SPACE_START && cursorX <= (password ? 4 : SPACE_END);
+  }
   bool isOnConfirm() const { return cursorY == CONTROL_ROW && cursorX >= CONFIRM_START && cursorX <= CONFIRM_END; }
 };
 
-void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& state);
+void keyboard(const GfxRenderer& r, const Theme& t, int y, const KeyboardState& state, bool showPassword = false);
 char getKeyboardChar(const KeyboardState& state);
 
 // Battery indicator. Charging adds a small bolt inside the body.

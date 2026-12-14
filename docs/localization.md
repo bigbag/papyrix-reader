@@ -31,9 +31,9 @@ LOADING=Chargement...
 - Comments: lines that start with `#` or `;`.
 - UTF-8 encoding.
 - Maximum line length: 255 UTF-8 bytes for the full `KEY=value` line, without its line ending. The loader cuts longer lines.
-- Override buffer: 4608 bytes for all translated strings.
+- Override buffer: 4864 bytes for all translated strings.
 - Key names are stored in Flash. Only values use the RAM override buffer.
-- Count the UTF-8 bytes of all non-metadata values and one terminating null byte per value. Keep this total at 4608 bytes or less. Values that do not fit keep their English defaults without a message.
+- Count the UTF-8 bytes of all non-metadata values and one terminating null byte per value. Keep this total at 4864 bytes or less. Values that do not fit keep their English defaults without a message.
 - Standard button-bar labels have 94 pixels for text. Their width depends on the font, not only the character count. Check the rendered labels.
 
 ### Metadata keys
@@ -71,7 +71,9 @@ The validator requires every key in the English example.
 Other examples can omit `GO_*`, `LIGHTS_OUT*`, `SOKOBAN*`, `GAME_MOVES`, `HOLD_CONFIRM_MENU`, `SAVE_EXIT`, `UNDO`, and `NEXT`.
 It rejects unknown keys and data above the override buffer limit.
 It also requires different labels for the two landscape orientations.
-It does not check the 255-byte line limit or rendered label width.
+It checks `SHOW_PASSWORD` and `HIDE_PASSWORD` against the built-in UI font. Each label must fit in 76 pixels, including spaces. The validator rejects characters that the font does not contain.
+If a translation is too wide for the keyboard, the reader shows **Show** or **Hide** in English.
+It does not check the 255-byte line limit or the width of other labels.
 
 ## String keys reference
 

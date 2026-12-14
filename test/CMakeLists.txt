@@ -2057,6 +2057,20 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${TEST_HELPERS}
     )
     target_include_directories(${TEST_NAME} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/unit/hal/wifi_mocks)
+  elseif(TEST_NAME STREQUAL "WifiSetupFormTest")
+    add_executable(${TEST_NAME} ${TEST_SRC} ${PROJECT_ROOT}/src/network/WifiSetupForm.cpp
+      ${PROJECT_ROOT}/lib/Utf8/src/Utf8.cpp ${TEST_HELPERS})
+  elseif(TEST_NAME STREQUAL "WifiSetupHttpTest")
+    if(NOT UNIX)
+      continue()
+    endif()
+    add_executable(${TEST_NAME} ${TEST_SRC}
+      ${PROJECT_ROOT}/src/network/WifiSetupHttp.cpp
+      ${PROJECT_ROOT}/src/network/WifiSetupForm.cpp
+      ${PROJECT_ROOT}/lib/Utf8/src/Utf8.cpp
+      ${PROJECT_ROOT}/src/network/WifiCredentialStore.cpp
+      ${TEST_HELPERS})
+    target_include_directories(${TEST_NAME} PRIVATE ${PROJECT_ROOT}/lib/SDCardManager/include)
   elseif(TEST_NAME STREQUAL "WifiCredentialOrderTest")
     add_executable(${TEST_NAME}
       ${TEST_SRC}

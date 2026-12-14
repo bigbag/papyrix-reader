@@ -204,6 +204,7 @@ You get file transfer from the Home screen. Open **Apps** and select **File Tran
 When you go into the screen, the device asks you to select a network mode:
 
 * **Recent:** Try saved networks in their saved order.
+* **Setup via phone:** Use your phone to enter the WiFi network name and password.
 * **Join Network:** Scan for available WiFi networks. Enter a password when required. The device uses a saved password if one exists.
 * **Create Hotspot:** The device makes its own WiFi network. You can connect to it from your computer or phone.
 
@@ -211,7 +212,19 @@ The hotspot uses a 20 MHz channel. This limit does not apply when the reader joi
 
 Press **Back** (**Cancel**) during "Connecting..." to stop the attempt. **Recent** returns to network mode selection. Each saved network has a 15-second connection limit.
 
-![On-screen Keyboard](images/keyboard.jpg)
+To set up WiFi from your phone:
+
+1. Select **Setup via phone**. Scan the QR code or join **PapyriX-Setup** with the password on the reader.
+2. Stay connected if the phone reports no internet access. If the setup page does not open, scan the second QR code or open `http://192.168.4.1/`.
+3. Select a network or enter its name. Leave the password blank only for an open network. If a saved network changes from protected to open, forget it on the reader first.
+4. Submit the form. The reader stops the hotspot and tries to connect. Check the result on the reader. Select **Retry** to start again or **Back** to cancel.
+5. In **File Transfer**, choose whether to save a new or changed password. Select **No** or press **Back** to keep the previous password. In **Settings**, the reader saves the network after it connects.
+
+The reader keeps up to eight networks. Each new network goes to the top of **Recent**. If the list is full, the new network replaces the last network in the list. This rule applies to all methods of adding a network. Phone setup saves open networks automatically.
+
+On the reader, select **Show** to check a new password. Select **Hide** to hide it again. The reader does not show a saved password. Delete all of its characters to enable **Show** for a replacement. On the phone, use **Show password**.
+
+![On-screen Keyboard](images/screens/x4/keyboard.png)
 
 After the connection, your X4 starts a web server. See the [webserver docs](webserver.md) for how to connect and upload files.
 
@@ -358,9 +371,10 @@ These options apply in both Reader mode and UI mode. X3, X4, X4 v2 Classic, and 
 Controls and device behavior, in menu order:
 
 - **WiFi**
-  - Open **Saved networks** to add or edit an SSID and password without a connection. You can save up to eight networks.
+  - Open **Saved networks** to add or edit an SSID and password without a connection. If you already have eight networks, a new network replaces the last network in **Recent**. An edit does not remove another network.
   - Select a saved network to connect, edit, or forget it. Press **Left** or **Right** on the saved list to move it up or down.
   - **Recent** tries saved networks in the list order. A successful connection moves that network to the first position. You can change the order again.
+  - **Setup via phone** opens [phone setup](#34-file-transfer-sync). The temporary hotspot does not give access to files.
   - **Join Network** scans for a network. **Create Hotspot** starts a WiFi access point.
   - A connection starts the file-transfer server. Leave the screen to stop WiFi.
 

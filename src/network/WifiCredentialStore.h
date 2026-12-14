@@ -42,6 +42,7 @@ class WifiCredentialStore {
   WifiCredentialStore() = default;
 
   void obfuscate(char* data, size_t len) const;
+  bool saveFirst(int index, WifiCredential credential);
 
   WifiCredential credentials_[MAX_NETWORKS] = {};  // ~784 bytes
   uint8_t count_ = 0;

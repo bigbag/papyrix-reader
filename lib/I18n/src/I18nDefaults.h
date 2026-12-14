@@ -283,7 +283,6 @@ static constexpr const char* DEFAULTS[static_cast<int>(StrId::STR__COUNT)] = {
     "SSID",                            // ENTER_SSID
     "Save failed",                     // SAVE_FAILED
     "SSID: 1-32 characters",           // INVALID_SSID
-    "Network limit reached",           // NETWORK_LIMIT
     "Already saved",                   // SSID_ALREADY_SAVED
     "Filename",                        // FILENAME_VAL
     "SD card full. Free space.",       // LOW_SPACE_WARNING
@@ -346,6 +345,12 @@ static constexpr const char* DEFAULTS[static_cast<int>(StrId::STR__COUNT)] = {
     "All boxes are on targets!",       // SOKOBAN_SOLVED
     "Confirm: Undo. Hold: Menu",        // SOKOBAN_BUTTON_HINT
     "Push boxes onto the targets",     // SOKOBAN_TOUCH_HINT
+    "Setup via phone",                 // SETUP_VIA_PHONE
+    "Connect your phone to WiFi",      // SETUP_CONNECT_PHONE
+    "Open the setup page",             // SETUP_OPEN_PAGE
+    "Show",                            // SHOW_PASSWORD
+    "Hide",                            // HIDE_PASSWORD
+    "Could not turn off WiFi",         // WIFI_STOP_FAILED
 };
 // clang-format on
 
