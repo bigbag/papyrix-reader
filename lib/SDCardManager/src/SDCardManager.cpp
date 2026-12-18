@@ -13,7 +13,7 @@
 #define TAG "SD"
 
 namespace {
-constexpr uint32_t SPI_FQ = 40000000;
+constexpr uint32_t SPI_FQ = PAPYRIX_TARGET_STICKY ? 20000000 : 40000000;
 #if PAPYRIX_CAP_SDMMC
 papyrix::sd::SdmmcBlockDevice sdmmc;
 #endif

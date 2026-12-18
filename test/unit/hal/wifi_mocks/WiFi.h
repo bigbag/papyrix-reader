@@ -22,6 +22,7 @@ constexpr int WIFI_SCAN_RUNNING = -1;
 constexpr int WIFI_SCAN_FAILED = -2;
 constexpr int WIFI_AUTH_OPEN = 0;
 constexpr int WIFI_AUTH_WPA2_PSK = 3;
+constexpr int8_t WIFI_POWER_17dBm = 68;
 using wl_status_t = int;
 
 struct TestIpAddress {
@@ -33,6 +34,9 @@ struct TestWifi {
   bool failMode = false;
   bool failAP = false;
   bool failBandwidth = false;
+  bool failTxPower = false;
+  bool failOff = false;
+  int8_t txPower = 0;
   bool failBegin = false;
   bool attemptActive = false;
   uint32_t connectDelayMs = 0;
@@ -53,9 +57,10 @@ struct TestWifi {
 
   void reset() { *this = TestWifi{}; }
   bool mode(wifi_mode_t next) {
-    if (failMode) return false;
+    if (failMode || (next == WIFI_OFF && failOff)) return false;
     driverMode = next;
     if (next == WIFI_OFF) {
+      txPower = 0;
       attemptActive = false;
       linkStatus = WL_DISCONNECTED;
     }

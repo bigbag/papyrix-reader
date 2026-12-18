@@ -22,6 +22,17 @@ extern "C" esp_err_t papyrix_stop_default_event_worker();
 namespace papyrix::hal {
 
 namespace {
+bool applyTxPowerLimit() {
+#if PAPYRIX_TARGET_STICKY
+  const auto result = esp_wifi_set_max_tx_power(WIFI_POWER_17dBm);
+  if (result != 0) {
+    LOG_ERR(TAG, "Could not limit transmit power: %d", result);
+    return false;
+  }
+#endif
+  return true;
+}
+
 bool isBlankSsid(const char* ssid) {
   if (!ssid) return true;
   while (*ssid) {
@@ -35,13 +46,16 @@ bool isBlankSsid(const char* ssid) {
 
 Result<void> WifiRadio::init() {
   if (initialized_) {
-    return Ok();
+    // A failed shutdown can leave STA active without its power limit.
+    if (applyTxPowerLimit()) return Ok();
+    shutdown();
+    return ErrVoid(Error::NetworkFailed);
   }
 #if PAPYRIX_COOPERATIVE_WIFI_EVENT_WORKER
   if (papyrix_start_default_event_worker() != ESP_OK) return ErrVoid(Error::NetworkFailed);
 #endif
 
-  if (!WiFi.mode(WIFI_STA)) {
+  if (!WiFi.mode(WIFI_STA) || !applyTxPowerLimit()) {
     LOG_ERR(TAG, "Could not enable STA mode");
     shutdown();
     return ErrVoid(Error::NetworkFailed);
@@ -154,13 +168,10 @@ void WifiRadio::getIpAddress(char* buffer, size_t bufferSize) const {
 }
 
 Result<void> WifiRadio::startScan() {
-  if (!initialized_) {
-    TRY(init());
-  }
-
   if (apMode_) {
     return ErrVoid(Error::InvalidOperation);
   }
+  TRY(init());
 
   LOG_INF(TAG, "Starting WiFi scan...");
   WiFi.scanDelete();
@@ -263,7 +274,7 @@ Result<void> WifiRadio::startAP(const char* ssid, const char* password) {
 #endif
   WiFi.persistent(false);
   LOG_INF(TAG, "Starting AP: %s", ssid);
-  if (!WiFi.mode(WIFI_AP)) {
+  if (!WiFi.mode(WIFI_AP) || !applyTxPowerLimit()) {
     LOG_ERR(TAG, "Could not enable AP mode");
     shutdown();
     return ErrVoid(Error::NetworkFailed);

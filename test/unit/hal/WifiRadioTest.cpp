@@ -21,6 +21,24 @@ int main() {
   }
   {
     WiFi.reset();
+    WiFi.failTxPower = true;
+    papyrix::hal::WifiRadio radio;
+    runner.expectTrue(radio.startConnect("fixture", "password").err == papyrix::Error::NetworkFailed &&
+                          WiFi.getMode() == WIFI_OFF && WiFi.attemptedSsids.empty(),
+                      "Sticky rejects a connection without a transmit limit");
+    runner.expectTrue(radio.startAP("fixture-ap").err == papyrix::Error::NetworkFailed &&
+                          WiFi.getMode() == WIFI_OFF && WiFi.apStarts == 0,
+                      "Sticky rejects a hotspot without a transmit limit");
+    WiFi.failOff = true;
+    runner.expectTrue(!radio.startScan().ok() && WiFi.getMode() == WIFI_STA, "failed cleanup retains the station");
+    runner.expectFalse(radio.startScan().ok(), "a retained station cannot scan without the limit");
+    WiFi.failOff = false;
+    WiFi.failTxPower = false;
+    runner.expectTrue(radio.startScan().ok() && WiFi.txPower == 68, "Sticky limits station scans after recovery");
+    radio.shutdown();
+  }
+  {
+    WiFi.reset();
     WiFi.failAP = true;
     papyrix::hal::WifiRadio radio;
     runner.expectFalse(radio.startAP("fixture-ap").ok(), "failed AP configuration returns an error");
@@ -79,8 +97,10 @@ int main() {
     runner.expectTrue(radio.connect("fixture", "fixture-password", 1000, nullptr).ok(),
                       "station can connect after earlier failures");
     runner.expectTrue(radio.isConnected(), "successful station connection publishes ownership");
+    runner.expectTrue(WiFi.txPower == 68, "Sticky limits station transmit power to 17 dBm");
     runner.expectTrue(radio.startAP("fixture-ap").ok(), "station can switch to hotspot mode");
     runner.expectTrue(radio.isAPMode() && !radio.isConnected(), "hotspot replaces station ownership");
+    runner.expectTrue(WiFi.txPower == 68, "Sticky reapplies the limit after a hotspot restart");
     radio.shutdown();
     runner.expectEq(WIFI_OFF, WiFi.getMode(), "successful hotspot shutdown releases the radio");
   }
