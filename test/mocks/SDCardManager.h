@@ -189,6 +189,10 @@ class SDCardManager {
       return file;
 
     const bool writable = (mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0;
+    if (writable && openFileForWriteFailCount_ > 0) {
+      --openFileForWriteFailCount_;
+      return file;
+    }
     auto pathFailure = pathWriteOpenFailures_.find(path);
     if (writable && pathFailure != pathWriteOpenFailures_.end() && pathFailure->second > 0) {
       --pathFailure->second;
@@ -221,6 +225,8 @@ class SDCardManager {
       file.setCloseResult(closeResult_);
       auto pathSync = pathSyncResults_.find(path);
       if (pathSync != pathSyncResults_.end()) file.setSyncResult(pathSync->second);
+      auto pathClose = pathCloseResults_.find(path);
+      if (pathClose != pathCloseResults_.end()) file.setCloseResult(pathClose->second);
       file.setSeekEndResult(seekEndResult_);
       return file;
     }
@@ -276,6 +282,7 @@ class SDCardManager {
       --openFileForWriteFailCount_;
       return false;
     }
+    files_.erase(path);
     auto buf = std::make_shared<std::string>();
     writtenFiles_[path] = buf;
     file.setSharedBuffer(buf);
@@ -332,6 +339,7 @@ class SDCardManager {
     }
     if (mode == RenameFailMode::FailBeforeMutation) return false;
     if (std::strcmp(oldPath, newPath) == 0) return mode == RenameFailMode::Succeed && exists(oldPath);
+    if (files_.count(newPath) || writtenFiles_.count(newPath) || directories_.count(newPath)) return false;
     const bool knownSource = files_.count(oldPath) != 0 || writtenFiles_.count(oldPath) != 0 ||
                              directories_.count(oldPath) != 0 || modifyDateTimes_.count(oldPath) != 0;
     if (!knownSource) return false;

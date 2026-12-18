@@ -31,6 +31,10 @@ int main() {
       "streaming save keeps the wire format");
   runner.expectEq(size_t(3), decoded.size(), "streaming save writes all records");
   runner.expectEq(std::string("/three.epub"), decoded.front().path, "newest record remains first");
+  runner.expectTrue(store.recordSession("/one.epub", 23, false, 0), "record another session");
+  SdMan.setRenameFailOnCall(2);
+  runner.expectFalse(store.save(), "reject failed stats replacement");
+  runner.expectEq(saved, SdMan.getWrittenData("/.papyrix/reading-stats.bin"), "rollback preserves previous sessions");
 
   return runner.allPassed() ? 0 : 1;
 }

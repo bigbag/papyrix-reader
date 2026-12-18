@@ -10,6 +10,7 @@
 
 #include "../content/ContentHandle.h"
 #include "../core/Core.h"
+#include "../hal/SavedFile.h"
 
 #define TAG "PROGRESS"
 
@@ -22,59 +23,33 @@ constexpr uint32_t kProgressFileSize = 14;
 }  // namespace
 
 bool ProgressManager::save(Core& core, const char* cacheDir, ContentType type, const Progress& progress) {
-  if (!cacheDir || cacheDir[0] == '\0') {
+  if (!core.storage.isMounted() || !cacheDir || !*cacheDir) {
     return false;
   }
 
   char progressPath[280];
   snprintf(progressPath, sizeof(progressPath), "%s/progress.bin", cacheDir);
-  char tmpPath[288];
-  snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", progressPath);
-
-  FsFile file;
-  auto result = core.storage.openWrite(tmpPath, file);
-  if (!result.ok()) {
-    LOG_ERR(TAG, "Failed to open tmp progress %s", tmpPath);
-    return false;
-  }
 
   const int32_t spineIndex = static_cast<int32_t>(progress.spineIndex);
   const uint32_t page = type == ContentType::Xtc
                             ? progress.flatPage
                             : (progress.sectionPage > 0 ? static_cast<uint32_t>(progress.sectionPage) : 0);
   const uint8_t storedType = static_cast<uint8_t>(type);
-  const bool writeOk =
-      serialization::writePodChecked(file, kProgressMagic) && serialization::writePodChecked(file, kProgressVersion) &&
-      serialization::writePodChecked(file, storedType) && serialization::writePodChecked(file, spineIndex) &&
-      serialization::writePodChecked(file, page) && file.sync();
-  if (writeOk) {
-    if (type == ContentType::Epub || type == ContentType::Fb2) {
-      LOG_DBG(TAG, "Saved %s: spine=%d page=%u", type == ContentType::Epub ? "EPUB" : "FB2", progress.spineIndex, page);
-    } else {
-      LOG_DBG(TAG, "Saved page %u", page);
-    }
-  }
-
-  const uint32_t writtenBytes = file.size();
-  file.close();
-  if (!writeOk || writtenBytes != kProgressFileSize) {
-    LOG_ERR(TAG, "Bad progress write; discarding tmp");
-    core.storage.remove(tmpPath);
-    return false;
-  }
-  if (!core.storage.commitFile(tmpPath, progressPath).ok()) {
-    LOG_ERR(TAG, "Failed to commit progress file %s", progressPath);
-    core.storage.remove(tmpPath);
-    return false;
-  }
-  return true;
+  const bool saved = hal::SavedFile(progressPath).save([&](FsFile& file) {
+    return serialization::writePodChecked(file, kProgressMagic) &&
+           serialization::writePodChecked(file, kProgressVersion) && serialization::writePodChecked(file, storedType) &&
+           serialization::writePodChecked(file, spineIndex) && serialization::writePodChecked(file, page) &&
+           file.size() == kProgressFileSize && file.sync();
+  });
+  if (!saved) LOG_ERR(TAG, "Failed to save progress");
+  return saved;
 }
 
 ProgressManager::Progress ProgressManager::load(Core& core, const char* cacheDir, ContentType type) {
   Progress progress;
   progress.reset();
 
-  if (!cacheDir || cacheDir[0] == '\0') {
+  if (!core.storage.isMounted() || !cacheDir || !*cacheDir) {
     return progress;
   }
 
@@ -82,8 +57,7 @@ ProgressManager::Progress ProgressManager::load(Core& core, const char* cacheDir
   snprintf(progressPath, sizeof(progressPath), "%s/progress.bin", cacheDir);
 
   FsFile file;
-  auto result = core.storage.openRead(progressPath, file);
-  if (!result.ok()) {
+  if (!hal::SavedFile(progressPath).openRead(file)) {
     LOG_DBG(TAG, "No saved progress found");
     return progress;
   }

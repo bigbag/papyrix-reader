@@ -26,7 +26,6 @@ class Storage {
   Result<bool> isDirectory(const char* path);
   Result<void> remove(const char* path);
   Result<void> rename(const char* oldPath, const char* newPath);
-  Result<void> commitFile(const char* tmpPath, const char* finalPath);
   Result<void> mkdir(const char* path);
   using RemoveDirProgress = std::function<void(int filesDeleted)>;
   Result<void> rmdir(const char* path, RemoveDirProgress progress = nullptr);

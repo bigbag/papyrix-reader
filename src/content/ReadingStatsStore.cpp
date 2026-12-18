@@ -12,13 +12,14 @@
 #include <climits>
 #include <utility>
 
+#include "../hal/SavedFile.h"
+
 #define TAG "READ_STATS"
 
 namespace papyrix {
 namespace {
 
 constexpr char STATS_FILE[] = "/.papyrix/reading-stats.bin";
-constexpr char STATS_TMP[] = "/.papyrix/reading-stats.bin.tmp";
 constexpr size_t MAX_FILE_SIZE =
     2 + ReadingStatsStore::MAX_RECORDS * (2 + ReadingStatsStore::MAX_PATH_BYTES + 4 + 4 + 1 + 1);
 
@@ -275,12 +276,13 @@ bool ReadingStatsStore::load() {
   if (loaded_) return true;
 
   FsFile file;
-  if (!SdMan.exists(STATS_FILE)) {
+  const hal::SavedFile stats(STATS_FILE);
+  if (!stats.exists()) {
     records_.clear();
     loaded_ = true;
     return true;
   }
-  if (!SdMan.openFileForRead(TAG, STATS_FILE, file)) {
+  if (!stats.openRead(file)) {
     LOG_ERR(TAG, "Failed to open reading stats file");
     return false;
   }
@@ -309,26 +311,7 @@ bool ReadingStatsStore::save() const {
     return false;
   }
   SdMan.mkdir("/.papyrix");
-  FsFile file;
-  if (!SdMan.openFileForWrite(TAG, STATS_TMP, file)) {
-    LOG_ERR(TAG, "Failed to open reading stats temp file");
-    return false;
-  }
-
-  const bool written = writeRecords(file, records_);
-  const bool synced = written && file.sync();
-  file.close();
-  if (!synced) {
-    LOG_ERR(TAG, "Failed stats write or sync");
-    SdMan.remove(STATS_TMP);
-    return false;
-  }
-  if (!SdMan.commitFile(STATS_TMP, STATS_FILE)) {
-    LOG_ERR(TAG, "Failed to commit reading stats");
-    SdMan.remove(STATS_TMP);
-    return false;
-  }
-  return true;
+  return hal::SavedFile(STATS_FILE).save([this](FsFile& file) { return writeRecords(file, records_) && file.sync(); });
 }
 
 bool ReadingStatsStore::recordSession(const std::string& path, uint32_t seconds, bool hasProgress,

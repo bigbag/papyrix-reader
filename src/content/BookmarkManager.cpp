@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../hal/SavedFile.h"
 #include "../hal/Storage.h"
 
 #define TAG "BOOKMARK"
@@ -15,47 +16,27 @@ namespace papyrix {
 
 bool BookmarkManager::save(hal::Storage& storage, const char* cacheDir, ContentType type, const Bookmark* bookmarks,
                            int count) {
-  if (!cacheDir || cacheDir[0] == '\0') return false;
+  if (!storage.isMounted() || !cacheDir || !*cacheDir) return false;
   if (count < 0 || count > MAX_BOOKMARKS) return false;
 
   char path[280];
   snprintf(path, sizeof(path), "%s/bookmarks.bin", cacheDir);
-  char tmpPath[288];
-  snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
-
-  FsFile file;
-  auto result = storage.openWrite(tmpPath, file);
-  if (!result.ok()) {
-    LOG_ERR(TAG, "Failed to open tmp bookmarks %s", tmpPath);
+  const bool saved = hal::SavedFile(path).save([&](FsFile& file) {
+    const uint8_t cnt = static_cast<uint8_t>(count);
+    const size_t bytes = static_cast<size_t>(count) * sizeof(Bookmark);
+    return file.write(&cnt, 1) == 1 &&
+           (!bytes || file.write(reinterpret_cast<const uint8_t*>(bookmarks), bytes) == bytes) &&
+           file.size() == 1 + bytes && file.sync();
+  });
+  if (!saved) {
+    LOG_ERR(TAG, "Failed to save bookmarks");
     return false;
   }
-
-  uint8_t cnt = static_cast<uint8_t>(count);
-  file.write(&cnt, 1);
-  if (count > 0) {
-    file.write(reinterpret_cast<const uint8_t*>(bookmarks), static_cast<size_t>(count) * sizeof(Bookmark));
-  }
-  file.sync();
-  const uint32_t expectedBytes = sizeof(uint8_t) + static_cast<uint32_t>(count) * sizeof(Bookmark);
-  const uint32_t actualBytes = file.size();
-  file.close();
-  if (actualBytes != expectedBytes) {
-    LOG_ERR(TAG, "Short bookmarks write %u/%u; discarding tmp", static_cast<unsigned>(actualBytes),
-            static_cast<unsigned>(expectedBytes));
-    storage.remove(tmpPath);
-    return false;
-  }
-  if (!storage.commitFile(tmpPath, path).ok()) {
-    LOG_ERR(TAG, "Failed to commit bookmarks file %s", path);
-    storage.remove(tmpPath);
-    return false;
-  }
-  LOG_DBG(TAG, "Saved %d bookmarks", count);
 
   // Human-readable export is non-critical; direct write is acceptable.
   snprintf(path, sizeof(path), "%s/bookmarks.txt", cacheDir);
-  result = storage.openWrite(path, file);
-  if (!result.ok()) {
+  FsFile file;
+  if (!storage.openWrite(path, file).ok()) {
     LOG_ERR(TAG, "Failed to export bookmarks.txt");
     return true;
   }
@@ -81,14 +62,13 @@ bool BookmarkManager::save(hal::Storage& storage, const char* cacheDir, ContentT
 }
 
 int BookmarkManager::load(hal::Storage& storage, const char* cacheDir, Bookmark* bookmarks, int maxCount) {
-  if (!cacheDir || cacheDir[0] == '\0') return 0;
+  if (!storage.isMounted() || !cacheDir || !*cacheDir) return 0;
 
   char path[280];
   snprintf(path, sizeof(path), "%s/bookmarks.bin", cacheDir);
 
   FsFile file;
-  auto result = storage.openRead(path, file);
-  if (!result.ok()) {
+  if (!hal::SavedFile(path).openRead(file)) {
     LOG_DBG(TAG, "No saved bookmarks found");
     return 0;
   }

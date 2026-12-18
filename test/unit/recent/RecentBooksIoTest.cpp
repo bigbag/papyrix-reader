@@ -114,6 +114,9 @@ int main() {
   SdMan.setFileData(recentFile, truncated);
   runner.expectFalse(store.load(), "truncated recent file fails load");
   runner.expectTrue(listContains(store.books(), "/legacy-0"), "truncated load keeps the last good list");
+  SdMan.setFileData(recentFile, std::string());
+  runner.expectFalse(store.load() || store.save(), "do not replace an empty recent file");
+  runner.expectTrue(listContains(store.books(), "/legacy-0"), "empty file keeps the last good list");
 
   SdMan.setFileData(recentFile, RecentBooksStore::serializeList(legacyList()));
   testSetLargestFreeBlock(128);
@@ -151,9 +154,17 @@ int main() {
   runner.expectEq(committed, SdMan.getWrittenData(recentFile), "failed sync keeps the committed bytes");
   runner.expectFalse(SdMan.exists(recentTmp), "failed sync removes the temp file");
   SdMan.setSyncResult(true);
+  SdMan.setCloseResult(false);
+  runner.expectFalse(store.save(), "refuse an incomplete close");
+  SdMan.setCloseResult(true);
+  SdMan.rename(recentFile.c_str(), "/.papyrix/recent.bin.bak");
+  SdMan.failNextExists("/.papyrix/recent.bin.bak");
+  runner.expectTrue(store.load() && listContains(store.books(), "/recovered.epub") &&
+                        !listContains(store.books(), "/syncfail.epub"),
+                    "reload the last successful list after interrupted replacement");
 
   runner.expectTrue(store.clearAndSave(), "clear after successful load persists");
-  runner.expectTrue(store.books().empty(), "clear recent empties memory");
+  runner.expectTrue(store.load() && store.books().empty(), "cleared history stays empty after reload");
   SdMan.setFileExists("/a.epub", true);
   SdMan.setFileExists("/b.epub", true);
   store.add("/a.epub", "A", "");

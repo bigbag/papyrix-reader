@@ -7,13 +7,14 @@
 
 #include <utility>
 
+#include "../hal/SavedFile.h"
+
 #define TAG "RECENT"
 
 namespace papyrix {
 
 namespace {
 constexpr char RECENT_FILE[] = "/.papyrix/recent.bin";
-constexpr char RECENT_TMP[] = "/.papyrix/recent.bin.tmp";
 constexpr size_t MAX_FILE_SIZE = 65536;
 
 bool hasReadHeadroom(size_t fileSize, uint8_t count) {
@@ -61,14 +62,15 @@ size_t RecentBooksStore::pruneMissing() {
 
 bool RecentBooksStore::load() {
   loaded_ = false;
-  if (!SdMan.exists(RECENT_FILE)) {
+  const hal::SavedFile recent(RECENT_FILE);
+  if (!recent.exists()) {
     books_.clear();
     loaded_ = true;
     return true;
   }
 
   FsFile file;
-  if (!SdMan.openFileForRead(TAG, RECENT_FILE, file)) {
+  if (!recent.openRead(file)) {
     LOG_ERR(TAG, "Failed to open %s", RECENT_FILE);
     return false;
   }
@@ -121,28 +123,9 @@ bool RecentBooksStore::save() {
 
   const std::vector<uint8_t> data = serializeList(books_);
 
-  FsFile file;
-  if (!SdMan.openFileForWrite(TAG, RECENT_TMP, file)) {
-    LOG_ERR(TAG, "Failed to open %s for write", RECENT_TMP);
-    return false;
-  }
-  const bool written = file.write(data.data(), data.size()) == data.size();
-  const bool synced = written && file.sync();
-  file.close();
-  if (!synced) {
-    LOG_ERR(TAG, "Failed recent write or sync");
-    SdMan.remove(RECENT_TMP);
-    return false;
-  }
-
-  if (!SdMan.commitFile(RECENT_TMP, RECENT_FILE)) {
-    LOG_ERR(TAG, "Failed to commit %s", RECENT_FILE);
-    SdMan.remove(RECENT_TMP);
-    return false;
-  }
-
-  LOG_DBG(TAG, "Saved %u recent book(s)", static_cast<unsigned>(books_.size()));
-  return true;
+  return hal::SavedFile(RECENT_FILE).save([&](FsFile& file) {
+    return file.write(data.data(), data.size()) == data.size() && file.sync();
+  });
 }
 
 }  // namespace papyrix

@@ -18,6 +18,8 @@ int main() {
   SdMan.reset();
   runner.expectFalse(store.save(), "save before any load is refused");
   runner.expectFalse(SdMan.exists(statsTmp), "refused save leaves no temp file");
+  SdMan.setFileData(statsFile, std::string());
+  runner.expectFalse(store.load() || store.save(), "do not replace empty stats without a backup");
 
   std::vector<uint8_t> corrupt = ReadingStatsStore::serializeRecords({{"/gone.epub", 30, 1, 4, true}});
   corrupt[0] = 0xFF;  // unknown version
@@ -45,9 +47,14 @@ int main() {
   runner.expectFalse(store.save(), "save after open failure is refused");
 
   SdMan.setReadLimit(bytes.size() + 64);
+  SdMan.rename(statsFile.c_str(), "/.papyrix/reading-stats.bin.bak");
+  SdMan.failNextExists("/.papyrix/reading-stats.bin.bak");
   runner.expectTrue(store.load(), "retry after failures succeeds");
   runner.expectTrue(store.records() == seeded, "recovered load restores seeded records");
   runner.expectTrue(store.recordSession("/new.epub", 60, true, 50), "new session applies after recovery");
+  SdMan.setCloseResult(false);
+  runner.expectFalse(store.save(), "failed close refuses publication");
+  SdMan.setCloseResult(true);
   runner.expectTrue(store.save(), "save after recovery succeeds");
 
   const std::string saved = SdMan.getWrittenData(statsFile);

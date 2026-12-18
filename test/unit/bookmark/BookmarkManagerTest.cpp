@@ -119,6 +119,31 @@ static void test_load_terminates_label() {
   std::cout << "  PASS: load terminates bookmark labels" << std::endl;
 }
 
+static void test_bookmark_recovery() {
+  SdMan.reset();
+  hal::Storage storage;
+  assert(storage.init().ok());
+  Bookmark mark{};
+  mark.sectionPage = 23;
+  auto save = [&](int count) { return BookmarkManager::save(storage, "/cache", ContentType::Epub, &mark, count); };
+  auto page = [&] {
+    Bookmark loaded{};
+    return BookmarkManager::load(storage, "/cache", &loaded, 1) == 1 ? loaded.sectionPage : -1;
+  };
+  assert(save(1));
+  mark.sectionPage = 45;
+  SdMan.setSyncResult(false);
+  assert(!save(1) && page() == 23);
+  SdMan.setSyncResult(true);
+  SdMan.setCloseResult(false);
+  assert(!save(1) && page() == 23);
+  SdMan.setCloseResult(true);
+  assert(SdMan.rename("/cache/bookmarks.bin", "/cache/bookmarks.bin.bak"));
+  SdMan.registerFile("/cache/bookmarks.bin", "");
+  assert(page() == 23);
+  assert(save(0) && page() == -1);
+}
+
 int main() {
   std::cout << "BookmarkManager tests:" << std::endl;
 
@@ -130,6 +155,7 @@ int main() {
   test_bookmark_struct_size();
   test_max_bookmarks_constant();
   test_load_terminates_label();
+  test_bookmark_recovery();
 
   std::cout << "All BookmarkManager tests passed!" << std::endl;
   return 0;
