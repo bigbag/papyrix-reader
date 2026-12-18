@@ -1188,6 +1188,11 @@ foreach(TEST_SRC ${TEST_SOURCES})
     if(TEST_NAME STREQUAL "ReaderTouchRenderingTest")
       target_sources(${TEST_NAME} PRIVATE
         ${PROJECT_ROOT}/src/ui/views/ReaderViews.cpp
+        ${PROJECT_ROOT}/src/ui/ImageFileViewRender.cpp
+        ${PROJECT_ROOT}/src/ui/Elements.cpp
+        ${PROJECT_ROOT}/src/ui/TouchLayout.cpp
+        ${PROJECT_ROOT}/src/ui/WrappedText.cpp
+        ${PROJECT_ROOT}/lib/I18n/src/I18n.cpp
         ${PROJECT_ROOT}/lib/GfxRenderer/src/CoverHelpers.cpp
       )
       target_include_directories(${TEST_NAME} PRIVATE

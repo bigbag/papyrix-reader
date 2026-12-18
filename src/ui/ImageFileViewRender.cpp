@@ -47,9 +47,10 @@ bool renderImageFile(GfxRenderer& renderer, const Theme& theme, const std::strin
                                                         renderer.getScreenWidth(), viewportHeight);
   renderer.drawBitmapOnWhite(bitmap, rect.x, rect.y, rect.width, rect.height);
   buttonBar(renderer, theme, buttons);
-  renderer.displayBuffer();
+  const bool grayscale = renderer.supportsGrayscale() && bitmap.hasGreyscale();
+  renderer.displayBuffer(grayscale ? papyrix::hal::Display::HALF_REFRESH : papyrix::hal::Display::FAST_REFRESH);
 
-  if (renderer.supportsGrayscale() && bitmap.hasGreyscale()) {
+  if (grayscale) {
     bitmap.rewindToData();
     renderer.clearScreen(0x00);
     renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);

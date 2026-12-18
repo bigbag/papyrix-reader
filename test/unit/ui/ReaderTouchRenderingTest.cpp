@@ -1,12 +1,15 @@
 #include <CoverHelpers.h>
 #include <GfxRenderer.h>
 #include <SDCardManager.h>
+#include <Theme.h>
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "test_utils.h"
+#include "ui/Elements.h"
+#include "ui/ImageFileView.h"
 #include "ui/views/ReaderViews.h"
 
 namespace {
@@ -15,24 +18,26 @@ void append(std::string& data, T value) {
   data.append(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-std::string blackCoverBmp() {
+std::string coverBmp(bool grayscale = false) {
+  const uint32_t colors = grayscale ? 4 : 2;
+  const uint32_t offset = 54 + 4 * colors;
   std::string data = "BM";
-  append(data, uint32_t{126});
+  append(data, offset + 64);
   append(data, uint32_t{0});
-  append(data, uint32_t{62});
+  append(data, offset);
   append(data, uint32_t{40});
   append(data, int32_t{16});
   append(data, int32_t{16});
   append(data, uint16_t{1});
-  append(data, uint16_t{1});
+  append(data, static_cast<uint16_t>(grayscale ? 2 : 1));
   append(data, uint32_t{0});
   append(data, uint32_t{64});
   append(data, uint32_t{2835});
   append(data, uint32_t{2835});
-  append(data, uint32_t{2});
-  append(data, uint32_t{2});
-  data.append("\0\0\0\0\377\377\377\0", 8);
-  data.append(64, '\0');
+  append(data, colors);
+  append(data, colors);
+  for (uint32_t i = 0; i < colors; ++i) append(data, i * (0xFFFFFFu / (colors - 1)));
+  data.append(64, grayscale ? '\x55' : '\0');
   return data;
 }
 
@@ -93,7 +98,7 @@ int main() {
 
   renderer.setOrientation(GfxRenderer::Portrait);
   SdMan.reset();
-  SdMan.registerFile("/cover.bmp", blackCoverBmp());
+  SdMan.registerFile("/cover.bmp", coverBmp());
   papyrix::hal::Display::onFlush = [](const papyrix::hal::Display& panel) {
     if (firstCoverFrame.empty()) {
       firstCoverFrame.assign(panel.getFrameBuffer(), panel.getFrameBuffer() + panel.getBufferSize());
@@ -114,6 +119,22 @@ int main() {
     runner.expectTrue(!blackAt(firstCoverFrame.data(), 100, 379), "cover background stays clear");
   }
   papyrix::hal::Display::onFlush = nullptr;
+  SdMan.registerFile("/gray.bmp", coverBmp(true));
+  for (bool capable : {false, true}) {
+    display.setSupportsGrayscale(capable);
+    for (bool gray : {false, true}) {
+      const int before = display.displayGrayCount();
+      const int cleaned = display.cleanupCount();
+      const bool useGray = capable && gray;
+      runner.expectTrue(ui::renderImageFile(renderer, getBuiltinLightTheme(), gray ? "/gray.bmp" : "/cover.bmp",
+                                           renderer.getScreenHeight() - ui::IMAGE_VIEW_BUTTON_BAR_HEIGHT, ui::ButtonBar()),
+                        "viewer renders a valid BMP");
+      runner.expectTrue(display.lastRefreshMode == (useGray ? display.HALF_REFRESH : display.FAST_REFRESH),
+                        "only grayscale passes need a half refresh");
+      runner.expectTrue(display.displayGrayCount() == before + useGray && display.cleanupCount() == cleaned + useGray,
+                        "viewer restores the monochrome baseline after grayscale");
+    }
+  }
   SdMan.reset();
   return runner.allPassed() ? 0 : 1;
 }
