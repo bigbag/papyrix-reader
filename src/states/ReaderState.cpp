@@ -9,6 +9,7 @@
 #include <EpubChapterParser.h>
 #include <Fb2.h>
 #include <Fb2Parser.h>
+#include <FileFingerprint.h>
 #include <GfxRenderer.h>
 #include <HomeThumbnail.h>
 #include <HtmlParser.h>
@@ -33,7 +34,6 @@
 #include "../FontManager.h"
 #include "../config.h"
 #include "../content/BookmarkManager.h"
-#include "../content/FileFingerprint.h"
 #include "../content/ProgressManager.h"
 #include "../content/ReaderNavigation.h"
 #include "../content/ReadingStatsStore.h"

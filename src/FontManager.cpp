@@ -1,6 +1,7 @@
 #include "FontManager.h"
 
 #include <EpdFontLoader.h>
+#include <FileFingerprint.h>
 #include <Logging.h>
 #include <SDCardManager.h>
 #include <StreamingEpdFont.h>
@@ -9,7 +10,6 @@
 #include <cstring>
 
 #include "config.h"
-#include "content/FileFingerprint.h"
 
 #define TAG "FONT"
 

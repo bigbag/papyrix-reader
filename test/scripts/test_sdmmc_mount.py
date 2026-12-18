@@ -19,6 +19,9 @@ HARNESS = r'''
 #include <unordered_map>
 #include <utility>
 #include <string>
+#include <functional>
+#include <WString.h>
+void delay(unsigned) {}
 #define PAPYRIX_CAP_SDMMC 1
 #define LOG_INF(...)
 #define LOG_ERR(...)
@@ -115,9 +118,14 @@ class SDCardManager {
   bool begin();
   void end();
   bool isMissing(const char* path);
+  FsFile open(const char* path) { return sd.open(path); }
+  using RemoveDirProgress = std::function<void(int)>;
+  bool removeDir(const char* path, RemoveDirProgress progress = nullptr);
+  bool removeMatchingFiles(const char* path, const std::function<bool(const char*)>& matches);
 };
 @MOUNT@
 @MISSING@
+@CLEANUP@
 struct Core {
   struct Storage {
     FsVolume& volume;
@@ -205,7 +213,30 @@ int main() {
       assert(manager.begin());
       assert(!manager.isMissing(marker));
       assert(!sdmmc.allowedReads);
+      manager.end();
+      assert(manager.begin());
+      sdmmc.allowedReads = 1;
+      auto match = [](const char* name) { return !strcmp(name, "reading-stats.bin.alt"); };
+      assert(!manager.removeMatchingFiles("/long", match));
+      manager.end();
+      assert(manager.begin());
+      sdmmc.allowedReads = 1;
+      assert(!manager.isMissing("/long/ missing.epub"));
       sdmmc.blockedSector = ~Sector_t{0};
+      assert(manager.isMissing("/long/ missing.epub"));
+      assert(manager.isMissing("/long/ F0"));
+      assert(manager.sd.exists(marker));
+      assert(manager.removeMatchingFiles("/long", match));
+      assert(!manager.sd.exists(marker) && manager.sd.exists("/long/F0"));
+
+      assert(manager.sd.mkdir("/images"));
+      for (int i = 0; i < 4097; ++i) {
+        const std::string path = "/images/I" + std::to_string(i);
+        assert(record.open(&manager.sd, path.c_str(), O_CREAT | O_RDWR) && record.close());
+      }
+      int deleted = 0;
+      assert(manager.removeDir("/images", [&](int n) { deleted = n; }));
+      assert(deleted == 4097 && !manager.sd.exists("/images"));
     }
     std::array<uint8_t, 6000> written{}, readback{};
     for (size_t i = 0; i < written.size(); ++i) written[i] = uint8_t(i * 37 + i / 512);
@@ -236,19 +267,22 @@ def main():
     source = (ROOT / "lib/SDCardManager/src/SDCardManager.cpp").read_text()
     start = source.index("bool SDCardManager::begin()")
     mount = source[start:source.index("bool SDCardManager::ready()", start)]
-    missing = source[source.index("bool SDCardManager::isMissing("):source.index("uint64_t SDCardManager::freeBytes(")]
+    missing = source[source.index("static bool lookupExactName("):source.index("uint64_t SDCardManager::freeBytes(")]
+    cleanup = source[source.index("bool SDCardManager::removeMatchingFiles("):]
     image = (ROOT / "src/apps/ImageViewerApp.cpp").read_text()
     settings_reader = image[image.index("enum class SettingsRead"):image.index("static uint32_t settingsChecksum")]
     with tempfile.TemporaryDirectory(prefix="papyrix-sdmmc-mount-") as directory:
         path = Path(directory)
         (path / "mount.cpp").write_text(
-            HARNESS.replace("@MOUNT@", mount).replace("@MISSING@", missing).replace("@SETTINGS_READER@", settings_reader))
+            HARNESS.replace("@MOUNT@", mount).replace("@MISSING@", missing)
+            .replace("@CLEANUP@", cleanup).replace("@SETTINGS_READER@", settings_reader))
         (path / "host.h").write_text(
             "#pragma once\nclass __FlashStringHelper;\ninline unsigned long millis() { return 0; }\n")
         command = [
             os.environ.get("CXX", "c++"), "-std=c++17", "-ffunction-sections", "-fdata-sections",
             "-DENABLE_ARDUINO_FEATURES=0", "-DENABLE_ARDUINO_SERIAL=0", "-DENABLE_ARDUINO_STRING=0",
-            "-DUSE_BLOCK_DEVICE_INTERFACE=1", "-DSPI_DRIVER_SELECT=3",
+            "-DUSE_BLOCK_DEVICE_INTERFACE=1", "-DSPI_DRIVER_SELECT=3", "-DUSE_UTF8_LONG_NAMES=1",
+            "-DDESTRUCTOR_CLOSES_FILE=1", "-O1", f"-I{ROOT / 'test/mocks'}",
             "-include", str(path / "host.h"), f"-I{sdfat}", str(path / "mount.cpp"),
         ]
         command += [str(sdfat / folder / (name + ".cpp"))
@@ -256,7 +290,7 @@ def main():
         command += ["-Wl,--gc-sections", "-o", str(path / "mount")]
         subprocess.run(command, check=True)
         subprocess.run([str(path / "mount")], check=True)
-    print("PASS: FAT16/FAT32/exFAT mounts, file persistence, and error-aware Image Viewer settings probes")
+    print("PASS: SD mounts, error-aware lookups, and cache cleanup with 4097 files")
 
 
 if __name__ == "__main__":

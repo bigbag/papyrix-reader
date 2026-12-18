@@ -1,5 +1,6 @@
 #include "BookCache.h"
 
+#include <BookCacheFiles.h>
 #include <Epub.h>
 
 #include <string_view>

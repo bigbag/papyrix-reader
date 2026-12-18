@@ -338,7 +338,6 @@ int main() {
     const std::string dir = book.getCachePath();
     const auto oldId = book.sourceFingerprint();
     SdMan.mkdir((dir + "/chapters").c_str());
-    for (int i = 0; i < 4097; ++i) SdMan.registerFile(dir + "/images/" + std::to_string(i), "image");
     SdMan.registerFile(dir + "/.norm_keep.html", "unrelated");
     SdMan.registerFile(dir + "/.tmp_5.html", "partial");
     SdMan.registerFile(dir + "/.norm_42.html", "partial");
@@ -346,13 +345,17 @@ int main() {
                              "/thumb.bmp", "/.thumb.failed", "/.cover.failed", "/book.bin.bak", "/toc.retry"}) {
       SdMan.registerFile(dir + name, "stale");
     }
-    for (const char* name : {"/progress.bin", "/bookmarks.bin", "/progress.bin.r", "/bookmarks.bin.bak"}) {
+    for (const char* name : {"/progress.bin", "/bookmarks.bin", "/progress.bin.r", "/bookmarks.bin.bak",
+                             "/progress.bin.r0", "/bookmarks.bin.r1", "/bookmarks.bin.alt"}) {
       SdMan.registerFile(dir + name, "user");
     }
     Epub other("/books/other.epub", "/cache");
     SdMan.registerFile(other.getCoverBmpPath(), "other");
     SdMan.registerFile(path, buildEpub("New Title"));
     SdMan.setFileModifyDateTime(path, 1, 2);
+    SdMan.setOpenFileForReadFailCount(3);
+    SdMan.failNextExists(path);
+    runner.expectFalse(book.load(false), "a failed source lookup cannot authorize the previous EPUB");
     runner.expectFalse(book.load(false), "cache-only mode rejects a different source");
     runner.expectTrue(book.loadMetadataOnly() && book.getTitle() == "New Title" && !book.hasCachedMetadata(),
                       "Home gets the new title without using old artwork");
@@ -364,9 +367,9 @@ int main() {
     SdMan.setPathSyncResult(dir + "/.source", true);
     runner.expectTrue(book.load() && book.getTitle() == "New Title" && book.sourceFingerprint() != oldId,
                       "retry rebuilds metadata for the replacement");
-    runner.expectTrue(!SdMan.exists(dir + "/images/4096") && !SdMan.exists(dir + "/.norm_42.html") &&
+    runner.expectTrue(!SdMan.exists(dir + "/.norm_42.html") &&
                           !SdMan.exists(dir + "/.tmp_5.html") && SdMan.exists(dir + "/.norm_keep.html"),
-                      "large image directories and interrupted HTML files expire");
+                      "interrupted HTML files expire without removing unrelated files");
     for (const char* name : {"/images/old.png", "/sections/1.bin", "/chapters/1.html", "/styles.bin",
                              "/cover.bmp", "/thumb.bmp", "/.thumb.failed", "/.cover.failed", "/book.bin.bak"}) {
       runner.expectFalse(SdMan.exists(dir + name), std::string("expired ") + name);
@@ -379,7 +382,8 @@ int main() {
     runner.expectTrue(!book.load(false) && book.load(), "a session-only build cannot become a persistent hit");
     runner.expectTrue(papyrix::clearBookCache(path, "/cache") && !book.load(false), "clear this book only");
     runner.expectTrue(SdMan.exists(other.getCoverBmpPath()), "other book retains its cover");
-    for (const char* name : {"/progress.bin", "/bookmarks.bin", "/progress.bin.r", "/bookmarks.bin.bak"}) {
+    for (const char* name : {"/progress.bin", "/bookmarks.bin", "/progress.bin.r", "/bookmarks.bin.bak",
+                             "/progress.bin.r0", "/bookmarks.bin.r1", "/bookmarks.bin.alt"}) {
       runner.expectTrue(SdMan.exists(dir + name), std::string("preserved ") + name);
     }
   }

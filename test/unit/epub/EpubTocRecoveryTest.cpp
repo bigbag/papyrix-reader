@@ -328,6 +328,22 @@ int main() {
     runner.expectEq(4, settled.getTocItemsCount(), "A_Settled_TocKept");
   }
 
+  {
+    SdMan.reset();
+    testResetLargestFreeBlock();
+    const char* path = "/books/replaced.epub";
+    SdMan.setFileData(path, makeEpub(goodSpec("With TOC")));
+    Epub book(path, "/cache");
+    runner.expectTrue(book.load() && book.getTocItemsCount() == 4, "load the original TOC");
+    EpubSpec replacement;
+    replacement.title = "No TOC";
+    replacement.withNav = false;
+    replacement.withNcx = false;
+    SdMan.setFileData(path, makeEpub(replacement));
+    runner.expectTrue(book.load() && book.getTocItemsCount() == 0 && tocRetryState(book.getCachePath()) == 0xFF,
+                      "a replacement without a TOC does not retry the previous manifest paths");
+  }
+
   // ======================== B. Genuine no-TOC book never retries ========================
   {
     SdMan.reset();

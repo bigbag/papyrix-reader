@@ -264,18 +264,36 @@ bool SDCardManager::exists(const char* path) {
   return false;
 }
 
+// SdFat trims leading spaces in path components. An empty result means no entry.
+static bool lookupExactName(FsFile& dir, const char* filename, FsFile& entry) {
+  char name[255 * 3 + 1];
+  while (entry.openNext(&dir, O_RDONLY)) {
+    if (!entry.getName(name, sizeof(name))) {
+      entry.close();
+      return false;
+    }
+    if (strcmp(name, filename) == 0) return true;
+    if (!entry.close()) return false;
+  }
+  return !dir.getError();
+}
+
 bool SDCardManager::isMissing(const char* path) {
   FsFile dir = sd.open("/");
   while (*path == '/') ++path;
   while (*path) {
     const char* end = strchr(path, '/');
     const std::string name(path, end ? static_cast<size_t>(end - path) : strlen(path));
-    if (!dir || !dir.isDirectory() || name.empty() || name.front() == ' ') return false;
+    if (!dir || !dir.isDirectory() || name.empty()) return false;
     FsFile next;
-    const bool opened = next.open(&dir, name.c_str(), O_RDONLY);
+    if (name.front() == ' ') {
+      if (!lookupExactName(dir, name.c_str(), next)) return false;
+    } else {
+      next.open(&dir, name.c_str(), O_RDONLY);
+    }
     const bool error = dir.getError() != 0;
     if (!dir.close() || error) return false;
-    if (!opened) return true;
+    if (!next) return true;
     if (!end) return false;
     dir = std::move(next);
     path = end + 1;
@@ -317,26 +335,10 @@ bool SDCardManager::openByDirScan(const char* path, oflag_t oflag, FsFile& file)
     return false;
   }
 
-  char name[256];
-  FsFile entry;
-  while (entry.openNext(&dir, O_RDONLY)) {
-    entry.getName(name, sizeof(name));
-    if (strcmp(name, filename) == 0) {
-      if (oflag == O_RDONLY) {
-        file = std::move(entry);
-      } else {
-        uint32_t idx = entry.dirIndex();
-        entry.close();
-        file.open(&dir, idx, oflag);
-      }
-      dir.close();
-      return file.isOpen();
-    }
-    entry.close();
-  }
-
-  dir.close();
-  return false;
+  if (!lookupExactName(dir, filename, file) || !file) return false;
+  if (oflag == O_RDONLY) return true;
+  const uint32_t index = file.dirIndex();
+  return file.close() && file.open(&dir, index, oflag);
 }
 
 bool SDCardManager::openFileForRead(const char* moduleName, const char* path, FsFile& file) {
@@ -389,16 +391,21 @@ bool SDCardManager::openFileForWrite(const char* moduleName, const String& path,
 
 bool SDCardManager::removeMatchingFiles(const char* path, const std::function<bool(const char*)>& matches) {
   FsFile dir = open(path);
-  if (!dir) return !exists(path);
+  if (!dir) return isMissing(path);
   if (!dir.isDirectory()) return false;
   FsFile entry;
   while ((entry = dir.openNextFile())) {
-    char name[64] = {};
-    if (!entry.isDirectory()) entry.getName(name, sizeof(name));
-    entry.close();
+    if (entry.isDirectory()) {
+      entry.close();
+      continue;
+    }
+    char name[255 * 3 + 1];
+    const size_t length = entry.getName(name, sizeof(name));
+    if (!entry.close() || !length) return false;
     if (matches(name) && !sd.remove((std::string(path) + "/" + name).c_str())) return false;
   }
-  return !dir.getError();
+  const bool complete = !dir.getError();
+  return dir.close() && complete;
 }
 
 bool SDCardManager::removeDir(const char* path, RemoveDirProgress progress) {
@@ -421,7 +428,7 @@ bool SDCardManager::removeDir(const char* path, RemoveDirProgress progress) {
 
   bool allOk = true;
   int deleted = 0;
-  char name[128];
+  char name[255 * 3 + 1];
   constexpr int kMaxEntries = 4096;
 
   while (stack) {
@@ -441,14 +448,19 @@ bool SDCardManager::removeDir(const char* path, RemoveDirProgress progress) {
     auto dir = sd.open(dirPath.c_str());
     if (!dir || !dir.isDirectory()) {
       if (dir) dir.close();
+      allOk = false;
       continue;
     }
 
     int iterations = 0;
     auto file = dir.openNextFile();
     while (file && iterations++ < kMaxEntries) {
-      file.getName(name, sizeof(name));
-      if (name[0] == '\0' || (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))) {
+      if (!file.getName(name, sizeof(name))) {
+        allOk = false;
+        file.close();
+        break;
+      }
+      if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
         file.close();
         file = dir.openNextFile();
         continue;
@@ -485,7 +497,8 @@ bool SDCardManager::removeDir(const char* path, RemoveDirProgress progress) {
 
       file = dir.openNextFile();
     }
-    dir.close();
+    if (file || dir.getError()) allOk = false;
+    if (!dir.close()) allOk = false;
   }
 
   if (progress) progress(deleted);

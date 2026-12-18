@@ -1,14 +1,14 @@
 #include "Epub.h"
 
+#include <BookCacheFiles.h>
 #include <CoverHelpers.h>
+#include <FileFingerprint.h>
 #include <FsHelpers.h>
 #include <Html5Normalizer.h>
 #include <ImageConverter.h>
 #include <Logging.h>
 #include <SDCardManager.h>
 #include <ZipFile.h>
-#include <content/BookCache.h>
-#include <content/FileFingerprint.h>
 #include <esp_heap_caps.h>
 
 #include <algorithm>
@@ -190,13 +190,8 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
   bookMetadata.coverItemHref = opfParser.coverItemHref;
   bookMetadata.textReferenceHref = opfParser.textReferenceHref;
 
-  if (!opfParser.tocNcxPath.empty()) {
-    tocNcxItem = opfParser.tocNcxPath;
-  }
-
-  if (!opfParser.tocNavPath.empty()) {
-    tocNavItem = opfParser.tocNavPath;
-  }
+  tocNcxItem = std::move(opfParser.tocNcxPath);
+  tocNavItem = std::move(opfParser.tocNavPath);
 
   // Capture CSS files from manifest
   cssFiles_ = opfParser.getCssFiles();
@@ -409,8 +404,6 @@ void Epub::recoverLostToc() {
   const BookMetadataCache::BookMetadata metadata = bookMetadataCache->coreMetadata;
 
   BookMetadataCache::BookMetadata opfMetadata;
-  tocNcxItem.clear();
-  tocNavItem.clear();
   if (!parseContentOpf(opfMetadata, true)) return;
   if (tocNavItem.empty() && tocNcxItem.empty()) {
     // The book declares no TOC; settle instead of retrying.
@@ -500,7 +493,7 @@ bool Epub::prepareCssStyles(uint32_t sourceFingerprint, uint8_t* decompressBuffe
   return true;
 }
 
-bool Epub::cacheMatchesSource() {
+bool Epub::resetAndCheckSourceCache() {
   bookMetadataCache.reset();
   cssParser_.reset();
   cssFingerprint_ = 0;
@@ -512,12 +505,12 @@ bool Epub::cacheMatchesSource() {
   if (!stamp || stamp.size() != sizeof(saved) || stamp.read(&saved, sizeof(saved)) != sizeof(saved) || !saved)
     return false;
   if (sourceFingerprint_) return saved == sourceFingerprint_;
-  return !SdMan.exists(filepath.c_str());
+  return SdMan.isMissing(filepath.c_str());
 }
 
 bool Epub::load(const bool buildIfMissing) {
   LOG_INF(TAG, "Loading ePub: %s", filepath.c_str());
-  const bool matches = cacheMatchesSource();
+  const bool matches = resetAndCheckSourceCache();
   if (!matches && (!buildIfMissing || !clearCache())) return false;
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
 
@@ -627,7 +620,7 @@ bool Epub::load(const bool buildIfMissing) {
 
 bool Epub::loadMetadataOnly() {
   LOG_INF(TAG, "Loading metadata only: %s", filepath.c_str());
-  const bool matches = cacheMatchesSource();
+  const bool matches = resetAndCheckSourceCache();
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
 
   if (matches && bookMetadataCache->load()) {
@@ -706,7 +699,7 @@ bool Epub::clearCache() const {
   if (!papyrix::clearBookArtwork(cachePath)) return false;
   for (const char* name : {"/images", "/chapters", "/sections"}) {
     const std::string dir = cachePath + name;
-    if ((SdMan.exists(dir.c_str()) || SdMan.open(dir.c_str())) && !SdMan.removeDir(dir.c_str())) return false;
+    if (!SdMan.isMissing(dir.c_str()) && !SdMan.removeDir(dir.c_str())) return false;
   }
   return SdMan.removeMatchingFiles(cachePath.c_str(), [](const char* name) {
     if (strncmp(name, ".tmp_", 5) == 0) {

@@ -34,7 +34,7 @@ class Epub {
   uint32_t cssFingerprint_ = 0;
   uint32_t sourceFingerprint_ = 0;
 
-  bool cacheMatchesSource();
+  bool resetAndCheckSourceCache();
 
   bool findContentOpfFile(std::string* contentOpfFile, uint8_t* decompressBuffer = nullptr,
                           BuildArena* scratch = nullptr, const std::function<bool()>& shouldAbort = {}) const;

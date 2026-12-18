@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
@@ -16,6 +17,7 @@ class SDCardManager {
   bool ready() const { return true; }
 
   bool exists(const char* path) { return access(path, F_OK) == 0; }
+  bool isMissing(const char* path) { return access(path, F_OK) != 0 && errno == ENOENT; }
 
   FsFile open(const char* path, int mode = O_RDONLY) {
     FsFile file;
