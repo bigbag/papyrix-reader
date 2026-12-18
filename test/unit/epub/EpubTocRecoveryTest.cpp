@@ -529,7 +529,7 @@ int main() {
     Epub recovered("/books/legacy.epub", "/cacheG");
     runner.expectTrue(recovered.load(), "G_LegacyWithToc_Loads");
     runner.expectEq(4, recovered.getTocItemsCount(), "G_LegacyWithToc_TocRecovered");
-    runner.expectEqual("Legacy Book", recovered.getTitle(), "G_LegacyWithToc_MetadataPreserved");
+    runner.expectEqual("Different Opf Title", recovered.getTitle(), "G_UnverifiedMetadataRebuilt");
     Epub settled("/books/legacy.epub", "/cacheG");
     runner.expectTrue(settled.load(false), "G_LegacyWithToc_CacheOnlyLoads");
     runner.expectEq(4, settled.getTocItemsCount(), "G_LegacyWithToc_CacheOnlyTocKept");
@@ -649,6 +649,7 @@ int main() {
     testResetLargestFreeBlock();
     SdMan.setFileData("/books/statefault.epub", makeEpub(goodSpec("State Fault Book")));
     Epub pathOwner("/books/statefault.epub", "/cacheS");
+    runner.expectTrue(pathOwner.load(), "S_UnreadableState_IdentitySeeded");
     BookMetadataCache seeded(pathOwner.getCachePath());
     runner.expectTrue(seeded.rebuildFromMemory({"State Fault Book", "State Author", "en", "", ""},
                                                {{"OEBPS/ch1.xhtml", -1},
@@ -672,6 +673,7 @@ int main() {
     testResetLargestFreeBlock();
     SdMan.setFileData("/books/statefault2.epub", makeEpub(goodSpec("State Fault Two Book")));
     Epub pathOwner2("/books/statefault2.epub", "/cacheS2");
+    runner.expectTrue(pathOwner2.load(), "S_WriteFailure_IdentitySeeded");
     BookMetadataCache seeded2(pathOwner2.getCachePath());
     runner.expectTrue(seeded2.rebuildFromMemory({"State Fault Two Book", "State Author", "en", "", ""},
                                                 {{"OEBPS/ch1.xhtml", -1},
@@ -743,8 +745,8 @@ int main() {
     const std::vector<std::pair<std::string, std::string>> userFiles = {
         {fresh.getCachePath() + "/progress.bin", "PROGRESS"}, {fresh.getCachePath() + "/bookmarks.bin", "BOOKMARKS"}};
     for (const auto& entry : userFiles) SdMan.registerFile(entry.first, entry.second);
-    runner.expectEq(size_t{0}, archiveOpensDuring("/books/styled.epub", "/cacheJ", true),
-                    "J_CachedOpen_NoSourceCssWork");
+    runner.expectEq(size_t{1}, archiveOpensDuring("/books/styled.epub", "/cacheJ", true),
+                    "J_CachedOpen_SamplesSourceOnce");
 
     Epub cached("/books/styled.epub", "/cacheJ");
     runner.expectTrue(cached.load(), "J_Cached_Loads");
@@ -766,8 +768,8 @@ int main() {
     }
 
     // Cache-only and metadata-only opens stay light: no source parse, no CSS.
-    runner.expectEq(size_t(0), archiveOpensDuring("/books/styled.epub", "/cacheJ", false),
-                    "J_CacheOnly_NoArchiveParse");
+    runner.expectEq(size_t{1}, archiveOpensDuring("/books/styled.epub", "/cacheJ", false),
+                    "J_CacheOnly_SamplesSourceOnce");
     Epub cacheOnly("/books/styled.epub", "/cacheJ");
     runner.expectTrue(cacheOnly.load(false), "J_CacheOnly_Loads");
     runner.expectEq(4, cacheOnly.getTocItemsCount(), "J_CacheOnly_TocPreserved");
@@ -865,7 +867,7 @@ int main() {
     runner.expectTrue(book.prepareCssStyles(5678), "ChangedManifest_PreparesCurrentRules");
     expectCssStyles(runner, book, "ChangedManifest_CurrentRules");
     Epub reopened("/books/replaced.epub", "/cacheReplaced");
-    runner.expectTrue(reopened.load(false) && reopened.prepareCssStyles(5678), "ChangedManifest_CacheReloads");
+    runner.expectTrue(reopened.load(metadataOnly) && reopened.prepareCssStyles(5678), "ChangedManifest_CacheReloads");
     expectCssStyles(runner, reopened, "ChangedManifest_PersistedRules");
   }
 

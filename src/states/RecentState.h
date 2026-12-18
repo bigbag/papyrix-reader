@@ -14,7 +14,7 @@ class GfxRenderer;
 namespace papyrix {
 
 class RecentState : public State {
-  enum class Screen : uint8_t { Browse, Stats, ConfirmRemove };
+  enum class Screen : uint8_t { Browse, Stats, ConfirmRemove, ConfirmCache };
 
  public:
   static constexpr Button FILES_BUTTON = Button::Left;
@@ -41,7 +41,8 @@ class RecentState : public State {
   StateTransition openSelected(Core& core);
   size_t displayedCount() const;
   void showSelectedStats();
-  void confirmRemove();
+  void confirmAction(Screen action);
+  void applyAction(Core& core);
   void removeSelected();
   void renderBrowse(Core& core);
   void renderStats(Core& core);

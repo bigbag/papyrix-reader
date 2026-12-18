@@ -155,6 +155,7 @@ class FsFile : public Print {
   }
 
   size_t size() const { return fileSize_; }
+  bool getModifyDateTime(uint16_t*, uint16_t*) const { return false; }
 
   int available() const {
     if (!fp_) return 0;

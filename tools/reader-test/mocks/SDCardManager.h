@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <sys/stat.h>
@@ -50,12 +51,23 @@ class SDCardManager {
   }
 
   using RemoveDirProgress = std::function<void(int filesDeleted)>;
+  bool removeMatchingFiles(const char* path, const std::function<bool(const char*)>& matches) {
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) return !error;
+    std::filesystem::directory_iterator it(path, error);
+    for (; !error && it != std::filesystem::directory_iterator(); it.increment(error)) {
+      if (it->is_regular_file(error) && matches(it->path().filename().string().c_str()) &&
+          !std::filesystem::remove(it->path(), error)) return false;
+      if (error) return false;
+    }
+    return !error;
+  }
+
   bool removeDir(const char* path, RemoveDirProgress progress = nullptr) {
     (void)progress;
-    std::string cmd = "rm -rf '";
-    cmd += path;
-    cmd += "'";
-    return system(cmd.c_str()) == 0;
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+    return !error;
   }
 
   bool mkdir(const char* path) {

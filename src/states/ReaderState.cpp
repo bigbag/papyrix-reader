@@ -800,12 +800,6 @@ void ReaderState::enter(Core& core) {
     return;
   }
 
-  sourceFingerprint_ = fileFingerprint(contentPath_);
-  if (sourceFingerprint_ == 0) {
-    sourceFingerprint_ = fingerprintOrSession(sourceFingerprint_);
-    LOG_WRN(TAG, "Content fingerprint unavailable; using session cache ID for %s", contentPath_);
-  }
-
   // Apply orientation setting to renderer
   switch (core.settings.orientation) {
     case Settings::Portrait:
@@ -836,6 +830,12 @@ void ReaderState::enter(Core& core) {
   }
 
   contentLoaded_ = true;
+  const auto* epubProvider = core.content.asEpub();
+  sourceFingerprint_ = epubProvider ? epubProvider->getEpub()->sourceFingerprint() : fileFingerprint(contentPath_);
+  if (sourceFingerprint_ == 0) {
+    sourceFingerprint_ = fingerprintOrSession(sourceFingerprint_);
+    LOG_WRN(TAG, "Content fingerprint unavailable; using session cache ID for %s", contentPath_);
+  }
 
   // Setup cache directories for all content types
   // Reset state for new book
@@ -3240,7 +3240,6 @@ void ReaderState::enterBookStatsMode(Core& core) {
   if (!stopBackgroundCaching()) return;
   READING_STATS.load();
   populateBookStatsView(core);
-  bookStatsView_.showOpen = false;
   bookStatsMode_ = true;
   needsRender_ = true;
   LOG_DBG(TAG, "Entered book statistics mode");

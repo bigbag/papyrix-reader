@@ -1,4 +1,3 @@
-#include <BookMetadataCache.h>
 #include <Display.h>
 #include <Epub.h>
 #include <Epub/parsers/ChapterHtmlSlimParser.h>
@@ -196,9 +195,7 @@ int main() {
     SdMan.registerFile(bookPath, storedChapter(html));
     SdMan.registerFile("/direct.xhtml", html);
     auto epub = std::make_shared<Epub>(bookPath, "/cache");
-    BookMetadataCache metadata(epub->getCachePath());
-    runner.expectTrue(metadata.rebuildFromMemory({"Anchors", "", "en", "", ""}, {{chapterHref, -1}}, {}),
-                      "Create native spine metadata");
+    runner.expectTrue(epub->load(), "Create native spine metadata");
     runner.expectTrue(epub->load(false), "Load native spine metadata");
     const std::string images = epub->getCachePath() + "/images";
     registerImage(images);

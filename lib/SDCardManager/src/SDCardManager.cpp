@@ -368,6 +368,20 @@ bool SDCardManager::openFileForWrite(const char* moduleName, const String& path,
   return openFileForWrite(moduleName, path.c_str(), file);
 }
 
+bool SDCardManager::removeMatchingFiles(const char* path, const std::function<bool(const char*)>& matches) {
+  FsFile dir = open(path);
+  if (!dir) return !exists(path);
+  if (!dir.isDirectory()) return false;
+  FsFile entry;
+  while ((entry = dir.openNextFile())) {
+    char name[64] = {};
+    if (!entry.isDirectory()) entry.getName(name, sizeof(name));
+    entry.close();
+    if (matches(name) && !sd.remove((std::string(path) + "/" + name).c_str())) return false;
+  }
+  return !dir.getError();
+}
+
 bool SDCardManager::removeDir(const char* path, RemoveDirProgress progress) {
   struct Node {
     String path;
@@ -438,11 +452,15 @@ bool SDCardManager::removeDir(const char* path, RemoveDirProgress progress) {
         }
         stack = node;
       } else {
-        if (!sd.remove(filePath.c_str())) allOk = false;
-        deleted++;
-        if ((deleted % 10) == 0) {
-          delay(1);
-          if (progress) progress(deleted);
+        if (sd.remove(filePath.c_str())) {
+          iterations = 0;
+          deleted++;
+          if ((deleted % 10) == 0) {
+            delay(1);
+            if (progress) progress(deleted);
+          }
+        } else {
+          allOk = false;
         }
       }
 

@@ -672,7 +672,7 @@ int main() {
     runner.expectTrue(epub.generateCoverBmp(true), "sync_failure: subsequent request succeeds");
   }
 
-  // ---- legacy failure markers are cleared on load, valid cover retained ----
+  // ---- Rebuild artwork that has no source identity. ----
   {
     SdMan.clearFiles();
     SdMan.clearWrittenFiles();
@@ -695,10 +695,9 @@ int main() {
                       "marker_migration: cover marker cleared");
     runner.expectTrue(!SdMan.exists(second.getCachePath() + "/.thumb.failed"),
                       "marker_migration: thumb marker cleared");
-    home_thumbnail::Info info;
-    runner.expectTrue(home_thumbnail::validateCover(second.getCoverBmpPath(), &info),
-                      "marker_migration: cached cover retained");
-    runner.expectEq(40, info.width, "marker_migration: retained width");
+    runner.expectFalse(SdMan.exists(second.getCoverBmpPath()), "marker_migration: old cover removed");
+    runner.expectTrue(second.generateCoverBmp(true) && home_thumbnail::validateCover(second.getCoverBmpPath()),
+                      "marker_migration: source supplies the new cover");
   }
 
   // ---- stale book.bin does not conceal cover routes ----

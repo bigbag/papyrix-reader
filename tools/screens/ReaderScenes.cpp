@@ -172,7 +172,7 @@ void bookStats(GfxRenderer& r, const Theme& t, bool) {
   ui::BookStatsView view;
   view.setBook("The Secret Garden", "Frances Hodgson Burnett");
   view.setStats(true, 18, 7680, 7);
-  view.showOpen = true;
+  view.showBookActions = true;
   ui::render(r, t, view);
 }
 

@@ -82,8 +82,10 @@ void HomeState::loadLastBook(Core& core) {
         strncpy(core.buf.path, savedPath, sizeof(core.buf.path) - 1);
         core.buf.path[sizeof(core.buf.path) - 1] = '\0';
 
-        selectHomeImage(core.settings.showImages, home_thumbnail::pathForCache(epub.getCachePath()),
-                        home_thumbnail::coverPathForCache(epub.getCachePath()));
+        if (epub.hasCachedMetadata()) {
+          selectHomeImage(core.settings.showImages, home_thumbnail::pathForCache(epub.getCachePath()),
+                          home_thumbnail::coverPathForCache(epub.getCachePath()));
+        }
       } else {
         papyrix::crashdebug::clear();
         view_.clearBook();

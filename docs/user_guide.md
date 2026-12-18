@@ -121,6 +121,7 @@ The Books screen keeps a maximum of ten books that you opened before. It shows a
 - **Open / Confirm:** Continue the selected book at its saved reading position.
 - **Files / Left:** Open the file browser (below).
 - **Info / Right:** Open Book Stats for the selected book. This shows Progress, Time read, and Sessions.
+- **Cache / Left:** In Book Stats, select **Cache** and confirm. The reader rebuilds the cache when you open this book again. It keeps your reading position and bookmarks.
 - Missing files are removed from the list.
 - **Remove:** On Book Stats, select **Remove** and confirm **Remove from recent?**. This removes the book from Recent only. The book file and reading progress stay. Open the book again to add the entry.
 - After you read a book that you opened from here, you go back to the Books screen.

@@ -55,6 +55,7 @@ class SDCardManager {
   bool openFileForWrite(const char* moduleName, const char* path, FsFile& file);
   bool openFileForWrite(const char* moduleName, const std::string& path, FsFile& file);
   bool openFileForWrite(const char* moduleName, const String& path, FsFile& file);
+  bool removeMatchingFiles(const char* path, const std::function<bool(const char*)>& matches);
   using RemoveDirProgress = std::function<void(int filesDeleted)>;
   bool removeDir(const char* path, RemoveDirProgress progress = nullptr);
 

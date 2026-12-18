@@ -7,6 +7,8 @@
 #include <Logging.h>
 #include <SDCardManager.h>
 #include <ZipFile.h>
+#include <content/BookCache.h>
+#include <content/FileFingerprint.h>
 #include <esp_heap_caps.h>
 
 #include <algorithm>
@@ -70,21 +72,6 @@ std::string coverHref(const std::string& document, const std::string& reference)
   for (size_t pos = path.find("/./"); pos != std::string::npos; pos = path.find("/./")) path.erase(pos, 2);
   while (path.compare(0, 2, "./") == 0) path.erase(0, 2);
   return FsHelpers::normalisePath(path);
-}
-
-void migrateCoverFailures(const std::string& cachePath) {
-  const std::string versionPath = cachePath + "/.cover-discovery.v1";
-  if (SdMan.exists(versionPath.c_str())) return;
-  for (const char* name : {"/.cover.failed", "/.thumb.failed"}) {
-    const std::string path = cachePath + name;
-    if (SdMan.exists(path.c_str()) && !SdMan.remove(path.c_str())) return;
-  }
-  FsFile version;
-  if (SdMan.openFileForWrite("EPUB", versionPath, version)) {
-    const bool synced = version.sync();
-    version.close();
-    if (!synced) SdMan.remove(versionPath.c_str());
-  }
 }
 
 uint32_t coverImageArea(const std::string& path, const std::function<bool()>& shouldAbort) {
@@ -513,17 +500,29 @@ bool Epub::prepareCssStyles(uint32_t sourceFingerprint, uint8_t* decompressBuffe
   return true;
 }
 
-// load in the meta data for the epub file
-bool Epub::load(const bool buildIfMissing) {
-  LOG_INF(TAG, "Loading ePub: %s", filepath.c_str());
+bool Epub::cacheMatchesSource() {
+  bookMetadataCache.reset();
+  cssParser_.reset();
+  cssFingerprint_ = 0;
   std::vector<std::string>().swap(cssFiles_);
   cssFilesKnown_ = false;
+  sourceFingerprint_ = papyrix::fileFingerprint(filepath.c_str());
+  FsFile stamp = SdMan.open((cachePath + "/.source").c_str());
+  uint32_t saved = 0;
+  if (!stamp || stamp.size() != sizeof(saved) || stamp.read(&saved, sizeof(saved)) != sizeof(saved) || !saved)
+    return false;
+  if (sourceFingerprint_) return saved == sourceFingerprint_;
+  return !SdMan.exists(filepath.c_str());
+}
 
-  // Initialize spine/TOC cache
+bool Epub::load(const bool buildIfMissing) {
+  LOG_INF(TAG, "Loading ePub: %s", filepath.c_str());
+  const bool matches = cacheMatchesSource();
+  if (!matches && (!buildIfMissing || !clearCache())) return false;
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
 
   // Try to load existing cache first
-  if (bookMetadataCache->load()) {
+  if (matches && bookMetadataCache->load()) {
     if (buildIfMissing) {
       maybeRecoverLostToc();
       if (!bookMetadataCache || !bookMetadataCache->isLoaded()) {
@@ -532,7 +531,6 @@ bool Epub::load(const bool buildIfMissing) {
       }
     }
     LOG_INF(TAG, "Loaded ePub: %s", filepath.c_str());
-    migrateCoverFailures(cachePath);
     return true;
   }
 
@@ -544,6 +542,18 @@ bool Epub::load(const bool buildIfMissing) {
   // Cache doesn't exist or is invalid, build it
   LOG_INF(TAG, "Cache not found, building spine/TOC cache");
   setupCacheDir();
+  if (!matches && sourceFingerprint_) {
+    FsFile stamp;
+    const std::string path = cachePath + "/.source";
+    if (!SdMan.openFileForWrite(TAG, path, stamp)) return false;
+    const bool written = stamp.write(reinterpret_cast<const uint8_t*>(&sourceFingerprint_),
+                                     sizeof(sourceFingerprint_)) == sizeof(sourceFingerprint_) &&
+                         stamp.sync();
+    if (!stamp.close() || !written) {
+      SdMan.remove(path.c_str());
+      return false;
+    }
+  }
 
   // Begin building cache - stream entries to disk immediately
   if (!bookMetadataCache->beginWrite()) {
@@ -611,19 +621,16 @@ bool Epub::load(const bool buildIfMissing) {
     return false;
   }
 
-  migrateCoverFailures(cachePath);
   LOG_INF(TAG, "Loaded ePub: %s", filepath.c_str());
   return true;
 }
 
 bool Epub::loadMetadataOnly() {
   LOG_INF(TAG, "Loading metadata only: %s", filepath.c_str());
-  std::vector<std::string>().swap(cssFiles_);
-  cssFilesKnown_ = false;
-
+  const bool matches = cacheMatchesSource();
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
 
-  if (bookMetadataCache->load()) {
+  if (matches && bookMetadataCache->load()) {
     LOG_INF(TAG, "Metadata from cache: %s", filepath.c_str());
     return true;
   }
@@ -690,18 +697,28 @@ bool Epub::prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::s
 }
 
 bool Epub::clearCache() const {
-  if (!SdMan.exists(cachePath.c_str())) {
-    LOG_DBG(TAG, "Cache does not exist, no action needed");
-    return true;
+  // Remove the identity first. A partial cleanup must not authorize a cache hit.
+  for (const char* name : {"/.source", "/book.bin", "/book.bin.bak", "/book.bin.new", "/spine.bin.tmp", "/toc.bin.tmp",
+                           "/toc.bin.tmp.alt", tocRetryFile, "/toc.ncx", "/toc.nav", "/.items.bin", "/styles.bin",
+                           "/styles.bin.tmp", "/.tmp_css.css", "/.cover-discovery.v1"}) {
+    if (!papyrix::removeCacheFile(cachePath + name)) return false;
   }
-
-  if (!SdMan.removeDir(cachePath.c_str())) {
-    LOG_ERR(TAG, "Failed to clear cache");
-    return false;
+  if (!papyrix::clearBookArtwork(cachePath)) return false;
+  for (const char* name : {"/images", "/chapters", "/sections"}) {
+    const std::string dir = cachePath + name;
+    if ((SdMan.exists(dir.c_str()) || SdMan.open(dir.c_str())) && !SdMan.removeDir(dir.c_str())) return false;
   }
-
-  LOG_INF(TAG, "Cache cleared successfully");
-  return true;
+  return SdMan.removeMatchingFiles(cachePath.c_str(), [](const char* name) {
+    if (strncmp(name, ".tmp_", 5) == 0) {
+      name += 5;
+    } else if (strncmp(name, ".norm_", 6) == 0) {
+      name += 6;
+    } else {
+      return false;
+    }
+    const size_t digits = strspn(name, "0123456789");
+    return digits && strcmp(name + digits, ".html") == 0;
+  });
 }
 
 void Epub::setupCacheDir() const {
@@ -845,7 +862,6 @@ bool Epub::generateCoverFromItem(const std::string& itemHref, const bool use1Bit
 bool Epub::generateCoverBmp(const bool use1BitDithering, const std::function<bool()>& shouldAbort) const {
   if (CoverHelpers::isAbortRequested(shouldAbort)) return false;
   setupCacheDir();
-  migrateCoverFailures(cachePath);
   const std::string coverPath = getCoverBmpPath();
   if (home_thumbnail::validateCover(coverPath)) return true;
   if (SdMan.exists(coverPath.c_str())) SdMan.remove(coverPath.c_str());

@@ -1,6 +1,8 @@
 #include "test_utils.h"
 
 #include <ContentHandle.h>
+#include <BookCache.h>
+#include <Epub.h>
 #include <CoverHelpers.h>
 #include <HomeThumbnail.h>
 #include <HardwareIdentity.h>
@@ -176,7 +178,7 @@ std::string buildStoredZip(const std::vector<ZipEntry>& entries) {
   return out;
 }
 
-std::string buildEpub() {
+std::string buildEpub(const std::string& title = "EPUB Book") {
   const std::string container =
       "<?xml version=\"1.0\"?>"
       "<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\">"
@@ -186,7 +188,7 @@ std::string buildEpub() {
       "<?xml version=\"1.0\"?>"
       "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"2.0\" unique-identifier=\"id\">"
       "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
-      "<dc:title>EPUB Book</dc:title><dc:creator>Author</dc:creator>"
+      "<dc:title>" + title + "</dc:title><dc:creator>Author</dc:creator>"
       "<dc:identifier id=\"id\">test-1</dc:identifier>"
       "<meta name=\"cover\" content=\"cover-img\"/>"
       "</metadata>"
@@ -305,7 +307,92 @@ int main() {
     runner.expectTrue(home_thumbnail::validate(thumbPath),
                       (std::string(c.name) + ": thumbnail is valid").c_str());
 
+    const std::string dir = handle.cacheDir();
     handle.close();
+    SdMan.registerFile(dir + "/progress.bin.bak", "last");
+    SdMan.registerFile(dir + "/bookmarks.txt", "notes");
+    SdMan.registerFile(dir + "/custom.txt", "keep");
+    if (std::string(c.name) == "html") {
+      SdMan.registerFile(dir + "/pages_-1039698260.bin", "old pages");
+      SdMan.registerFile(dir + "/pages_-1039698260.bin.g45", "old generation");
+      SdMan.registerFile(dir + "/.norm_tmp.html", "partial");
+    }
+    runner.expectTrue(papyrix::clearBookCache(c.path, "/cache"), label + ": clear one book");
+    runner.expectTrue(!SdMan.exists(coverPath) && !SdMan.exists(thumbPath), label + ": remove artwork");
+    if (std::string(c.name) == "html") {
+      runner.expectTrue(!SdMan.exists(dir + "/pages_-1039698260.bin") &&
+                            !SdMan.exists(dir + "/pages_-1039698260.bin.g45") && !SdMan.exists(dir + "/.norm_tmp.html"),
+                        "clear HTML pages with a signed font ID and interrupted normalization");
+    }
+    runner.expectTrue(SdMan.exists(c.path) && SdMan.exists(dir + "/progress.bin.bak") &&
+                          SdMan.exists(dir + "/bookmarks.txt") && SdMan.exists(dir + "/custom.txt"),
+                      label + ": retain source and user files");
+  }
+
+  {
+    SdMan.reset();
+    constexpr auto path = "/books/changed.epub";
+    SdMan.registerFile(path, buildEpub());
+    Epub book(path, "/cache");
+    runner.expectTrue(book.load() && book.generateCoverBmp(true), "build the original EPUB cache");
+    const std::string dir = book.getCachePath();
+    const auto oldId = book.sourceFingerprint();
+    SdMan.mkdir((dir + "/chapters").c_str());
+    for (int i = 0; i < 4097; ++i) SdMan.registerFile(dir + "/images/" + std::to_string(i), "image");
+    SdMan.registerFile(dir + "/.norm_keep.html", "unrelated");
+    SdMan.registerFile(dir + "/.tmp_5.html", "partial");
+    SdMan.registerFile(dir + "/.norm_42.html", "partial");
+    for (const char* name : {"/images/old.png", "/sections/1.bin", "/chapters/1.html", "/styles.bin",
+                             "/thumb.bmp", "/.thumb.failed", "/.cover.failed", "/book.bin.bak", "/toc.retry"}) {
+      SdMan.registerFile(dir + name, "stale");
+    }
+    for (const char* name : {"/progress.bin", "/bookmarks.bin", "/progress.bin.r", "/bookmarks.bin.bak"}) {
+      SdMan.registerFile(dir + name, "user");
+    }
+    Epub other("/books/other.epub", "/cache");
+    SdMan.registerFile(other.getCoverBmpPath(), "other");
+    SdMan.registerFile(path, buildEpub("New Title"));
+    SdMan.setFileModifyDateTime(path, 1, 2);
+    runner.expectFalse(book.load(false), "cache-only mode rejects a different source");
+    runner.expectTrue(book.loadMetadataOnly() && book.getTitle() == "New Title" && !book.hasCachedMetadata(),
+                      "Home gets the new title without using old artwork");
+    SdMan.failRemoveBeforeMutation(dir + "/styles.bin");
+    runner.expectFalse(book.load(), "failed invalidation cannot publish a new identity");
+    runner.expectFalse(book.load(false), "interrupted cleanup is not a cache hit");
+    SdMan.setPathSyncResult(dir + "/.source", false);
+    runner.expectFalse(book.load(), "a failed identity sync stops publication");
+    SdMan.setPathSyncResult(dir + "/.source", true);
+    runner.expectTrue(book.load() && book.getTitle() == "New Title" && book.sourceFingerprint() != oldId,
+                      "retry rebuilds metadata for the replacement");
+    runner.expectTrue(!SdMan.exists(dir + "/images/4096") && !SdMan.exists(dir + "/.norm_42.html") &&
+                          !SdMan.exists(dir + "/.tmp_5.html") && SdMan.exists(dir + "/.norm_keep.html"),
+                      "large image directories and interrupted HTML files expire");
+    for (const char* name : {"/images/old.png", "/sections/1.bin", "/chapters/1.html", "/styles.bin",
+                             "/cover.bmp", "/thumb.bmp", "/.thumb.failed", "/.cover.failed", "/book.bin.bak"}) {
+      runner.expectFalse(SdMan.exists(dir + name), std::string("expired ") + name);
+    }
+    SdMan.registerFile(dir + "/images/new.png", "new");
+    runner.expectTrue(book.load(false) && SdMan.exists(dir + "/images/new.png"), "unchanged source reuses images");
+    SdMan.setOpenFileForReadFailCount(3);
+    runner.expectTrue(book.load() && book.getTitle() == "New Title" && !SdMan.exists(dir + "/.source"),
+                      "unavailable source fingerprint allows a fresh, session-only build");
+    runner.expectTrue(!book.load(false) && book.load(), "a session-only build cannot become a persistent hit");
+    runner.expectTrue(papyrix::clearBookCache(path, "/cache") && !book.load(false), "clear this book only");
+    runner.expectTrue(SdMan.exists(other.getCoverBmpPath()), "other book retains its cover");
+    for (const char* name : {"/progress.bin", "/bookmarks.bin", "/progress.bin.r", "/bookmarks.bin.bak"}) {
+      runner.expectTrue(SdMan.exists(dir + name), std::string("preserved ") + name);
+    }
+  }
+  {
+    SdMan.reset();
+    const std::string path = "/books/story.fb2";
+    const std::string dir = "/cache/fb2_" + std::to_string(std::hash<std::string>{}(path));
+    for (const char* name : {"/pages_2.bin.g12.anchors.bak", "/section_2.fb2", "/pages_notes.bin", "/bookmarks.bin"})
+      SdMan.registerFile(dir + name, "data");
+    runner.expectTrue(papyrix::clearBookCache(path.c_str(), "/cache") &&
+                          !SdMan.exists(dir + "/pages_2.bin.g12.anchors.bak") && !SdMan.exists(dir + "/section_2.fb2") &&
+                          SdMan.exists(dir + "/pages_notes.bin") && SdMan.exists(dir + "/bookmarks.bin"),
+                      "FB2 clear only removes generated sections and pages");
   }
 
   // ---- XTC: cover derives from page 0 (no sidecar involved) ----
@@ -321,7 +408,10 @@ int main() {
     runner.expectTrue(home_thumbnail::validateCover(handle.getCoverPath()), "xtc: cover valid");
     runner.expectTrue(handle.generateThumbnail(nullptr) == home_thumbnail::Result::Ready,
                       "xtc: thumbnail generated");
+    const auto thumb = handle.getThumbnailPath();
     handle.close();
+    runner.expectTrue(papyrix::clearBookCache("/books/comic.xtc", "/cache") && !SdMan.exists(thumb),
+                      "XTC clear removes the cached thumbnail");
   }
 
   // ---- TXT without any cover source: dispatch reports Unavailable ----

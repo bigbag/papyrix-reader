@@ -376,7 +376,30 @@ class SDCardManager {
     return true;
   }
   bool ensureDirectoryExists(const char* path) { return exists(path) || mkdir(path); }
+  bool removeMatchingFiles(const char* path, const std::function<bool(const char*)>& matches) {
+    const std::string prefix = std::string(path) + "/";
+    auto eraseMatches = [&](auto& entries) {
+      auto it = entries.lower_bound(prefix);
+      while (it != entries.end() && it->first.compare(0, prefix.size(), prefix) == 0) {
+        const std::string file = (it++)->first;
+        const char* name = file.c_str() + prefix.size();
+        if (!strchr(name, '/') && matches(name) && !remove(file.c_str())) return false;
+      }
+      return true;
+    };
+    return eraseMatches(files_) && eraseMatches(writtenFiles_);
+  }
+
   bool removeDir(const char* path) {
+    const std::string prefix = std::string(path) + "/";
+    auto eraseChildren = [&](auto& entries) {
+      auto it = entries.lower_bound(prefix);
+      while (it != entries.end() && it->first.compare(0, prefix.size(), prefix) == 0) it = entries.erase(it);
+    };
+    eraseChildren(files_);
+    eraseChildren(writtenFiles_);
+    eraseChildren(directories_);
+    eraseChildren(modifyDateTimes_);
     directories_.erase(path);
     modifyDateTimes_.erase(path);
     return true;

@@ -754,6 +754,9 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${PROJECT_ROOT}/lib/BoardSupport/src/BoardProfiles.cpp
       ${TEST_HELPERS}
     )
+    if(TEST_NAME STREQUAL "ContentHandleThumbnailTest")
+      target_sources(${TEST_NAME} PRIVATE ${PROJECT_ROOT}/src/content/BookCache.cpp)
+    endif()
     target_compile_definitions(${TEST_NAME} PRIVATE PAPYRIX_TARGET_XTEINK_C3=1 XML_GE=0 XML_DTD)
     target_link_libraries(${TEST_NAME} PRIVATE EXPAT::EXPAT)
     target_compile_options(${TEST_NAME} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include Arduino.h>)

@@ -32,6 +32,9 @@ class Epub {
   std::vector<std::string> cssFiles_;
   bool cssFilesKnown_ = false;
   uint32_t cssFingerprint_ = 0;
+  uint32_t sourceFingerprint_ = 0;
+
+  bool cacheMatchesSource();
 
   bool findContentOpfFile(std::string* contentOpfFile, uint8_t* decompressBuffer = nullptr,
                           BuildArena* scratch = nullptr, const std::function<bool()>& shouldAbort = {}) const;
@@ -57,6 +60,8 @@ class Epub {
   std::string& getBasePath() { return contentBasePath; }
   bool load(bool buildIfMissing = true);
   bool loadMetadataOnly();
+  uint32_t sourceFingerprint() const { return sourceFingerprint_; }
+  bool hasCachedMetadata() const { return bookMetadataCache && bookMetadataCache->isLoaded(); }
   bool prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::string& preparedPath,
                           uint8_t* decompressBuffer, BuildArena* scratch, const std::function<bool()>& shouldAbort);
   bool prepareCssStyles(uint32_t sourceFingerprint, uint8_t* decompressBuffer = nullptr, BuildArena* scratch = nullptr,

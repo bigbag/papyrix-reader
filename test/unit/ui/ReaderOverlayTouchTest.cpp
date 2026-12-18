@@ -213,15 +213,20 @@ int main() {
                "empty bookmarks keep add action");
 
   ui::BookStatsView stats;
-  stats.showOpen = true;
+  stats.showBookActions = true;
   r.expectTrue(stats.hitTest({256, 430}, 800, 480) == ui::BookStatsView::Hit::Open, "book statistics open action");
-  stats.showOpen = false;
+  r.expectTrue(stats.hitTest({440, 430}, 800, 480) == ui::BookStatsView::Hit::Cache &&
+                   stats.hitTest({75, 430}, 800, 480, true) == ui::BookStatsView::Hit::Cache,
+               "recent statistics maps cache in both button layouts");
+  stats.showBookActions = false;
+  r.expectTrue(stats.hitTest({440, 430}, 800, 480) == ui::BookStatsView::Hit::None,
+               "reader statistics cannot clear a book in use");
   r.expectTrue(stats.hitTest({256, 430}, 800, 480) == ui::BookStatsView::Hit::None,
                "reader statistics hides open action");
   r.expectTrue(stats.hitTest({75, 430}, 800, 480) == ui::BookStatsView::Hit::Back, "book statistics back action");
   r.expectTrue(stats.hitTest({619, 430}, 800, 480) == ui::BookStatsView::Hit::None,
                "reader statistics hides remove action");
-  stats.showRemove = true;
+  stats.showBookActions = true;
   r.expectTrue(stats.hitTest({619, 430}, 800, 480) == ui::BookStatsView::Hit::Remove,
                "recent statistics offers remove action");
   r.expectTrue(stats.hitTest({256, 430}, 800, 480, true) == ui::BookStatsView::Hit::Remove,

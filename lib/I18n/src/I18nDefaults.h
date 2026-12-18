@@ -220,6 +220,8 @@ static constexpr const char* DEFAULTS[static_cast<int>(StrId::STR__COUNT)] = {
     "No recent books",        // NO_RECENT_BOOKS
     "Remove",                 // REMOVE_RECENT
     "Remove from recent?",    // REMOVE_RECENT_Q
+    "Cache",                  // CACHE
+    "Keep progress and bookmarks.",  // KEEP_PROGRESS_BOOKMARKS
     "Delete this file?",      // DELETE_FILE_Q
     "Delete this folder?",    // DELETE_FOLDER_Q
     "Enter Password",         // ENTER_PASSWORD
