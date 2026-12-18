@@ -159,6 +159,9 @@ int main() {
   SdMan.setCloseResult(true);
   SdMan.rename(recentFile.c_str(), "/.papyrix/recent.bin.bak");
   SdMan.failNextExists("/.papyrix/recent.bin.bak");
+  SdMan.setOpenFailCount(2);
+  SdMan.setOpenFileForReadFailCount(1);
+  runner.expectFalse(store.load() || store.save(), "an unreadable backup cannot replace the recent list");
   runner.expectTrue(store.load() && listContains(store.books(), "/recovered.epub") &&
                         !listContains(store.books(), "/syncfail.epub"),
                     "reload the last successful list after interrupted replacement");
@@ -186,5 +189,10 @@ int main() {
                                                       decoded),
                     "cleared file remains valid");
   runner.expectTrue(decoded.empty(), "cleared file has zero entries");
+  SdMan.aliasFile(recentFile, recentTmp);
+  store.add("/b.epub", "A long title", "B");
+  store.add("/c.epub", "Another title", "C");
+  runner.expectTrue(store.clearAndSave() && store.load() && store.books().empty(),
+                    "a shorter recovery record excludes bytes from the previous list");
   return runner.allPassed() ? 0 : 1;
 }

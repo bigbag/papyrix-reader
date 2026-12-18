@@ -23,6 +23,7 @@ class BookmarkManager {
   static_assert(MAX_BOOKMARKS <= 255, "Bookmark count must fit in the binary file count");
 
   static bool save(hal::Storage& storage, const char* cacheDir, ContentType type, const Bookmark* bookmarks, int count);
+  // Return zero for a missing file and -1 for a read error.
   static int load(hal::Storage& storage, const char* cacheDir, Bookmark* bookmarks, int maxCount);
   static int findAt(const Bookmark* bookmarks, int count, ContentType type, int spineIndex, int sectionPage,
                     uint32_t flatPage);

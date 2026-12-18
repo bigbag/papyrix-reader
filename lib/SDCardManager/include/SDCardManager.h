@@ -33,6 +33,8 @@ class SDCardManager {
   FsFile open(const char* path, oflag_t oflag = O_RDONLY);
   bool mkdir(const char* path, const bool pFlag = true) { return sd.mkdir(path, pFlag); }
   bool exists(const char* path);
+  // Return true only if a directory lookup confirms that the path is absent.
+  bool isMissing(const char* path);
   // Free space in bytes. Returns 0 when the card is not initialized or the
   // query fails. Read-only: safe to call before any write.
   uint64_t freeBytes();

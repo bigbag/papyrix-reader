@@ -61,6 +61,7 @@ bool FatFile::cmpName(uint16_t index, FatLfn_t* fname, uint8_t lfnOrd) {
   for (uint8_t order = 1; order <= lfnOrd; order++) {
     ldir = reinterpret_cast<DirLfn_t*>(dir.cacheDir(index - order));
     if (!ldir) {
+      m_error |= READ_ERROR;
       DBG_FAIL_MACRO;
       goto fail;
     }
@@ -338,6 +339,7 @@ bool FatFile::open(FatFile* dirFile, FatLfn_t* fname, oflag_t oflag) {
       }
       if (order == 1) {
         if (!dirFile->cmpName(curIndex + 1, fname, lfnOrd)) {
+          if (dirFile->getError()) goto fail;
           lfnOrd = 0;
         }
       }

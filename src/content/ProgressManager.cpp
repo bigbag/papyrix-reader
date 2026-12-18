@@ -39,36 +39,33 @@ bool ProgressManager::save(Core& core, const char* cacheDir, ContentType type, c
     return serialization::writePodChecked(file, kProgressMagic) &&
            serialization::writePodChecked(file, kProgressVersion) && serialization::writePodChecked(file, storedType) &&
            serialization::writePodChecked(file, spineIndex) && serialization::writePodChecked(file, page) &&
-           file.size() == kProgressFileSize && file.sync();
+           file.position() == kProgressFileSize && file.sync();
   });
   if (!saved) LOG_ERR(TAG, "Failed to save progress");
   return saved;
 }
 
-ProgressManager::Progress ProgressManager::load(Core& core, const char* cacheDir, ContentType type) {
-  Progress progress;
+bool ProgressManager::load(Core& core, const char* cacheDir, ContentType type, Progress& progress) {
   progress.reset();
 
   if (!core.storage.isMounted() || !cacheDir || !*cacheDir) {
-    return progress;
+    return false;
   }
 
   char progressPath[280];
   snprintf(progressPath, sizeof(progressPath), "%s/progress.bin", cacheDir);
 
   FsFile file;
-  if (!hal::SavedFile(progressPath).openRead(file)) {
-    LOG_DBG(TAG, "No saved progress found");
-    return progress;
-  }
+  const hal::SavedFile saved(progressPath);
+  if (!saved.openRead(file)) return saved.missing();
 
-  const uint32_t fileSize = file.size();
+  const size_t fileSize = saved.size(file);
   if (fileSize == 4) {
     uint8_t data[4];
     if (file.read(data, sizeof(data)) != sizeof(data)) {
       LOG_ERR(TAG, "Legacy progress read failed, using defaults");
       file.close();
-      return progress;
+      return false;
     }
     if (type == ContentType::Epub || type == ContentType::Fb2) {
       progress.spineIndex = static_cast<int>(data[0]) | (static_cast<int>(data[1]) << 8);
@@ -79,8 +76,7 @@ ProgressManager::Progress ProgressManager::load(Core& core, const char* cacheDir
     } else {
       progress.sectionPage = static_cast<int>(data[0]) | (static_cast<int>(data[1]) << 8);
     }
-    file.close();
-    return progress;
+    return file.close();
   }
 
   uint32_t magic;
@@ -91,11 +87,10 @@ ProgressManager::Progress ProgressManager::load(Core& core, const char* cacheDir
   const bool readOk = fileSize == kProgressFileSize && serialization::readPodChecked(file, magic) &&
                       serialization::readPodChecked(file, version) && serialization::readPodChecked(file, storedType) &&
                       serialization::readPodChecked(file, spineIndex) && serialization::readPodChecked(file, page);
-  file.close();
-  if (!readOk || magic != kProgressMagic || version != kProgressVersion || storedType != static_cast<uint8_t>(type) ||
-      (type != ContentType::Xtc && page > static_cast<uint32_t>(INT_MAX))) {
+  if (!file.close() || !readOk || magic != kProgressMagic || version != kProgressVersion ||
+      storedType != static_cast<uint8_t>(type) || (type != ContentType::Xtc && page > static_cast<uint32_t>(INT_MAX))) {
     LOG_ERR(TAG, "Invalid progress file, using defaults");
-    return progress;
+    return false;
   }
 
   if (type == ContentType::Epub || type == ContentType::Fb2) {
@@ -106,7 +101,7 @@ ProgressManager::Progress ProgressManager::load(Core& core, const char* cacheDir
   } else {
     progress.sectionPage = static_cast<int>(page);
   }
-  return progress;
+  return true;
 }
 
 ProgressManager::Progress ProgressManager::validate(Core& core, ContentType type, const Progress& progress) {

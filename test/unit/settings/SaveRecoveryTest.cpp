@@ -36,12 +36,32 @@ int main() {
     assert(!save() && read() == Settings::LandscapeCW);
     assert(save() && read() == Settings::Inverted);
     assert(!SdMan.exists(PAPYRIX_SETTINGS_FILE ".bak"));
+    SdMan.setOpenFailCount(1);
+    SdMan.failNextExists(PAPYRIX_SETTINGS_FILE);
+    assert(read() == Settings::Inverted);
+    SdMan.setOpenFileForReadFailCount(1);
+    assert(!settings.loadFromFile());
+    settings.orientation = Settings::Portrait;
+    assert(!save() && read() == Settings::Inverted);
+    assert(settings.loadFromFile() && save());
+    SdMan.setReadLimit(3);
+    assert(!settings.loadFromFile() && !save());
+    SdMan.setReadLimit(65536);
+    assert(settings.loadFromFile());
+    SdMan.registerFile(PAPYRIX_SETTINGS_FILE, "corrupt");
+    assert(!settings.loadFromFile());
+    settings.pendingTransition = 2;
+    assert(save() && settings.loadFromFile() && settings.pendingTransition == 2);
   }
 
   constexpr char path[] = "/book/progress.bin";
   ProgressManager::Progress progress{3, 42, 0};
   auto save = [&] { return ProgressManager::save(core, "/book", ContentType::Epub, progress); };
-  auto page = [&] { return ProgressManager::load(core, "/book", ContentType::Epub).sectionPage; };
+  auto page = [&] {
+    ProgressManager::Progress loaded;
+    assert(ProgressManager::load(core, "/book", ContentType::Epub, loaded));
+    return loaded.sectionPage;
+  };
   for (size_t step : {1, 2}) {
     for (auto mode : {RenameFailMode::FailBeforeMutation, RenameFailMode::FailAfterMutation}) {
       SdMan.reset();
@@ -63,6 +83,9 @@ int main() {
   SdMan.registerFile(path, "");
   SdMan.setOpenFailCount(1);
   assert(page() == 10);
+  SdMan.setOpenFileForReadFailCount(1);
+  ProgressManager::Progress unread;
+  assert(!ProgressManager::load(core, "/book", ContentType::Epub, unread));
   SdMan.remove(path);
   SdMan.registerFile("/book/progress.bin.tmp", "short");
   assert(page() == 10);
@@ -73,13 +96,24 @@ int main() {
   progress.sectionPage = 99;
   SdMan.failNextExists("/book/progress.bin.tmp");
   assert(save() && page() == 99);
-  progress.sectionPage = 101;
-  std::string interrupted = std::string(path) + ".r";
-  for (int i = 0; i < 10; ++i) {
+  const auto slots = SdMan.writtenFilePaths().size();
+  for (int i = 0; i < 130; ++i) {
+    progress.sectionPage = 100 + i;
+    SdMan.setWriteLimit(2);
+    assert(!save() && page() == progress.sectionPage - 1);
+    SdMan.setWriteLimit(65536);
+    assert(save() && page() == progress.sectionPage);
+  }
+  assert(SdMan.writtenFilePaths().size() <= slots + 1);
+  SdMan.reset();
+  assert(save());
+  std::string interrupted = path;
+  for (int i = 0; i < 120; ++i) {
     SdMan.registerFile(interrupted + ".tmp", "short");
     interrupted += ".r";
   }
-  assert(page() == 99);
+  assert(page() == 229);
+  progress.sectionPage = 101;
   assert(save() && page() == 101);
   SdMan.reset();
   assert(save());

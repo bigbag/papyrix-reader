@@ -26,7 +26,7 @@ bool BookmarkManager::save(hal::Storage& storage, const char* cacheDir, ContentT
     const size_t bytes = static_cast<size_t>(count) * sizeof(Bookmark);
     return file.write(&cnt, 1) == 1 &&
            (!bytes || file.write(reinterpret_cast<const uint8_t*>(bookmarks), bytes) == bytes) &&
-           file.size() == 1 + bytes && file.sync();
+           file.position() == 1 + bytes && file.sync();
   });
   if (!saved) {
     LOG_ERR(TAG, "Failed to save bookmarks");
@@ -62,28 +62,26 @@ bool BookmarkManager::save(hal::Storage& storage, const char* cacheDir, ContentT
 }
 
 int BookmarkManager::load(hal::Storage& storage, const char* cacheDir, Bookmark* bookmarks, int maxCount) {
-  if (!storage.isMounted() || !cacheDir || !*cacheDir) return 0;
+  if (!storage.isMounted() || !cacheDir || !*cacheDir) return -1;
 
   char path[280];
   snprintf(path, sizeof(path), "%s/bookmarks.bin", cacheDir);
 
   FsFile file;
-  if (!hal::SavedFile(path).openRead(file)) {
-    LOG_DBG(TAG, "No saved bookmarks found");
-    return 0;
-  }
+  const hal::SavedFile saved(path);
+  if (!saved.openRead(file)) return saved.missing() ? 0 : -1;
 
-  if (file.size() < 1) {
+  if (saved.size(file) < 1) {
     LOG_ERR(TAG, "Corrupted bookmarks file (too small)");
     file.close();
-    return 0;
+    return -1;
   }
 
   uint8_t cnt;
   if (file.read(&cnt, 1) != 1) {
     LOG_ERR(TAG, "Failed to read bookmark count");
     file.close();
-    return 0;
+    return -1;
   }
 
   int toLoad = cnt;
@@ -92,23 +90,23 @@ int BookmarkManager::load(hal::Storage& storage, const char* cacheDir, Bookmark*
 
   if (toLoad > 0) {
     size_t expected = static_cast<size_t>(toLoad) * sizeof(Bookmark);
-    if (file.size() - 1 < static_cast<int64_t>(expected)) {
+    if (saved.size(file) - 1 < expected) {
       LOG_ERR(TAG, "Corrupted bookmarks file (truncated)");
       file.close();
-      return 0;
+      return -1;
     }
     int bytesRead = file.read(reinterpret_cast<uint8_t*>(bookmarks), expected);
     if (bytesRead != static_cast<int>(expected)) {
       LOG_ERR(TAG, "Failed to read bookmarks data");
       file.close();
-      return 0;
+      return -1;
     }
     for (int i = 0; i < toLoad; i++) {
       bookmarks[i].label[sizeof(bookmarks[i].label) - 1] = '\0';
     }
   }
 
-  file.close();
+  if (!file.close()) return -1;
   LOG_DBG(TAG, "Loaded %d bookmarks", toLoad);
   return toLoad;
 }

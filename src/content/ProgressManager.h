@@ -29,9 +29,8 @@ class ProgressManager {
   // Returns true on success
   static bool save(Core& core, const char* cacheDir, ContentType type, const Progress& progress);
 
-  // Load progress from cache directory
-  // Returns loaded progress (or default values if no saved progress)
-  static Progress load(Core& core, const char* cacheDir, ContentType type);
+  // Use the first page for a missing file. Do not replace an unreadable file.
+  static bool load(Core& core, const char* cacheDir, ContentType type, Progress& progress);
 
   // Validate progress against content bounds
   // Returns validated (possibly clamped) progress

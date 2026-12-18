@@ -213,6 +213,10 @@ class FsFile : public Print {
   size_t size() const { return isOpen_ ? buffer_.size() : 0; }
 
   size_t position() const { return pos_; }
+  bool getError() const {
+    return (readLimitActive_ && totalRead_ >= readLimit_ && pos_ < buffer_.size()) ||
+           (failBufferReadAfterActive_ && gMockBufferReadCalls > failBufferReadAfter_);
+  }
 
   void setFailSeekAfter(size_t successfulCalls) { seeksRemaining_ = successfulCalls; }
 

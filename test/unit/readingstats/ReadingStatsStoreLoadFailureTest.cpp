@@ -49,6 +49,9 @@ int main() {
   SdMan.setReadLimit(bytes.size() + 64);
   SdMan.rename(statsFile.c_str(), "/.papyrix/reading-stats.bin.bak");
   SdMan.failNextExists("/.papyrix/reading-stats.bin.bak");
+  SdMan.setOpenFailCount(2);
+  SdMan.setOpenFileForReadFailCount(1);
+  runner.expectFalse(store.load() || store.save(), "an unreadable backup cannot start a new history");
   runner.expectTrue(store.load(), "retry after failures succeeds");
   runner.expectTrue(store.records() == seeded, "recovered load restores seeded records");
   runner.expectTrue(store.recordSession("/new.epub", 60, true, 50), "new session applies after recovery");

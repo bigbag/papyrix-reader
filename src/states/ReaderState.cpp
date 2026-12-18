@@ -911,7 +911,8 @@ void ReaderState::enter(Core& core) {
 
   // Load saved progress
   ContentType type = core.content.metadata().type;
-  auto progress = ProgressManager::load(core, core.content.cacheDir(), type);
+  ProgressManager::Progress progress;
+  progressLoaded_ = ProgressManager::load(core, core.content.cacheDir(), type, progress);
   progress = ProgressManager::validate(core, type, progress);
   currentSpineIndex_ = progress.spineIndex;
   currentSectionPage_ = progress.sectionPage;
@@ -919,6 +920,8 @@ void ReaderState::enter(Core& core) {
 
   bookmarkCount_ =
       BookmarkManager::load(core.storage, core.content.cacheDir(), bookmarks_, BookmarkManager::MAX_BOOKMARKS);
+  bookmarksLoaded_ = bookmarkCount_ >= 0;
+  if (!bookmarksLoaded_) bookmarkCount_ = 0;
 
   // If at start of book and showImages enabled, begin at cover
   // Skip for XTC — uses flat page indexing, no cover page concept in reader
@@ -960,7 +963,7 @@ void ReaderState::exit(Core& core) {
   invalidateGlobalPageMetrics();
 
   if (contentLoaded_) {
-    if (hasRenderedPage_) {
+    if (hasRenderedPage_ && progressLoaded_) {
       ProgressManager::Progress progress;
       progress.spineIndex = (lastRenderedSectionPage_ == -1) ? 0 : lastRenderedSpineIndex_;
       progress.sectionPage = (lastRenderedSectionPage_ == -1) ? 0 : lastRenderedSectionPage_;
@@ -3100,16 +3103,16 @@ void ReaderState::exitToUI(Core& core) {
   flushReadingSession();
 
   // Save progress at last rendered position
-  if (contentLoaded_ && hasRenderedPage_) {
+  if (contentLoaded_ && hasRenderedPage_ && progressLoaded_) {
     ProgressManager::Progress progress;
     progress.spineIndex = (lastRenderedSectionPage_ == -1) ? 0 : lastRenderedSpineIndex_;
     progress.sectionPage = (lastRenderedSectionPage_ == -1) ? 0 : lastRenderedSectionPage_;
     progress.flatPage = lastRenderedPage_;
     ProgressManager::save(core, core.content.cacheDir(), core.content.metadata().type, progress);
-    saveBookmarks(core);
     // Skip pageCache_.reset() and content.close() — ESP.restart() follows,
     // and if stopBackgroundCaching() timed out the task still uses them.
   }
+  if (contentLoaded_) saveBookmarks(core);
 
   // Show notification and restart
   showTransitionNotification(tr(RETURNING_TO_LIBRARY));
@@ -3372,6 +3375,7 @@ void ReaderState::renderBookmarkOverlay(Core& core) {
 }
 
 void ReaderState::addBookmark(Core& core) {
+  if (!bookmarksLoaded_) return;
   if (bookmarkCount_ >= BookmarkManager::MAX_BOOKMARKS) {
     LOG_DBG(TAG, "Max bookmarks reached");
     return;
@@ -3496,6 +3500,7 @@ void ReaderState::jumpToBookmark(Core& core, int index) {
 }
 
 void ReaderState::saveBookmarks(Core& core) {
+  if (!bookmarksLoaded_) return;
   BookmarkManager::save(core.storage, core.content.cacheDir(), core.content.metadata().type, bookmarks_,
                         bookmarkCount_);
 }

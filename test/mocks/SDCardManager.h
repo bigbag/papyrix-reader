@@ -119,6 +119,10 @@ class SDCardManager {
            directories_.find(path) != directories_.end();
   }
 
+  bool isMissing(const char* path) {
+    return !files_.count(path) && !writtenFiles_.count(path) && !directories_.count(path);
+  }
+
   bool exists(const std::string& path) { return exists(path.c_str()); }
   void failNextExists(const std::string& path) { existsFailPath_ = path; }
 

@@ -18,6 +18,7 @@ HARNESS = r'''
 #include <cstring>
 #include <unordered_map>
 #include <utility>
+#include <string>
 #define PAPYRIX_CAP_SDMMC 1
 #define LOG_INF(...)
 #define LOG_ERR(...)
@@ -36,6 +37,7 @@ class Disk : public FsBlockDeviceInterface {
   bool generated = false;
   size_t writes = 0;
   Sector_t blockedSector = ~Sector_t{0};
+  unsigned allowedReads = 0;
   Sector_t lastRead = 0;
   std::unordered_map<Sector_t, std::array<uint8_t, 512>> image;
   Disk() {
@@ -58,7 +60,10 @@ class Disk : public FsBlockDeviceInterface {
   Sector_t sectorCount() override { return generated ? 0x800000 : 16385; }
   bool readSector(Sector_t sector, uint8_t* dst) override {
     lastRead = sector;
-    if (sector == blockedSector) return false;
+    if (sector == blockedSector) {
+      if (!allowedReads) return false;
+      --allowedReads;
+    }
     if (sector >= sectorCount()) return false;
     std::memset(dst, 0, 512);
     if (generated) {
@@ -109,8 +114,10 @@ class SDCardManager {
   bool initialized = false;
   bool begin();
   void end();
+  bool isMissing(const char* path);
 };
 @MOUNT@
+@MISSING@
 struct Core {
   struct Storage {
     FsVolume& volume;
@@ -145,6 +152,7 @@ int main() {
     uint8_t settings[13] = {};
     size_t length = 0;
     assert(readSettingsFile(core, settingsPath, settings, sizeof(settings), length) == SettingsRead::Missing);
+    assert(manager.isMissing(settingsPath));
     assert(manager.sd.mkdir("/.papyrix/apps", true));
     FsFile record;
     const uint8_t savedSettings[13] = {'I', 'V', 'S', '1', 1, 0, 0, 0, 2, 3, 4, 5, 6};
@@ -165,6 +173,7 @@ int main() {
       sdmmc.blockedSector = blocked;
       const auto writesBeforeProbe = sdmmc.writes;
       assert(!manager.sd.exists(settingsPath));
+      assert(!manager.isMissing(settingsPath));
       assert(readSettingsFile(core, settingsPath, settings, sizeof(settings), length) == SettingsRead::IOError);
       assert(sdmmc.writes == writesBeforeProbe);
       sdmmc.blockedSector = ~Sector_t{0};
@@ -174,6 +183,30 @@ int main() {
       assert(length == sizeof(savedSettings) && !std::memcmp(settings, savedSettings, length));
     }
     assert(readSettingsFile(core, "/.papyrix/apps/missing", settings, sizeof(settings), length) == SettingsRead::Missing);
+    assert(manager.isMissing("/.papyrix/apps/missing"));
+    assert(!manager.isMissing(settingsPath));
+    if (!exfat) {
+      assert(manager.sd.mkdir("/long"));
+      for (int i = 0; i < 13; ++i) {
+        const std::string path = "/long/F" + std::to_string(i);
+        assert(record.open(&manager.sd, path.c_str(), O_CREAT | O_RDWR) && record.close());
+      }
+      const char* marker = "/long/reading-stats.bin.alt";
+      assert(record.open(&manager.sd, marker, O_CREAT | O_RDWR));
+      assert(record.dirIndex() == 17 && record.close());
+      FsFile directory;
+      assert(directory.open(&manager.sd, "/long", O_RDONLY));
+      uint8_t byte;
+      assert(directory.read(&byte, 1) == 1);
+      sdmmc.blockedSector = sdmmc.lastRead;
+      sdmmc.allowedReads = 1;
+      assert(directory.close());
+      manager.end();
+      assert(manager.begin());
+      assert(!manager.isMissing(marker));
+      assert(!sdmmc.allowedReads);
+      sdmmc.blockedSector = ~Sector_t{0};
+    }
     std::array<uint8_t, 6000> written{}, readback{};
     for (size_t i = 0; i < written.size(); ++i) written[i] = uint8_t(i * 37 + i / 512);
     FsFile file;
@@ -203,12 +236,13 @@ def main():
     source = (ROOT / "lib/SDCardManager/src/SDCardManager.cpp").read_text()
     start = source.index("bool SDCardManager::begin()")
     mount = source[start:source.index("bool SDCardManager::ready()", start)]
+    missing = source[source.index("bool SDCardManager::isMissing("):source.index("uint64_t SDCardManager::freeBytes(")]
     image = (ROOT / "src/apps/ImageViewerApp.cpp").read_text()
     settings_reader = image[image.index("enum class SettingsRead"):image.index("static uint32_t settingsChecksum")]
     with tempfile.TemporaryDirectory(prefix="papyrix-sdmmc-mount-") as directory:
         path = Path(directory)
         (path / "mount.cpp").write_text(
-            HARNESS.replace("@MOUNT@", mount).replace("@SETTINGS_READER@", settings_reader))
+            HARNESS.replace("@MOUNT@", mount).replace("@MISSING@", missing).replace("@SETTINGS_READER@", settings_reader))
         (path / "host.h").write_text(
             "#pragma once\nclass __FlashStringHelper;\ninline unsigned long millis() { return 0; }\n")
         command = [

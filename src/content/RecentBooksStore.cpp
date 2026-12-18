@@ -63,7 +63,7 @@ size_t RecentBooksStore::pruneMissing() {
 bool RecentBooksStore::load() {
   loaded_ = false;
   const hal::SavedFile recent(RECENT_FILE);
-  if (!recent.exists()) {
+  if (recent.missing()) {
     books_.clear();
     loaded_ = true;
     return true;
@@ -75,7 +75,7 @@ bool RecentBooksStore::load() {
     return false;
   }
 
-  const uint32_t len = file.size();
+  const size_t len = recent.size(file);
   uint8_t header[2];
   if (len < sizeof(header) || len > MAX_FILE_SIZE ||
       file.read(header, sizeof(header)) != static_cast<int>(sizeof(header)) || header[0] != FILE_VERSION ||
@@ -89,8 +89,7 @@ bool RecentBooksStore::load() {
   std::copy_n(header, sizeof(header), data.data());
   const size_t bodySize = len - sizeof(header);
   const int got = file.read(data.data() + sizeof(header), bodySize);
-  file.close();
-  if (got != static_cast<int>(bodySize)) {
+  if (!file.close() || got != static_cast<int>(bodySize)) {
     LOG_ERR(TAG, "Short read %d/%u", got, static_cast<unsigned>(bodySize));
     return false;
   }

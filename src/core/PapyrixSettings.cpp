@@ -58,14 +58,19 @@ Result<void> Settings::save(hal::Storage& storage) const {
 
 static Result<void> loadSettings(Settings& settings) {
   FsFile inputFile;
-  if (!hal::SavedFile(PAPYRIX_SETTINGS_FILE).openRead(inputFile)) return ErrVoid(Error::FileNotFound);
+  const hal::SavedFile saved(PAPYRIX_SETTINGS_FILE);
+  settings.saveBlocked = !saved.missing();
+  if (!saved.openRead(inputFile)) return ErrVoid(settings.saveBlocked ? Error::IOError : Error::FileNotFound);
 
   Settings decoded;
   const SettingsReadStatus status = readSettingsFile(inputFile, settings, decoded);
-  inputFile.close();
+  const bool readError = inputFile.getError() != 0;
+  if (!inputFile.close() || readError) return ErrVoid(Error::IOError);
+  settings.saveBlocked = false;
 
   if (status == SettingsReadStatus::Ok) {
     settings = decoded;
+    settings.saveBlocked = false;
     LOG_INF(TAG, "Settings loaded from file");
     return Ok();
   }
@@ -123,12 +128,13 @@ RenderConfig Settings::getRenderConfig(const Theme& theme, uint16_t viewportWidt
 
 // Legacy methods that use SdMan directly (for early init before Core)
 bool Settings::saveToFile() const {
+  if (saveBlocked) return false;
   SdMan.mkdir(PAPYRIX_DIR);
   SdMan.mkdir(PAPYRIX_CACHE_DIR);
   SdMan.mkdir(board::HardwareIdentity::instance().cacheDir());
 
   return hal::SavedFile(PAPYRIX_SETTINGS_FILE).save([this](FsFile& file) {
-    return writeSettingsFile(file, *this) && file.size() >= kMinSettingsBytes;
+    return writeSettingsFile(file, *this) && file.position() >= kMinSettingsBytes;
   });
 }
 

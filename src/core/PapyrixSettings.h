@@ -97,6 +97,7 @@ struct Settings {
   uint8_t holdChapterSwitch = 0;
 
   // Persistence (using hal::Storage wrapper)
+  bool saveBlocked = false;  // Runtime only. Do not replace settings after a read error.
   Result<void> load(hal::Storage& storage);
   Result<void> save(hal::Storage& storage) const;
 

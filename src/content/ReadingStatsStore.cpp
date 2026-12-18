@@ -277,7 +277,7 @@ bool ReadingStatsStore::load() {
 
   FsFile file;
   const hal::SavedFile stats(STATS_FILE);
-  if (!stats.exists()) {
+  if (stats.missing()) {
     records_.clear();
     loaded_ = true;
     return true;
@@ -287,7 +287,7 @@ bool ReadingStatsStore::load() {
     return false;
   }
 
-  const size_t len = file.size();
+  const size_t len = stats.size(file);
   if (len < 2 || len > MAX_FILE_SIZE) {
     LOG_ERR(TAG, "Bad stats file size %u", static_cast<unsigned>(len));
     file.close();
@@ -295,8 +295,7 @@ bool ReadingStatsStore::load() {
   }
   std::vector<ReadingStatsRecord> staged;
   const bool decoded = readRecords(file, len, staged);
-  file.close();
-  if (!decoded) {
+  if (!file.close() || !decoded) {
     LOG_ERR(TAG, "Corrupt or incomplete reading stats file");
     return false;
   }

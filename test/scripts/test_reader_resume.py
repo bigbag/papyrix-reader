@@ -215,6 +215,7 @@ struct ReaderState {
   XtcPageRenderer xtcRenderer_;
   char contentPath_[1024] = "/new.epub";
   bool needsRender_ = true, contentLoaded_ = true, hasRenderedPage_ = false, resumeRegistered_ = false;
+  bool progressLoaded_ = true;
   bool indexingInProgress_ = false, bookStatsMode_ = false, menuMode_ = false, bookmarkMode_ = false, tocMode_ = false;
   bool forceDoubleRefresh_ = false, hasCover_ = false, coverSucceeds = false;
   bool thumbnailDone_ = true, coverDone_ = true, canStop = true;
@@ -256,7 +257,8 @@ struct ReaderState {
   StateId sourceState_ = StateId::Home;
   void flushReadingSession() {}
   void invalidateGlobalPageMetrics() {}
-  void saveBookmarks(Core&) {}
+  unsigned bookmarkWrites = 0;
+  void saveBookmarks(Core&) { ++bookmarkWrites; }
   void renderCurrentPage(Core&);
   void endCacheWait(Core&);
   void renderCachedPage(Core&);
@@ -573,6 +575,15 @@ int main() {
   ProgressManager::writes = 0;
   empty.exit(core);
   check(ProgressManager::writes == 0, "exit without a page leaves saved progress unchanged");
+  reset();
+  ReaderState unread;
+  unread.progressLoaded_ = false;
+  unread.render(core);
+  check(unread.hasRenderedPage_, "a progress read failure does not block reading");
+  unread.exitToUI(core);
+  check(unread.bookmarkWrites == 1, "library exit retries bookmarks independently of progress");
+  unread.exit(core);
+  check(ProgressManager::writes == 0, "neither exit replaces unread progress");
   reset();
   ReaderState busy;
   busy.canStop = false;

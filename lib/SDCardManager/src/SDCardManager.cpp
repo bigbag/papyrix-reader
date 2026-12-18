@@ -264,6 +264,25 @@ bool SDCardManager::exists(const char* path) {
   return false;
 }
 
+bool SDCardManager::isMissing(const char* path) {
+  FsFile dir = sd.open("/");
+  while (*path == '/') ++path;
+  while (*path) {
+    const char* end = strchr(path, '/');
+    const std::string name(path, end ? static_cast<size_t>(end - path) : strlen(path));
+    if (!dir || !dir.isDirectory() || name.empty() || name.front() == ' ') return false;
+    FsFile next;
+    const bool opened = next.open(&dir, name.c_str(), O_RDONLY);
+    const bool error = dir.getError() != 0;
+    if (!dir.close() || error) return false;
+    if (!opened) return true;
+    if (!end) return false;
+    dir = std::move(next);
+    path = end + 1;
+  }
+  return false;
+}
+
 uint64_t SDCardManager::freeBytes() {
   if (!initialized) return 0;
   return papyrix::sd::freeBytesFromClusters(sd.freeClusterCount(), sd.sectorsPerCluster());

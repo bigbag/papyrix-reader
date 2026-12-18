@@ -76,6 +76,7 @@ class ReaderState : public State {
   int lastRenderedSectionPage_ = 0;
   uint32_t lastRenderedPage_ = 0;
   bool hasRenderedPage_ = false;
+  bool progressLoaded_ = false;
   bool initialImageRetryPending_ = true;
   bool resumeRegistered_ = false;
 
@@ -234,6 +235,7 @@ class ReaderState : public State {
   // Bookmark overlay mode
   Bookmark bookmarks_[BookmarkManager::MAX_BOOKMARKS];
   int bookmarkCount_ = 0;
+  bool bookmarksLoaded_ = false;
   bool bookmarkMode_ = false;
   ui::BookmarkListView bookmarkView_;
   void enterBookmarkMode(Core& core);

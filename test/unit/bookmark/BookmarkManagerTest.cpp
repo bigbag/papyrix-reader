@@ -141,6 +141,9 @@ static void test_bookmark_recovery() {
   assert(SdMan.rename("/cache/bookmarks.bin", "/cache/bookmarks.bin.bak"));
   SdMan.registerFile("/cache/bookmarks.bin", "");
   assert(page() == 23);
+  SdMan.setOpenFileForReadFailCount(1);
+  Bookmark unread{};
+  assert(BookmarkManager::load(storage, "/cache", &unread, 1) < 0);
   assert(save(0) && page() == -1);
 }
 
