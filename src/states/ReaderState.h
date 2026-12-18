@@ -150,7 +150,8 @@ class ReaderState : public State {
   ReadingSessionTracker readingSession_;
   void recordReadingActivityIfMoved(int oldSpine, int oldSection, uint32_t oldPage);
   void updateReadingProgress(const GlobalPageMetrics& metrics);
-  void flushReadingSession();
+  void refreshReadingProgress(Core& core);
+  void flushReadingSession(Core& core);
 
   // Cache management
   bool ensurePageCached(Core& core, uint32_t pageNum);

@@ -497,7 +497,7 @@ void ReaderState::updateGlobalPageMetrics(Core& core) {
   auto& metric = globalSectionPageMetrics_[static_cast<size_t>(currentSpineIndex_)];
   const auto cacheUpdate = page_metrics::applyCache(metric, pageCache_->pageCount(), pageCache_->isPartial());
 
-  if (cacheUpdate.becameExact) {
+  if (cacheUpdate.changed && metric.exact) {
     page_metrics::recalibrate(globalSectionPageMetrics_);
     // Persist updated metrics to skip directory scan on next book open
     std::string sectionsDir;
@@ -518,7 +518,8 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
 
   if (type == ContentType::Xtc) {
     metrics.currentPage = static_cast<int>(currentPage_) + 1;
-    metrics.totalPages = static_cast<int>(std::max<uint32_t>(core.content.pageCount(), metrics.currentPage));
+    metrics.totalPages = static_cast<int>(core.content.pageCount());
+    metrics.atEnd = metrics.currentPage == metrics.totalPages;
     return metrics;
   }
 
@@ -526,7 +527,9 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
     updateGlobalPageMetrics(core);
     if (globalSectionPageMetricsInitialized_ && !globalSectionPageMetrics_.empty()) {
       const int textStart = type == ContentType::Epub ? textStartIndex_ : 0;
-      return page_metrics::resolve(globalSectionPageMetrics_, currentSpineIndex_, currentSectionPage_, textStart);
+      metrics = page_metrics::resolve(globalSectionPageMetrics_, currentSpineIndex_, currentSectionPage_, textStart);
+      if (!pageCache_ || pageCache_->isPartial()) metrics.atEnd = false;
+      return metrics;
     }
   }
 
@@ -540,6 +543,18 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
     } else {
       metrics.totalPages = pageCache_->pageCount();
       metrics.totalIsExact = type != ContentType::Epub && type != ContentType::Fb2;
+      if (metrics.currentPage == metrics.totalPages) {
+        if (type == ContentType::Epub) {
+          const auto* provider = core.content.asEpub();
+          metrics.atEnd = provider && provider->getEpub() && currentSpineIndex_ >= textStartIndex_ &&
+                          currentSpineIndex_ + 1 == static_cast<int>(provider->getEpub()->getSpineItemsCount());
+        } else if (type == ContentType::Fb2) {
+          const auto* provider = core.content.asFb2();
+          metrics.atEnd = provider && currentSpineIndex_ + 1 == static_cast<int>(provider->getSectionCount());
+        } else {
+          metrics.atEnd = true;
+        }
+      }
     }
   } else {
     metrics.currentPage = currentSectionPage_ + 1;
@@ -956,7 +971,7 @@ void ReaderState::exit(Core& core) {
 
   // Stop background caching task first - BackgroundTask::stop() waits properly
   stopBackgroundCaching(true);
-  flushReadingSession();
+  flushReadingSession(core);
   indexingInProgress_ = false;
   indexingCache_.reset();
   indexingParser_.reset();
@@ -999,11 +1014,20 @@ void ReaderState::recordReadingActivityIfMoved(int oldSpine, int oldSection, uin
 
 void ReaderState::updateReadingProgress(const GlobalPageMetrics& metrics) {
   if (metrics.totalPages <= 0) return;
-  const int percent = std::clamp(metrics.currentPage * 100 / metrics.totalPages, 0, 100);
-  readingSession_.updateProgress(static_cast<uint8_t>(percent));
+  readingSession_.updateProgress(static_cast<uint8_t>(metrics.progressPercent()));
 }
 
-void ReaderState::flushReadingSession() {
+void ReaderState::refreshReadingProgress(Core& core) {
+  // Background pagination can finish after the last render.
+  if (!hasRenderedPage_ || !pageCache_ || pageCache_->isPartial() || currentSectionPage_ < 0 ||
+      currentSpineIndex_ != lastRenderedSpineIndex_ || currentSectionPage_ != lastRenderedSectionPage_ ||
+      static_cast<uint32_t>(currentSectionPage_) + 1 != pageCache_->pageCount())
+    return;
+  updateReadingProgress(resolveGlobalPageMetrics(core));
+}
+
+void ReaderState::flushReadingSession(Core& core) {
+  refreshReadingProgress(core);
   const auto result = readingSession_.end(millis());
   if (!result.active) return;
   if (READING_STATS.recordSession(result.path, result.seconds, result.hasProgress, result.progressPercent) &&
@@ -1238,6 +1262,7 @@ void ReaderState::navigateNext(Core& core) {
     return;
   }
 
+  refreshReadingProgress(core);
   ReaderNavigation::Position pos;
   pos.spineIndex = currentSpineIndex_;
   pos.sectionPage = currentSectionPage_;
@@ -1635,6 +1660,7 @@ void ReaderState::renderCachedPage(Core& core) {
       position.sectionPage = currentSectionPage_;
       const auto skip = ReaderNavigation::skipEmptySection(position, static_cast<int>(spineCount), preferBack);
 
+      updateGlobalPageMetrics(core);
       pageCache_.reset();
       parser_.reset();
       parserSpineIndex_ = -1;
@@ -1648,6 +1674,10 @@ void ReaderState::renderCachedPage(Core& core) {
           ensureSectionCacheLoaded();
           break;
         }
+        const auto last =
+            page_metrics::resolve(globalSectionPageMetrics_, lastRenderedSpineIndex_, lastRenderedSectionPage_,
+                                  type == ContentType::Epub ? textStartIndex_ : 0);
+        if (hasRenderedPage_ && last.atEnd) readingSession_.updateProgress(100);
         renderer_.drawCenteredText(core.settings.getReaderFontId(theme), 300, tr(END_OF_BOOK), theme.primaryTextBlack,
                                    BOLD);
         renderer_.displayBuffer();
@@ -2001,10 +2031,7 @@ void ReaderState::renderXtcPage(Core& core) {
 
   switch (result) {
     case XtcPageRenderer::RenderResult::Success: {
-      GlobalPageMetrics metrics;
-      metrics.currentPage = static_cast<int>(currentPage_) + 1;
-      metrics.totalPages = static_cast<int>(core.content.pageCount());
-      updateReadingProgress(metrics);
+      updateReadingProgress(resolveGlobalPageMetrics(core));
       onPageRendered(core);
       break;
     }
@@ -3100,7 +3127,7 @@ void ReaderState::exitToUI(Core& core) {
     ESP.restart();
     return;
   }
-  flushReadingSession();
+  flushReadingSession(core);
 
   // Save progress at last rendered position
   if (contentLoaded_ && hasRenderedPage_ && progressLoaded_) {
@@ -3272,6 +3299,7 @@ void ReaderState::handleBookStatsInput(Core& core, const Event& e) {
 }
 
 void ReaderState::populateBookStatsView(Core& core) {
+  refreshReadingProgress(core);
   const auto& meta = core.content.metadata();
   bookStatsView_.setBook(meta.title, meta.author);
 

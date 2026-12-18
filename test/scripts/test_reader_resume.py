@@ -30,6 +30,7 @@ HARNESS = r'''
 #include <cstring>
 #include <memory>
 #include <string>
+#include "content/GlobalPageMetrics.h"
 #include "core/ReaderButtonDispatcher.h"
 #include "states/State.h"
 #include "ui/TouchLayout.h"
@@ -141,8 +142,9 @@ struct Metadata { ContentType type = ContentType::Epub; const char* title = "Boo
 struct Provider {
   Provider* getEpub() { return this; }
   Provider* getFb2() { return this; }
-  unsigned getSpineItemsCount() const { return 1; }
-  unsigned getSectionCount() { return 1; }
+  unsigned sections = 1;
+  unsigned getSpineItemsCount() const { return sections; }
+  unsigned getSectionCount() { return sections; }
   int getParser() { return 0; }
 };
 struct Content {
@@ -246,8 +248,13 @@ struct ReaderState {
   Task cacheTask_;
   struct View { bool needsRender = false, showOpen = true; } bookStatsView_;
   ui::ReaderMenuView menuView_;
-  struct Session { void updateProgress(int) {} } readingSession_;
-  struct GlobalPageMetrics { int currentPage = 0, totalPages = 0; };
+  struct Session { int progress = -1; void updateProgress(int value) { progress = value; } } readingSession_;
+  struct GlobalPageMetrics {};
+  GlobalPageMetrics resolveGlobalPageMetrics(Core&) { return {}; }
+  std::vector<page_metrics::Section> globalSectionPageMetrics_;
+  void updateGlobalPageMetrics(Core&) {
+    page_metrics::applyCache(globalSectionPageMetrics_.at(currentSpineIndex_), pageCache_->pageCount(), pageCache_->isPartial());
+  }
   struct Viewport { int marginTop = 0, marginRight = 0, marginBottom = 0, marginLeft = 0; };
   Viewport getReaderViewport(bool) { return {}; }
   void render(Core&);
@@ -255,7 +262,7 @@ struct ReaderState {
   void exit(Core&);
   void exitToUI(Core&);
   StateId sourceState_ = StateId::Home;
-  void flushReadingSession() {}
+  void flushReadingSession(Core&) {}
   void invalidateGlobalPageMetrics() {}
   unsigned bookmarkWrites = 0;
   void saveBookmarks(Core&) { ++bookmarkWrites; }
@@ -325,7 +332,7 @@ struct ReaderState {
   void renderTocOverlay(Core&) {}
   void displayWithRefresh(Core&) { renderer_.displayBuffer(); }
   void displayGrayscaleBase(Core&) { renderer_.displayBuffer(); }
-  void updateReadingProgress(GlobalPageMetrics&) {}
+  void updateReadingProgress(const GlobalPageMetrics&) {}
 };
 @READER@
 void coldBoot() { core.settings = disk; cachedTransition = {}; transitionCached = false; }
@@ -429,6 +436,24 @@ int main() {
   reset();
   for (auto type : {ContentType::Epub, ContentType::Fb2}) {
     core.content.meta.type = type;
+    ReaderState failedFinal;
+    failedFinal.hasRenderedPage_ = true;
+    failedFinal.currentSpineIndex_ = 1;
+    failedFinal.render(core);
+    check(failedFinal.readingSession_.progress != 100, "the end screen alone cannot confirm a failed last page");
+    core.content.provider.sections = 2;
+    for (int lastPage : {0, 2}) {
+      ReaderState tail;
+      tail.hasRenderedPage_ = true;
+      tail.lastRenderedSectionPage_ = lastPage;
+      tail.globalSectionPageMetrics_ = {{3, true, 200}, {1, false, 30}};
+      tail.currentSpineIndex_ = 1;
+      tail.pageCache_->count = 0;
+      tail.render(core);
+      check((tail.readingSession_.progress == 100) == (lastPage == 2),
+            "an empty tail confirms the last readable page but not a chapter jump");
+    }
+    core.content.provider.sections = 1;
     for (int pages : {1, 17}) {
       ReaderState cached;
       cached.pageCache_.reset();
@@ -566,8 +591,10 @@ int main() {
   }
   reset();
   ReaderState empty;
+  empty.globalSectionPageMetrics_.resize(1);
   empty.pageCache_->count = 0;
   empty.render(core);
+  check(empty.readingSession_.progress != 100, "an empty book has no final page");
   check(strcmp(disk.lastBookPath, "/good.epub") == 0, "empty book does not register");
   ProgressManager::writes = 0;
   empty.exitToUI(core);
@@ -761,6 +788,7 @@ def main():
                             "-I", str(ROOT / "lib/EInkDisplay/include"),
                             str(source), str(ROOT / "src/core/ReaderButtonDispatcher.cpp"),
                             str(ROOT / "src/ui/TouchLayout.cpp"),
+                            str(ROOT / "src/content/GlobalPageMetrics.cpp"),
                             "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 

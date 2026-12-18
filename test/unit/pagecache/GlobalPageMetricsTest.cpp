@@ -172,6 +172,22 @@ int main() {
     auto gm = resolveMetrics(metrics, 2, 4);
     runner.expectEq(35, gm.currentPage, "resolve_last_page");  // 10 + 20 + 4 + 1
     runner.expectEq(35, gm.totalPages, "resolve_total_last");
+    runner.expectEq(100, gm.progressPercent(), "last page completes the book");
+  }
+  {
+    std::vector<SectionPageMetric> metrics = {{10, false, 5000}, {2, false, 500}, {0, true, 0}};
+    runner.expectEq(99, resolveMetrics(metrics, 1, 1).progressPercent(), "an estimated last page is not the end");
+    runner.expectEq(99, resolveMetrics(metrics, 1, 3).progressPercent(), "outgrowing an estimate is not the end");
+    metrics[1].exact = true;
+    runner.expectEq(100, resolveMetrics(metrics, 1, 1).progressPercent(),
+                    "earlier estimates and confirmed empty trailing sections do not hide the end");
+    metrics[2].exact = false;
+    runner.expectEq(99, resolveMetrics(metrics, 1, 1).progressPercent(), "an unknown section may contain pages");
+    metrics[2] = {1, true, 20};
+    runner.expectEq(92, resolveMetrics(metrics, 1, 1).progressPercent(), "a later section has content");
+    runner.expectEq(99, resolveMetrics(metrics, 0, 9, 1).progressPercent(), "front matter cannot finish the book");
+    runner.expectEq(99, resolveMetrics(metrics, 3, 0).progressPercent(), "clamping an invalid spine is not proof");
+    runner.expectEq(99, resolveMetrics(metrics, 2, 1).progressPercent(), "an invalid page cannot finish the book");
   }
 
   // Mixed exact/estimated: totalIsExact should be false

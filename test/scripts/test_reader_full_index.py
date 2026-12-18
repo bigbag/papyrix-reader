@@ -167,6 +167,11 @@ class ReaderState {
   void initializeGlobalPageMetrics(Core&);
   void updateGlobalPageMetrics(Core&);
   GlobalPageMetrics resolveGlobalPageMetrics(Core&);
+  bool hasRenderedPage_ = false;
+  int lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
+  struct Session { int progress = -1; void updateProgress(int value) { progress = value; } } readingSession_;
+  void updateReadingProgress(const GlobalPageMetrics&);
+  void refreshReadingProgress(Core&);
   void deleteMetricsIndex(Core&);
   void invalidateGlobalPageMetrics() {
     globalSectionPageMetrics_.clear();
@@ -234,6 +239,10 @@ int main() {
     const auto reopenedTotal = reopened.resolveGlobalPageMetrics(core);
     check(reopenedTotal.totalPages == 9 && reopenedTotal.totalIsExact && reopenedTotal.currentPage == 8,
           "the next open resolves the whole-book total from the persisted counts");
+    reopened.pageCache_ = std::make_unique<PageCache>(cachePath(core, 2));
+    check(reopened.pageCache_->load(config), "reload the last chapter");
+    reopened.currentSectionPage_ = 2;
+    check(reopened.resolveGlobalPageMetrics(core).progressPercent() == 100, "finished book reopens at 100%");
 
     SdMan.reset();
     const std::string completePath = cachePath(core, 1);
@@ -360,6 +369,17 @@ int main() {
       check(zeroTotal.totalPages == 6 && zeroTotal.totalIsExact && zeroTotal.currentPage == 4,
             "a complete zero-page section adds no pages to the book total");
     }
+    ReaderState tail;
+    tail.currentSpineIndex_ = 2;
+    tail.pageCache_ = std::make_unique<PageCache>(cachePath(core, 2));
+    check(tail.pageCache_->create(emptyParser, config, 0), "replace the last section with a complete empty cache");
+    tail.updateGlobalPageMetrics(core);
+    ReaderState afterTail;
+    afterTail.currentSpineIndex_ = 1;
+    afterTail.currentSectionPage_ = 2;
+    afterTail.pageCache_ = std::make_unique<PageCache>(cachePath(core, 1));
+    check(afterTail.pageCache_->load(config) && afterTail.resolveGlobalPageMetrics(core).progressPercent() == 100,
+          "reopening at the last readable page retains the confirmed empty tail");
 
     SdMan.reset();
     Parser deferredParser;
@@ -410,6 +430,9 @@ int main() {
     const auto chapterFallback = lowHeapLive.resolveGlobalPageMetrics(core);
     check(chapterFallback.currentPage == 2 && chapterFallback.totalPages == 3 && !chapterFallback.totalIsExact,
           "a complete chapter is not an exact book total when metrics allocation is deferred");
+    lowHeapLive.currentSectionPage_ = 2;
+    check(lowHeapLive.resolveGlobalPageMetrics(core).progressPercent() == 99,
+          "a chapter fallback cannot imply completion");
     testResetLargestFreeBlock();
     const auto recoveredTotal = lowHeapReopen.resolveGlobalPageMetrics(core);
     check(recoveredTotal.totalPages == 3 && !recoveredTotal.totalIsExact,
@@ -465,6 +488,19 @@ int main() {
     testResetLargestFreeBlock();
     check(total.currentPage == 2 && total.totalPages == 3 && total.totalIsExact,
           "a complete single-section document keeps its exact total under memory pressure");
+    document.hasRenderedPage_ = true;
+    document.currentSectionPage_ = 2;
+    document.lastRenderedSectionPage_ = 1;
+    document.refreshReadingProgress(core);
+    check(document.readingSession_.progress != 100, "an unrendered page cannot complete the book");
+    document.lastRenderedSectionPage_ = 2;
+    document.refreshReadingProgress(core);
+    check(document.readingSession_.progress == 100, "finished background pagination confirms the displayed page");
+    core.content.data.type = ContentType::Xtc;
+    document.currentPage_ = 1;
+    check(document.resolveGlobalPageMetrics(core).progressPercent() == 66, "XTC penultimate page");
+    document.currentPage_ = 2;
+    check(document.resolveGlobalPageMetrics(core).progressPercent() == 100, "XTC last page");
   }
   std::puts("PASS: full indexing avoids missing-cache waits and preserves cache recovery");
 }
@@ -485,6 +521,7 @@ def main():
         "static bool anchorMapValid(", "void ReaderState::saveAnchorMap(", "void ReaderState::startFullBookIndexing(",
         "void ReaderState::processIndexingChunk(", "bool ReaderState::saveMetricsIndex(", "void ReaderState::deleteMetricsIndex(",
         "bool ReaderState::loadMetricsIndex(", "void ReaderState::initializeGlobalPageMetrics(",
+        "void ReaderState::updateReadingProgress(", "void ReaderState::refreshReadingProgress(",
         "void ReaderState::updateGlobalPageMetrics(", "ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics("))
     harness = HARNESS.replace("@CONSTANTS@", constants).replace("@PATHS@", paths).replace("@FUNCTIONS@", functions)
     harness = harness.replace("@METRICS_READER@", block(reader, "bool readMetricsIndexFile("))

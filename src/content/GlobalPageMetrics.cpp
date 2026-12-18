@@ -6,6 +6,12 @@
 
 namespace papyrix::page_metrics {
 
+int Display::progressPercent() const {
+  if (totalPages <= 0) return 0;
+  if (atEnd) return 100;
+  return static_cast<int>(std::clamp<int64_t>(int64_t{currentPage} * 100 / totalPages, 0, 99));
+}
+
 uint32_t estimatePagesForBytes(size_t bytes, size_t bytesPerPage) {
   const size_t safeBytesPerPage = std::max<size_t>(1, bytesPerPage);
   const size_t quotient = bytes / safeBytesPerPage;
@@ -76,8 +82,13 @@ Display resolve(const std::vector<Section>& metrics, int currentSpineIndex, int 
   for (int i = 0; i < textStartIndex && i < static_cast<int>(metrics.size()); ++i) {
     frontMatterPages += metrics[static_cast<size_t>(i)].pages;
   }
-  for (int i = clampedSpine; i < static_cast<int>(metrics.size()); ++i) {
-    totalIsExact = totalIsExact && metrics[static_cast<size_t>(i)].exact;
+  const auto& current = metrics[static_cast<size_t>(clampedSpine)];
+  result.atEnd = currentSpineIndex == clampedSpine && currentSpineIndex >= textStartIndex && current.exact &&
+                 currentSectionPage >= 0 && static_cast<uint32_t>(currentSectionPage) + 1 == current.pages;
+  totalIsExact = totalIsExact && current.exact;
+  for (size_t i = static_cast<size_t>(clampedSpine) + 1; i < metrics.size(); ++i) {
+    totalIsExact = totalIsExact && metrics[i].exact;
+    result.atEnd = result.atEnd && metrics[i].exact && metrics[i].pages == 0;
   }
 
   const int adjustedBefore = std::max(static_cast<int>(pagesBefore) - static_cast<int>(frontMatterPages), 0);

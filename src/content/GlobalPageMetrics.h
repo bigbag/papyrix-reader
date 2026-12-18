@@ -18,6 +18,9 @@ struct Display {
   int currentPage = 1;
   int totalPages = 0;
   bool totalIsExact = true;
+  bool atEnd = false;
+
+  int progressPercent() const;
 };
 
 struct Update {
