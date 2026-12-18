@@ -190,6 +190,27 @@ int main() {
   runner.expectEq(static_cast<int>(X3DisplayVerdict::Inconclusive), static_cast<int>(classifyX3Display(report)),
                   "busy uniform response is inconclusive");
 
+  for (uint8_t id : {0x40, 0x41, 0x42}) {
+    const auto expected = id == 0x40 ? X4ProPanelVariant::Uc8179 : X4ProPanelVariant::Uc8279;
+    const uint8_t ver[] = {0, 0, id, 0xFF, 0xFF};
+    FakeTransport boe;
+    boe.samples[0] = sample(ver, 0);
+    boe.samples[1] = sample(ver, 0xFF);
+    boe.sampleCount = 2;
+    report = runX3DisplayProbe(boe);
+    runner.expectTrue(boe.resetCount == 2 && boe.resetDurations[1] == 50 && boe.releaseCount == 1,
+                      "BOE verification uses the long reset and releases the pins");
+    runner.expectTrue(classifyX4ProPanel(report) == expected, "matching BOE versions do not require FLG");
+    runner.expectTrue(classifyX3Display(report) == X3DisplayVerdict::Inconclusive, "X3 ignores BOE signatures");
+    report.pass2.ver[4] ^= 1;
+    runner.expectTrue(classifyX4ProPanel(report) == X4ProPanelVariant::Ssd1677, "all five bytes must match");
+    report.pass1.ver[1] = 0xFF;
+    report.pass1.flg = 0x13;
+    report.pass2 = report.pass1;
+    report.verdict = classifyX3Display(report);
+    runner.expectTrue(classifyX4ProPanel(report) == X4ProPanelVariant::Ssd1677, "BOE requires the stock prefix");
+  }
+
   FakeTransport transport;
   report = runX3DisplayProbe(transport);
   runner.expectEq(3, static_cast<int>(transport.resetCount), "silent probe uses three reset passes");

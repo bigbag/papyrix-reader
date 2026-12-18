@@ -345,7 +345,9 @@ Display::Display()
 bool Display::supportsGrayscale() const {
   const auto& identity = papyrix::board::HardwareIdentity::instance();
   if (!initialized_ || !identity.panelResolved() || identity.panel() != displayController_) return false;
-#if PAPYRIX_TARGET_X4CLASSIC
+#if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_X4CLASSIC
+  if (displayController_ == papyrix::eink::DisplayController::UC8179_X4PRO)
+    return papyrix::eink::uc8179X4ProDriver().supportsGrayscale();
   if (displayController_ == papyrix::eink::DisplayController::UC8279_X4PRO)
     return papyrix::eink::uc8279X4ProDriver().supportsGrayscale();
 #endif
@@ -484,7 +486,7 @@ Display::InitResult Display::begin() {
 #if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_X4CLASSIC
   if (displayController_ == papyrix::eink::DisplayController::UC8179_X4PRO) {
     papyrix::eink::Uc8279SpiBus bus(_cs, _dc, _rst, _busy, spiSettings);
-    if (!papyrix::eink::uc8179X4ProDriver().begin(bus)) {
+    if (!papyrix::eink::uc8179X4ProDriver().begin(bus, identity.panelVariant())) {
       LOG_ERR(TAG, "Cannot allocate UC8179 grayscale state");
       return InitResult::OutOfMemory;
     }

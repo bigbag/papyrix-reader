@@ -363,7 +363,7 @@ void selectPanel(HardwareIdentity& identity) {
   const uint8_t screenType = opened ? factory.getUChar("screenType", 0) : 0;
   if (opened) factory.end();
   auto decision = resolveClassicPanel(opened, screenType, false, 0);
-  if (!decision.resolved || decision.controller == eink::DisplayController::UC8279_X4PRO) {
+  if (!decision.resolved || decision.controller != eink::DisplayController::SSD1677) {
     const auto& display = identity.profile().display;
     const eink::X3DisplayProbePins pins{display.sclk, display.mosi, display.cs, display.dc, display.rst, display.busy};
     const auto probe = eink::probeX4ClassicDisplayController(pins);
@@ -418,10 +418,7 @@ bool restoreClockPanel(HardwareIdentity& identity, eink::DisplayController panel
       break;
     case BoardId::X4Pro: {
 #if PAPYRIX_TARGET_X4PRO
-      eink::X3DisplayProbeReport report{};
-      report.verdict = eink::X3DisplayVerdict::UC8279Confirmed;
-      report.pass2.ver[2] = variant;
-      const auto classified = eink::classifyX4ProPanel(report);
+      const auto classified = eink::x4ProPanelForId(variant);
       supported = (panel == DisplayController::SSD1677 && variant == 0) ||
                   (panel == DisplayController::UC8179_X4PRO && classified == eink::X4ProPanelVariant::Uc8179) ||
                   (panel == DisplayController::UC8279_X4PRO && classified == eink::X4ProPanelVariant::Uc8279);

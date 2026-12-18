@@ -141,7 +141,7 @@ int main() {
   Uc8179X4ProDriver driver;
   RecordingBus bus;
 
-  runner.expectTrue(driver.begin(bus), "begin initializes the source-backed UC8179 path");
+  runner.expectTrue(driver.begin(bus, 0x01), "begin initializes the source-backed UC8179 path");
   runner.expectEq(50, static_cast<int>(bus.resetSettleMs), "uses the source-backed reset settle");
   runner.expectTrue(bus.hasCommandData(0x00, {0x3F, 0x0A}), "writes the OEM panel setting");
   runner.expectTrue(bus.hasCommandData(0x61, {0x03, 0x20, 0x02, 0x58}), "addresses the 800 by 600 OTP geometry");
@@ -280,7 +280,7 @@ int main() {
 
   Uc8179X4ProDriver failedDriver;
   RecordingBus failedBus;
-  runner.expectTrue(failedDriver.begin(failedBus), "failure-path driver initializes");
+  runner.expectTrue(failedDriver.begin(failedBus, 0x01), "failure-path driver initializes");
   failedBus.clear();
   failedBus.failedWait = "8179_PON";
   runner.expectFalse(failedDriver.display(failedBus, frame.data(), Uc8179RefreshMode::Fast, false),
@@ -289,7 +289,7 @@ int main() {
 
   Uc8179X4ProDriver powerOffDriver;
   RecordingBus powerOffBus;
-  runner.expectTrue(powerOffDriver.begin(powerOffBus), "power-off failure driver initializes");
+  runner.expectTrue(powerOffDriver.begin(powerOffBus, 0x01), "power-off failure driver initializes");
   powerOffBus.clear();
   powerOffBus.failedWait = "8179_POF";
   runner.expectFalse(powerOffDriver.display(powerOffBus, frame.data(), Uc8179RefreshMode::Full, true),
@@ -312,7 +312,7 @@ int main() {
 
   Uc8179X4ProDriver mixedDriver;
   RecordingBus mixedBus;
-  runner.expectTrue(mixedDriver.begin(mixedBus), "mixed-plane driver initializes");
+  runner.expectTrue(mixedDriver.begin(mixedBus, 0x01), "mixed-plane driver initializes");
   runner.expectTrue(mixedDriver.display(mixedBus, mixedBase.data(), Uc8179RefreshMode::Full, false),
                     "mixed base refresh completes");
   mixedBus.clear();
@@ -357,7 +357,7 @@ int main() {
 
   Uc8179X4ProDriver unalignedDriver;
   RecordingBus unalignedBus;
-  runner.expectTrue(unalignedDriver.begin(unalignedBus), "unaligned-plane driver initializes");
+  runner.expectTrue(unalignedDriver.begin(unalignedBus, 0x01), "unaligned-plane driver initializes");
   runner.expectTrue(unalignedDriver.display(unalignedBus, mixedBase.data(), Uc8179RefreshMode::Full, false),
                     "unaligned base refresh completes");
   unalignedBus.clear();
@@ -384,6 +384,13 @@ int main() {
   auto unalignedGrayDtm2 = recordsFor(unalignedBus, 0x13);
   runner.expectTrue(unalignedGrayDtm2.size() == 1 && unalignedGrayDtm2[0]->data == streamedFromBase(expectedBase),
                     "unaligned path leaves the same merged base as the aligned path");
+
+  for (uint8_t variant : {0, 0x40}) {
+    runner.expectTrue(driver.begin(bus, variant) && driver.display(bus, frame.data(), Uc8179RefreshMode::Full, false),
+                      "unknown and BOE versions can refresh monochrome");
+    runner.expectFalse(driver.copyGrayscaleLsb(bus, frame.data()) || driver.displayGray(bus, false),
+                       "reinitialization cannot reuse a QY grayscale buffer");
+  }
 
   return runner.allPassed() ? 0 : 1;
 }

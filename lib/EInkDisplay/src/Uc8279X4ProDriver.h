@@ -27,7 +27,7 @@ class Uc8279X4ProDriver {
 
   bool begin(Uc8279Bus& bus, uint8_t lutVersion, bool programPll);
   bool supportsGrayscale() const {
-    return programPll_ || lutVersion_ == 0x02 || lutVersion_ == 0x03 || lutVersion_ == 0x68 || lutVersion_ == 0x69;
+    return lutVersion_ == 0x02 || lutVersion_ == 0x03 || lutVersion_ == 0x68 || lutVersion_ == 0x69;
   }
   bool display(Uc8279Bus& bus, const uint8_t* frame, Uc8279X4RefreshMode mode, bool turnOff);
   void requestResync();

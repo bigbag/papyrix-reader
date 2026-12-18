@@ -23,7 +23,8 @@ class Uc8179X4ProDriver {
   Uc8179X4ProDriver(const Uc8179X4ProDriver&) = delete;
   Uc8179X4ProDriver& operator=(const Uc8179X4ProDriver&) = delete;
 
-  bool begin(Uc8279Bus& bus);
+  bool begin(Uc8279Bus& bus, uint8_t lutVersion);
+  bool supportsGrayscale() const { return grayBase_ != nullptr; }
   bool display(Uc8279Bus& bus, const uint8_t* frame, Uc8179RefreshMode mode, bool turnOff);
   void requestResync();
   bool copyGrayscaleLsb(Uc8279Bus& bus, const uint8_t* plane);

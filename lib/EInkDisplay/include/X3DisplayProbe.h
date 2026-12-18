@@ -49,6 +49,7 @@ class X3DisplayProbeTransport {
 };
 
 X3DisplayVerdict classifyX3Display(const X3DisplayProbeReport& report);
+X4ProPanelVariant x4ProPanelForId(uint8_t id);
 X4ProPanelVariant classifyX4ProPanel(const X3DisplayProbeReport& report);
 X3DisplayProbeReport runX3DisplayProbe(X3DisplayProbeTransport& transport);
 X3StockProbeResult probeX3DisplayController(const X3DisplayProbePins& pins);

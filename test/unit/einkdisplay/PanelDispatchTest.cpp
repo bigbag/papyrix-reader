@@ -47,7 +47,8 @@ int main() {
 #endif
   for (const auto panel : panels) {
     activeHigh = panel == DisplayController::SSD1677;
-    identity.setPanel(panel, papyrix::board::PanelSelectionSource::Probe, 0x68);
+    identity.setPanel(panel, papyrix::board::PanelSelectionSource::Probe,
+                      panel == DisplayController::UC8179_X4PRO ? 0x01 : 0x68);
     if (display.getFrameBuffer() == nullptr) runner.expectFalse(display.supportsGrayscale(), "uninitialized panel advertises no gray support");
     SPI.reset();
     runner.expectTrue(display.begin() == Display::InitResult::Ok, "facade initializes the selected X4 Pro panel");
@@ -117,6 +118,17 @@ int main() {
                       "the recovered display can refresh on the shared bus");
 #endif
   }
+#if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_X4CLASSIC
+  for (uint8_t id : {0, 0x40, 0x41, 0x42}) {
+    identity.setPanel(id <= 0x40 ? DisplayController::UC8179_X4PRO : DisplayController::UC8279_X4PRO,
+                      papyrix::board::PanelSelectionSource::Probe, id);
+    runner.expectTrue(display.begin() == Display::InitResult::Ok && !display.supportsGrayscale(),
+                      "unverified variants use monochrome only");
+    SPI.reset();
+    display.displayBuffer(Display::FULL_REFRESH, false);
+    runner.expectTrue(sent(0x12), "monochrome refresh sends DRF");
+  }
+#endif
   testSetDigitalReadHook(nullptr);
   testManualMillisEnabled = false;
   heap_caps_free(display.getFrameBuffer());

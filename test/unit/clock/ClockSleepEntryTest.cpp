@@ -149,6 +149,15 @@ bool checkBoard(papyrix::board::BoardId boardId) {
   runner.expectFalse(identity.panelResolved(), "rejected panel leaves display disabled");
   runner.expectFalse(board::restoreClockPanel(identity, eink::DisplayController::SSD1677, 255),
                      "unknown variant cannot restore a panel");
+  if (profile.id == board::BoardId::X4Pro || profile.id == board::BoardId::X4Classic) {
+    for (uint8_t id : {0x40, 0x41, 0x42}) {
+      const auto correct = id == 0x40 ? eink::DisplayController::UC8179_X4PRO : eink::DisplayController::UC8279_X4PRO;
+      const auto other = id == 0x40 ? eink::DisplayController::UC8279_X4PRO : eink::DisplayController::UC8179_X4PRO;
+      runner.expectFalse(board::restoreClockPanel(identity, other, id), "reject BOE controller mismatch");
+      runner.expectTrue(board::restoreClockPanel(identity, correct, id) && identity.panelVariant() == id,
+                        "Clock retains the BOE panel variant");
+    }
+  }
   const auto panel = profile.id == board::BoardId::X3 ? eink::DisplayController::UC8253
                     : profile.id == board::BoardId::X4Pro ? eink::DisplayController::UC8179_X4PRO
                                                          : eink::DisplayController::SSD1677;

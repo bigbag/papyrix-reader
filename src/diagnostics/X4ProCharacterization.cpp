@@ -99,7 +99,8 @@ void probePanel() {
   Serial.println();
 
   const char* result = "inconclusive";
-  if (report.verdict == eink::X3DisplayVerdict::UC8279Confirmed) {
+  if (eink::classifyX4ProPanel(report) != eink::X4ProPanelVariant::Ssd1677 ||
+      report.verdict == eink::X3DisplayVerdict::UC8279Confirmed) {
     result = "uc81xx-response";
   } else if (report.verdict == eink::X3DisplayVerdict::UC8253StableDefault) {
     result = "no-uc81xx-response";
@@ -161,14 +162,14 @@ void refreshWhitePanel() {
   bool sleeping = false;
   if (variant == eink::X4ProPanelVariant::Uc8179) {
     auto& driver = eink::uc8179X4ProDriver();
-    initialized = driver.begin(bus);
+    initialized = driver.begin(bus, report.pass2.ver[2]);
     if (initialized) {
       refreshed = driver.display(bus, frame, eink::Uc8179RefreshMode::Full, true);
       sleeping = driver.deepSleep(bus);
     }
   } else {
     auto& driver = eink::uc8279X4ProDriver();
-    initialized = driver.begin(bus, report.pass2.ver[2]);
+    initialized = driver.begin(bus, report.pass2.ver[2], true);
     if (initialized) {
       refreshed = driver.display(bus, frame, eink::Uc8279X4RefreshMode::Full, true);
       sleeping = driver.deepSleep(bus);

@@ -100,8 +100,12 @@ void Uc8179X4ProDriver::initController(Uc8279Bus& bus) {
   bus.commandData(CMD_POWER_SAVE, powerSave, sizeof(powerSave));
 }
 
-bool Uc8179X4ProDriver::begin(Uc8279Bus& bus) {
-  if (!allocateGrayBase()) return false;
+bool Uc8179X4ProDriver::begin(Uc8279Bus& bus, uint8_t lutVersion) {
+  if (lutVersion == 0x01) {
+    if (!allocateGrayBase()) return false;
+  } else {
+    releaseGrayBase();
+  }
   bus.reset(50);
   initController(bus);
   grayBaseValid_ = false;
@@ -224,9 +228,9 @@ bool Uc8179X4ProDriver::transitionGrayscaleBase(Uc8279Bus& bus, const uint8_t* f
 }
 
 bool Uc8179X4ProDriver::display(Uc8279Bus& bus, const uint8_t* frame, Uc8179RefreshMode mode, bool turnOff) {
-  if (frame == nullptr || grayBase_ == nullptr) return false;
-  memcpy(grayBase_, frame, BUFFER_SIZE);
-  grayBaseValid_ = true;
+  if (frame == nullptr) return false;
+  if (grayBase_ != nullptr) memcpy(grayBase_, frame, BUFFER_SIZE);
+  grayBaseValid_ = grayBase_ != nullptr;
   absoluteGrayPlanes_ = false;
   lsbValid_ = false;
   msbValid_ = false;
