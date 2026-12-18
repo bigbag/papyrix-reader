@@ -6,12 +6,17 @@
 
 #include "Fb2.h"
 
+#include <Bitmap.h>
+#include <BookCacheFiles.h>
 #include <CoverHelpers.h>
 #include <EncodingDetector.h>
 #include <ExpatEncodingHandler.h>
+#include <FileFingerprint.h>
 #include <FsHelpers.h>
 #include <ImageConverter.h>
 #include <Logging.h>
+#include <RenderConfig.h>
+#include <blocks/ImageBlock.h>
 
 #include "Base64Decoder.h"
 
@@ -26,7 +31,13 @@ constexpr uint8_t kMetaCacheVersion = 6;
 constexpr char kMetaCacheFile[] = "/meta.bin";
 constexpr char kSectionFilePrefix[] = "/section_";
 constexpr char kSectionFileSuffix[] = ".fb2";
-constexpr char kSectionCacheMarker[] = "/.section_cache_v2";
+constexpr char kImageIndex[] = "/images.idx";
+
+bool readImageIndexHeader(FsFile& file, uint32_t& fingerprint) {
+  uint32_t size;
+  return file && serialization::readPodChecked(file, fingerprint) && serialization::readPodChecked(file, size) &&
+         size == file.size();
+}
 }  // namespace
 
 std::string Fb2::metaCachePath() const { return cachePath + kMetaCacheFile; }
@@ -68,15 +79,29 @@ bool Fb2::load() {
     return false;
   }
 
-  // Try loading from metadata cache first
-  if (loadMetaCache() && !sectionOffsets_.empty()) {
-    loaded = true;
-    LOG_INF(TAG, "Loaded from cache: %s (title: '%s', author: '%s')", filepath.c_str(), title.c_str(), author.c_str());
-    if (!generateSectionFiles()) {
-      LOG_ERR(TAG, "Failed to generate section files (cache path)");
+  // Invalidate page counts and text-only pages from the old FB2 layout.
+  const uint32_t fingerprint = papyrix::fileFingerprint(filepath.c_str());
+  sourceFingerprint_ = papyrix::fingerprintOrSession(fingerprint ? fingerprint ^ 0x46423202u : 0);
+  const auto indexPath = cachePath + kImageIndex;
+  FsFile index = SdMan.open(indexPath.c_str());
+  uint32_t saved = 0;
+  const bool matches = readImageIndexHeader(index, saved) && saved == sourceFingerprint_;
+  index.close();
+  const bool reuse = matches && loadMetaCache() && !sectionOffsets_.empty();
+  if (reuse) {
+    size_t i = 0;
+    while (i < sectionOffsets_.size() && SdMan.exists(sectionFilePath(static_cast<int>(i)).c_str())) ++i;
+    if (i == sectionOffsets_.size()) {
+      loaded = true;
+      return true;
     }
-    return true;
   }
+
+  const auto images = cachePath + "/images";
+  if (!papyrix::removeCacheFile(indexPath)) return false;
+  if (saved && saved != sourceFingerprint_ && !SdMan.isMissing(images.c_str()) && !SdMan.removeDir(images.c_str()))
+    return false;
+  setupCacheDir();
 
   FsFile file;
   if (!SdMan.openFileForRead("FB2", filepath, file)) {
@@ -87,8 +112,10 @@ bool Fb2::load() {
   fileSize = file.size();
   file.close();
 
-  // Clear author before re-parsing — unlike title/language (cleared by their start
-  // tags), author uses += accumulation and would duplicate if already set from cache
+  // Rescan missing sections. Cached offsets are not safe copy boundaries.
+  sectionCounter_ = 0;
+  bodyCount_ = 0;
+  coverBinaryOffset_ = -1;
   author.clear();
 
   // Stream-parse in chunks (file may exceed available RAM)
@@ -97,16 +124,23 @@ bool Fb2::load() {
     return false;
   }
 
-  if (!scanSectionOffsets()) {
+  const auto pending = indexPath + ".tmp";
+  bool indexed = false;
+  if (!scanSectionOffsets(indexed)) {
+    SdMan.remove(pending.c_str());
     LOG_ERR(TAG, "Failed to scan section offsets");
+    return false;
   }
 
   filterNestedSections();
 
-  saveMetaCache();
-
-  if (!generateSectionFiles()) {
-    LOG_ERR(TAG, "Failed to generate section files");
+  if (!generateSectionFiles(reuse)) {
+    SdMan.remove(pending.c_str());
+    return false;
+  }
+  if (!saveMetaCache() || !indexed || !SdMan.commitFile(pending.c_str(), indexPath.c_str())) {
+    SdMan.remove(pending.c_str());
+    LOG_ERR(TAG, "Failed to cache image offsets");
   }
 
   // Free TOC strings, rebuild as compact LUT from cache
@@ -387,15 +421,18 @@ bool Fb2::parseXmlStream() {
   // force Expat to UTF-8 even when the declaration says CP1251/KOI8-R
   // (mis-declared files). Genuine single-byte encodings fall through to the
   // expatUnknownEncodingHandler path below.
-  const size_t peekBytes = file.read(buffer, kChunkSize);
-  const char* explicitEncoding = nullptr;
-  size_t bomSkip = 0;
-  if (peekBytes > 0 && detectEncoding(buffer, peekBytes, bomSkip) == Encoding::Utf8) {
-    explicitEncoding = "UTF-8";
+  const int peekBytes = file.read(buffer, kChunkSize);
+  if (peekBytes <= 0) {
+    file.close();
+    return false;
   }
-  file.seek(bomSkip);
+  explicitEncoding_ = detectEncoding(buffer, peekBytes, bomSkip_) == Encoding::Utf8 ? "UTF-8" : nullptr;
+  if (!file.seek(bomSkip_)) {
+    file.close();
+    return false;
+  }
 
-  xmlParser_ = XML_ParserCreate(explicitEncoding);
+  xmlParser_ = XML_ParserCreate(explicitEncoding_);
   if (!xmlParser_) {
     LOG_ERR(TAG, "Failed to create XML parser");
     file.close();
@@ -410,8 +447,11 @@ bool Fb2::parseXmlStream() {
   bool success = true;
 
   while (file.available() > 0) {
-    const size_t bytesRead = file.read(buffer, kChunkSize);
-    if (bytesRead == 0) break;
+    const int bytesRead = file.read(buffer, kChunkSize);
+    if (bytesRead <= 0) {
+      success = false;
+      break;
+    }
 
     const int done = (file.available() == 0) ? 1 : 0;
     if (XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done) ==
@@ -428,6 +468,7 @@ bool Fb2::parseXmlStream() {
   file.close();
 
   if (success) {
+    if (coverBinaryOffset_ >= 0) coverBinaryOffset_ += static_cast<int64_t>(bomSkip_);
     postProcessMetadata();
   }
 
@@ -436,7 +477,7 @@ bool Fb2::parseXmlStream() {
   return success;
 }
 
-bool Fb2::scanSectionOffsets() {
+bool Fb2::scanSectionOffsets(bool& indexed) {
   LOG_INF(TAG, "Scanning section offsets");
 
   FsFile file;
@@ -444,19 +485,18 @@ bool Fb2::scanSectionOffsets() {
     return false;
   }
 
-  constexpr size_t kChunkSize = 4096;
+  constexpr size_t kChunkSize = 1024;
   uint8_t buffer[kChunkSize];
-
-  const size_t peekBytes = file.read(buffer, kChunkSize);
-  const char* explicitEncoding = nullptr;
-  size_t bomSkip = 0;
-  if (peekBytes > 0 && detectEncoding(buffer, peekBytes, bomSkip) == Encoding::Utf8) {
-    explicitEncoding = "UTF-8";
+  if (!file.seek(bomSkip_)) {
+    file.close();
+    return false;
   }
-  file.seek(bomSkip);
 
   struct SectionScanCtx {
     std::vector<SectionOffset>* offsets;
+    FsFile index;
+    bool indexOk = false;
+    size_t bomSkip = 0;
     int depth = 0;
     int skipUntilDepth = INT_MAX;
     bool inBody = false;
@@ -469,16 +509,19 @@ bool Fb2::scanSectionOffsets() {
   ctx.offsets = &sectionOffsets_;
   sectionOffsets_.clear();
 
-  XML_Parser parser = XML_ParserCreate(explicitEncoding);
+  XML_Parser parser = XML_ParserCreate(explicitEncoding_);
   if (!parser) {
     LOG_ERR(TAG, "Failed to create section scanner parser");
     file.close();
     return false;
   }
   ctx.parser = parser;
+  ctx.bomSkip = bomSkip_;
+  ctx.indexOk = SdMan.openFileForWrite(TAG, cachePath + kImageIndex + ".tmp", ctx.index) &&
+                serialization::writePodChecked(ctx.index, sourceFingerprint_) &&
+                serialization::writePodChecked(ctx.index, uint32_t{0});
 
   auto scanStart = [](void* userData, const XML_Char* name, const XML_Char** atts) {
-    (void)atts;
     auto* c = static_cast<SectionScanCtx*>(userData);
     c->depth++;
     if (c->depth >= 100) return;
@@ -491,6 +534,19 @@ bool Fb2::scanSectionOffsets() {
       tag = name;
 
     if (strcmp(tag, "binary") == 0) {
+      for (int i = 0; c->indexOk && atts[i]; i += 2) {
+        if (strcmp(atts[i], "id") != 0) continue;
+        const size_t length = strlen(atts[i + 1]);
+        const auto start = XML_GetCurrentByteIndex(c->parser);
+        const int count = XML_GetCurrentByteCount(c->parser);
+        if (start < 0 || count <= 0 || !length || length > UINT8_MAX) break;
+        const uint64_t offset = static_cast<uint64_t>(start) + count + c->bomSkip;
+        if (offset > UINT32_MAX) break;
+        c->indexOk = serialization::writePodChecked(c->index, static_cast<uint32_t>(offset)) &&
+                     serialization::writePodChecked(c->index, static_cast<uint8_t>(length)) &&
+                     c->index.write(atts[i + 1], length) == length;
+        break;
+      }
       c->skipUntilDepth = c->depth - 1;
       return;
     }
@@ -500,18 +556,22 @@ bool Fb2::scanSectionOffsets() {
       return;
     }
     if (strcmp(tag, "section") == 0 && c->inBody) {
-      int64_t byteIdx = XML_GetCurrentByteIndex(c->parser);
-      if (byteIdx >= 0) {
-        SectionOffset off;
-        off.startOffset = static_cast<uint32_t>(byteIdx);
-        c->offsets->push_back(off);
-        c->sectionStack.push_back(static_cast<int>(c->offsets->size()) - 1);
+      const auto start = XML_GetCurrentByteIndex(c->parser);
+      if (start < 0 || static_cast<uint64_t>(start) + c->bomSkip > UINT32_MAX) {
+        XML_StopParser(c->parser, XML_FALSE);
+        return;
       }
+      c->offsets->push_back({static_cast<uint32_t>(start) + static_cast<uint32_t>(c->bomSkip), 0});
+      c->sectionStack.push_back(static_cast<int>(c->offsets->size()) - 1);
     }
   };
 
   auto scanEnd = [](void* userData, const XML_Char* name) {
     auto* c = static_cast<SectionScanCtx*>(userData);
+    if (c->depth >= 100 || c->skipUntilDepth < c->depth - 1) {
+      c->depth--;
+      return;
+    }
     const char* tag = strrchr(name, ':');
     if (tag)
       tag++;
@@ -527,12 +587,14 @@ bool Fb2::scanSectionOffsets() {
     if (strcmp(tag, "section") == 0 && c->inBody && !c->sectionStack.empty()) {
       int sectionIdx = c->sectionStack.back();
       c->sectionStack.pop_back();
-      int64_t byteIdx = XML_GetCurrentByteIndex(c->parser);
-      if (byteIdx >= 0) {
-        // Include the full </name> closing tag (XML_GetCurrentByteIndex points to '<')
-        uint32_t endOffset = static_cast<uint32_t>(byteIdx) + static_cast<uint32_t>(strlen(name)) + 3;
-        (*c->offsets)[sectionIdx].endOffset = endOffset;
+      // Expat reports zero bytes at the end of a self-closing tag.
+      const auto end = XML_GetCurrentByteIndex(c->parser);
+      const int count = XML_GetCurrentByteCount(c->parser);
+      if (end < 0 || count < 0 || static_cast<uint64_t>(end) + count + c->bomSkip > UINT32_MAX) {
+        XML_StopParser(c->parser, XML_FALSE);
+        return;
       }
+      (*c->offsets)[sectionIdx].endOffset = static_cast<uint32_t>(static_cast<uint64_t>(end) + count + c->bomSkip);
     }
     c->depth--;
   };
@@ -543,11 +605,13 @@ bool Fb2::scanSectionOffsets() {
 
   bool success = true;
   while (file.available() > 0) {
-    const size_t bytesRead = file.read(buffer, kChunkSize);
-    if (bytesRead == 0) break;
+    const int bytesRead = file.read(buffer, kChunkSize);
+    if (bytesRead <= 0) {
+      success = false;
+      break;
+    }
     const int done = (file.available() == 0) ? 1 : 0;
-    if (XML_Parse(parser, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done) ==
-        XML_STATUS_ERROR) {
+    if (XML_Parse(parser, reinterpret_cast<const char*>(buffer), bytesRead, done) == XML_STATUS_ERROR) {
       success = false;
       break;
     }
@@ -555,6 +619,12 @@ bool Fb2::scanSectionOffsets() {
 
   file.close();
   XML_ParserFree(parser);
+  if (success && ctx.indexOk) {
+    const uint32_t size = ctx.index.position();
+    indexed = ctx.index.seek(sizeof(sourceFingerprint_)) && serialization::writePodChecked(ctx.index, size) &&
+              ctx.index.sync();
+  }
+  ctx.index.close();
 
   if (success) {
     LOG_INF(TAG, "Scanned %u section offsets", static_cast<unsigned int>(sectionOffsets_.size()));
@@ -626,7 +696,7 @@ void Fb2::filterNestedSections() {
           static_cast<unsigned int>(sectionOffsets_.size()));
 }
 
-bool Fb2::generateSectionFiles() {
+bool Fb2::generateSectionFiles(bool reuse) {
   if (sectionOffsets_.empty()) {
     LOG_INF(TAG, "No sections to generate");
     return true;
@@ -634,30 +704,21 @@ bool Fb2::generateSectionFiles() {
 
   setupCacheDir();
 
-  // Drop stale section files when the cache marker is missing.
-  const std::string markerPath = cachePath + kSectionCacheMarker;
-  if (!SdMan.exists(markerPath.c_str())) {
-    for (size_t i = 0; i < sectionOffsets_.size(); i++) {
-      const std::string oldPath = sectionFilePath(static_cast<int>(i));
-      if (SdMan.exists(oldPath.c_str())) {
-        SdMan.remove(oldPath.c_str());
-      }
-    }
-  }
-
   std::string xmlDecl = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-  FsFile declFile;
-  if (SdMan.openFileForRead("FB2", filepath, declFile)) {
-    char declBuf[256];
-    size_t declRead = declFile.read(declBuf, sizeof(declBuf));
-    for (size_t j = 0; j + 1 < declRead; j++) {
-      if (declBuf[j] == '?' && declBuf[j + 1] == '>') {
-        xmlDecl.assign(declBuf, j + 2);
-        xmlDecl += "\n";
-        break;
-      }
+  FsFile source;
+  if (!SdMan.openFileForRead(TAG, filepath, source)) return false;
+  char declBuf[256];
+  const int declRead = source.read(declBuf, sizeof(declBuf));
+  if (declRead <= 0) {
+    source.close();
+    return false;
+  }
+  for (int j = 0; j + 1 < declRead; j++) {
+    if (declBuf[j] == '?' && declBuf[j + 1] == '>') {
+      xmlDecl.assign(declBuf, j + 2);
+      xmlDecl += "\n";
+      break;
     }
-    declFile.close();
   }
 
   const std::string wrapperStart =
@@ -666,26 +727,21 @@ bool Fb2::generateSectionFiles() {
       "  <body>\n";
   const std::string wrapperEnd = "  </body>\n</FictionBook>\n";
 
-  // Stored offsets are hints; the actual <section / </section> tag bytes are
-  // authoritative — tolerant of small offset drift (e.g. BOM-stripped expat indices).
-  // We track <section> nesting depth across reads so an inner close tag does not
-  // truncate the outer section's copy.
-  constexpr size_t kStartBackoff = 16;
-  constexpr size_t kAnchorWindowSize = 128;
-  constexpr char kStartTag[] = "<section";
-  constexpr size_t kStartTagLen = sizeof(kStartTag) - 1;
-  constexpr char kEndTag[] = "</section>";
-  constexpr size_t kEndTagLen = sizeof(kEndTag) - 1;
-  constexpr size_t kCopyBufSize = 4096;
-  constexpr uint32_t kCopyOverhead = 1024;
+  uint8_t buffer[1024];
 
   bool allOk = true;
   for (size_t i = 0; i < sectionOffsets_.size(); i++) {
     const std::string outPath = sectionFilePath(static_cast<int>(i));
 
-    // Skip if already exists
-    if (SdMan.exists(outPath.c_str())) {
+    if (reuse && SdMan.exists(outPath.c_str())) {
       continue;
+    }
+
+    const auto& section = sectionOffsets_[i];
+    if (section.startOffset >= section.endOffset || section.endOffset > source.size() ||
+        !source.seek(section.startOffset)) {
+      allOk = false;
+      break;
     }
 
     FsFile outFile;
@@ -695,118 +751,26 @@ bool Fb2::generateSectionFiles() {
       continue;
     }
 
-    outFile.write(xmlDecl.c_str(), xmlDecl.size());
-    outFile.write(wrapperStart.c_str(), wrapperStart.size());
+    const bool headerOk = outFile.write(xmlDecl.c_str(), xmlDecl.size()) == xmlDecl.size() &&
+                          outFile.write(wrapperStart.c_str(), wrapperStart.size()) == wrapperStart.size();
 
-    bool sectionWritten = false;
-    FsFile inFile;
-    if (SdMan.openFileForRead("FB2", filepath, inFile)) {
-      const uint32_t hintStart = sectionOffsets_[i].startOffset;
-      const uint32_t hintEnd = sectionOffsets_[i].endOffset;
-
-      // Anchor the start: scan a small window around the hint for "<section".
-      const uint32_t windowStart = (hintStart > kStartBackoff) ? (hintStart - kStartBackoff) : 0;
-      uint32_t actualStart = 0;
-      bool startAnchored = false;
-      if (inFile.seek(windowStart)) {
-        uint8_t windowBuf[kAnchorWindowSize];
-        const size_t winRead = inFile.read(windowBuf, kAnchorWindowSize);
-        for (size_t j = 0; j + kStartTagLen <= winRead; j++) {
-          if (memcmp(windowBuf + j, kStartTag, kStartTagLen) == 0) {
-            actualStart = windowStart + static_cast<uint32_t>(j);
-            startAnchored = true;
-            break;
-          }
-        }
-      }
-
-      if (!startAnchored) {
-        LOG_ERR(TAG, "section %u: <section start tag not found near offset %u", static_cast<unsigned int>(i),
-                static_cast<unsigned int>(windowStart));
-      } else if (!inFile.seek(actualStart)) {
-        LOG_ERR(TAG, "section %u: seek to %u failed", static_cast<unsigned int>(i),
-                static_cast<unsigned int>(actualStart));
-      } else {
-        // Cap the copy so a corrupt input cannot run away.
-        const uint32_t span = (hintEnd > actualStart) ? (hintEnd - actualStart) : 0;
-        const uint32_t copyCap = span + kCopyOverhead;
-
-        uint8_t copyBuf[kCopyBufSize + kEndTagLen];
-        uint32_t consumed = 0;
-        size_t carry = 0;
-        bool foundClose = false;
-        int depth = 0;
-
-        while (consumed < copyCap) {
-          size_t maxRead = copyCap - consumed;
-          if (maxRead > kCopyBufSize) maxRead = kCopyBufSize;
-          const size_t n = inFile.read(copyBuf + carry, maxRead);
-          if (n == 0) break;
-          consumed += static_cast<uint32_t>(n);
-          const size_t bufLen = carry + n;
-
-          size_t closeAt = SIZE_MAX;
-          size_t j = 0;
-          while (j + kStartTagLen <= bufLen) {
-            if (j + kEndTagLen <= bufLen && memcmp(copyBuf + j, kEndTag, kEndTagLen) == 0) {
-              depth--;
-              if (depth <= 0) {
-                closeAt = j;
-                break;
-              }
-              j += kEndTagLen;
-            } else if (memcmp(copyBuf + j, kStartTag, kStartTagLen) == 0) {
-              depth++;
-              j += kStartTagLen;
-            } else {
-              j++;
-            }
-          }
-
-          if (closeAt != SIZE_MAX) {
-            outFile.write(copyBuf, closeAt + kEndTagLen);
-            foundClose = true;
-            break;
-          }
-
-          // Carry last (kEndTagLen-1) bytes — a tag may straddle a read boundary.
-          if (bufLen > kEndTagLen - 1) {
-            const size_t writeLen = bufLen - (kEndTagLen - 1);
-            outFile.write(copyBuf, writeLen);
-            carry = kEndTagLen - 1;
-            memmove(copyBuf, copyBuf + writeLen, carry);
-          } else {
-            carry = bufLen;
-          }
-        }
-
-        if (foundClose) {
-          sectionWritten = true;
-        } else {
-          LOG_ERR(TAG, "section %u: </section> close tag not found within %u byte cap", static_cast<unsigned int>(i),
-                  static_cast<unsigned int>(copyCap));
-        }
-      }
-      inFile.close();
+    uint32_t remaining = section.endOffset - section.startOffset;
+    while (headerOk && remaining) {
+      const size_t chunk = std::min<size_t>(remaining, sizeof(buffer));
+      const int n = source.read(buffer, chunk);
+      if (n <= 0 || outFile.write(buffer, n) != static_cast<size_t>(n)) break;
+      remaining -= static_cast<uint32_t>(n);
     }
 
-    if (!sectionWritten) {
-      outFile.close();
+    const bool complete =
+        !remaining && outFile.write(wrapperEnd.c_str(), wrapperEnd.size()) == wrapperEnd.size() && outFile.sync();
+    if (!outFile.close() || !complete) {
       SdMan.remove(outPath.c_str());
       allOk = false;
       continue;
     }
-
-    outFile.write(wrapperEnd.c_str(), wrapperEnd.size());
-    outFile.close();
   }
-
-  if (allOk) {
-    FsFile marker;
-    if (SdMan.openFileForWrite("FB2", markerPath, marker)) {
-      marker.close();
-    }
-  }
+  source.close();
 
   LOG_INF(TAG, "Generated %u section files (allOk=%d)", static_cast<unsigned int>(sectionOffsets_.size()),
           allOk ? 1 : 0);
@@ -899,6 +863,136 @@ std::string Fb2::findCoverImage(const std::function<bool()>& shouldAbort) const 
   return CoverHelpers::findCoverImage(dirPath, title, shouldAbort);
 }
 
+namespace {
+bool decodeBinary(FsFile& fb2File, const std::string& outputPath, const std::function<bool()>& shouldAbort,
+                  size_t maxBytes, bool& retry) {
+  FsFile outFile;
+  if (!SdMan.openFileForWrite(TAG, outputPath, outFile)) {
+    retry = true;
+    return false;
+  }
+  Base64Decoder decoder;
+  size_t written = 0;
+  const Base64Decoder::WriteCallback write = [&](const uint8_t* data, size_t size) {
+    if (size > maxBytes - written) return false;
+    if (outFile.write(data, size) != size) {
+      retry = true;
+      return false;
+    }
+    written += size;
+    return true;
+  };
+  bool success = false;
+  while (!CoverHelpers::isAbortRequested(shouldAbort)) {
+    uint8_t buf[256];
+    const int n = fb2File.read(buf, sizeof(buf));
+    if (n <= 0) {
+      if (n < 0 || fb2File.available()) retry = true;
+      break;
+    }
+    const auto* end = static_cast<const uint8_t*>(memchr(buf, '<', n));
+    decoder.feed(reinterpret_cast<const char*>(buf), end ? static_cast<int>(end - buf) : n, write);
+    if (decoder.failed()) break;
+    if (end) {
+      success = decoder.finish(write) && written > 0;
+      if (success && !outFile.sync()) {
+        retry = true;
+        success = false;
+      }
+      break;
+    }
+  }
+  if (!outFile.close()) {
+    retry = true;
+    success = false;
+  }
+  if (!success) SdMan.remove(outputPath.c_str());
+  return success;
+}
+}  // namespace
+
+uint32_t Fb2::imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool& retry) const {
+  FsFile index;
+  uint32_t saved;
+  if (!SdMan.openFileForRead(TAG, cachePath + kImageIndex, index) || !readImageIndexHeader(index, saved) ||
+      saved != sourceFingerprint_) {
+    index.close();
+    retry = true;
+    return 0;
+  }
+  uint32_t result = 0;
+  while (index.available() && !CoverHelpers::isAbortRequested(shouldAbort)) {
+    uint32_t offset;
+    uint8_t length;
+    char name[UINT8_MAX];
+    if (!serialization::readPodChecked(index, offset) || !serialization::readPodChecked(index, length) || !length ||
+        !offset || offset >= fileSize || index.read(name, length) != length) {
+      index.close();
+      SdMan.remove((cachePath + kImageIndex).c_str());
+      retry = true;
+      return 0;
+    }
+    if (length == id.size() && memcmp(name, id.data(), length) == 0) {
+      result = offset;
+      break;
+    }
+  }
+  index.close();
+  return result;
+}
+
+std::shared_ptr<ImageBlock> Fb2::loadImage(const std::string& id, const RenderConfig& config,
+                                           const std::function<bool()>& shouldAbort, bool& retry) const {
+  const uint32_t offset = imageOffset(id, shouldAbort, retry);
+  if (!offset) return nullptr;
+  const auto dir = cachePath + "/images";
+  const auto path = dir + "/" + std::to_string(sourceFingerprint_) + "_" + std::to_string(offset) + "_" +
+                    std::to_string(config.viewportWidth) + "x" + std::to_string(config.viewportHeight) + ".bmp";
+  if (!SdMan.exists(path.c_str())) {
+    FsFile source;
+    if (!SdMan.ensureDirectoryExists(dir.c_str()) || !SdMan.openFileForRead(TAG, filepath, source) ||
+        !source.seek(offset)) {
+      source.close();
+      retry = true;
+      return nullptr;
+    }
+    const auto temp = dir + "/source.tmp";
+    const bool decoded = decodeBinary(source, temp, shouldAbort, 512 * 1024, retry);
+    source.close();
+    if (!decoded) return nullptr;
+    bool transient = false;
+    ImageConvertConfig convert;
+    convert.maxWidth = config.viewportWidth;
+    convert.maxHeight = config.viewportHeight;
+    convert.logTag = TAG;
+    convert.shouldAbort = shouldAbort;
+    convert.transientFailure = &transient;
+    const bool converted = ImageConverterFactory::convertToBmp(temp, path, convert);
+    SdMan.remove(temp.c_str());
+    if (!converted) {
+      if (transient) retry = true;
+      return nullptr;
+    }
+  }
+  FsFile file;
+  if (!SdMan.openFileForRead(TAG, path, file)) {
+    retry = true;
+    return nullptr;
+  }
+  Bitmap bitmap(file, false);
+  const auto status = bitmap.parseHeaders();
+  const bool valid = status == BmpReaderError::Ok && bitmap.hasCompletePixelData() &&
+                     bitmap.getWidth() <= config.viewportWidth && bitmap.getHeight() <= config.viewportHeight;
+  file.close();
+  if (!valid) {
+    if (!Bitmap::isTransientError(status)) SdMan.remove(path.c_str());
+    retry = true;
+    return nullptr;
+  }
+  if (bitmap.getWidth() < 20 || bitmap.getHeight() < 20) return nullptr;
+  return std::make_shared<ImageBlock>(path, bitmap.getWidth(), bitmap.getHeight());
+}
+
 bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::function<bool()>& shouldAbort) const {
   if (CoverHelpers::isAbortRequested(shouldAbort) || coverRef.empty() || coverBinaryOffset_ < 0) return false;
 
@@ -926,15 +1020,14 @@ bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::functio
       return false;
     }
     size_t toRead = static_cast<size_t>(scanLimit) < kBufSize ? static_cast<size_t>(scanLimit) : kBufSize;
-    size_t n = fb2File.read(buf, toRead);
-    if (n == 0) break;
-    scanLimit -= static_cast<int>(n);
+    const int n = fb2File.read(buf, toRead);
+    if (n <= 0) break;
+    scanLimit -= n;
 
-    for (size_t i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
       if (buf[i] == '>') {
         // Seek back to just after '>'
-        fb2File.seek(fb2File.position() - (n - i - 1));
-        foundTagEnd = true;
+        foundTagEnd = fb2File.seek(fb2File.position() - (n - i - 1));
         break;
       }
     }
@@ -945,54 +1038,9 @@ bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::functio
     return false;
   }
 
-  FsFile outFile;
-  if (!SdMan.openFileForWrite("FB2", outputPath, outFile)) {
-    fb2File.close();
-    return false;
-  }
-
-  // Read base64 content until '</binary>' terminator.
-  // '<' cannot appear in base64, so the first '<' marks end of content.
-  Base64Decoder decoder;
-  bool done = false;
-  bool success = false;
-
-  auto writeCallback = [&outFile](const uint8_t* data, size_t sz) { return outFile.write(data, sz) == sz; };
-
-  while (!done && fb2File.available() > 0) {
-    if (CoverHelpers::isAbortRequested(shouldAbort)) break;
-    size_t n = fb2File.read(buf, kBufSize);
-    if (n == 0) break;
-
-    // Find '<' that starts the closing tag
-    size_t feedLen = n;
-    for (size_t i = 0; i < n; i++) {
-      if (buf[i] == '<') {
-        feedLen = i;
-        done = true;
-        break;
-      }
-    }
-
-    if (feedLen > 0) {
-      decoder.feed(reinterpret_cast<const char*>(buf), static_cast<int>(feedLen), writeCallback);
-    }
-
-    if (decoder.failed()) break;
-  }
-
-  if (done && !decoder.failed() && !CoverHelpers::isAbortRequested(shouldAbort)) {
-    success = decoder.finish(writeCallback);
-  }
-
-  outFile.close();
+  bool retry = false;
+  const bool success = decodeBinary(fb2File, outputPath, shouldAbort, fileSize, retry);
   fb2File.close();
-
-  if (!success) {
-    SdMan.remove(outputPath.c_str());
-  }
-
-  LOG_INF(TAG, "Cover extraction %s", success ? "succeeded" : "failed");
   return success;
 }
 

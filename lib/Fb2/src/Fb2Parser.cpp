@@ -3,6 +3,7 @@
 #include <BuildArena.h>
 #include <EncodingDetector.h>
 #include <ExpatEncodingHandler.h>
+#include <Fb2.h>
 #include <GfxRenderer.h>
 #include <Hyphenation.h>
 #include <Logging.h>
@@ -75,9 +76,8 @@ class ScratchReporter {
 };
 }  // namespace
 
-Fb2Parser::Fb2Parser(std::string filepath, GfxRenderer& renderer, const RenderConfig& config,
-                     const std::string& language)
-    : filepath_(std::move(filepath)), renderer_(renderer), config_(config), language_(language) {}
+Fb2Parser::Fb2Parser(const Fb2& book, int section, GfxRenderer& renderer, const RenderConfig& config)
+    : book_(book), filepath_(book.getSectionPath(section)), renderer_(renderer), config_(config) {}
 
 Fb2Parser::~Fb2Parser() {
   if (xmlParser_) {
@@ -117,6 +117,12 @@ void Fb2Parser::reset() {
   currentTextBlock_.reset();
   currentPage_.reset();
   currentPageNextY_ = 0;
+  pendingImageId_.clear();
+  pendingImage_.reset();
+  imageRetryRequired_ = false;
+  hasImageRefs_ = false;
+  sourceEnd_ = 0;
+  emittedSourceEnd_ = 0;
   pagesCreated_ = 0;
   hitMaxPages_ = false;
   pendingSpacing_ = 0;
@@ -144,7 +150,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
   stopRequested_ = false;
   shouldAbort_ = shouldAbort;
 
-  Hyphenation::setLanguage(language_);
+  Hyphenation::setLanguage(book_.getLanguage());
 
   // Keep the 4 KB read buffer off the stack: the foreground "page not cached"
   // render runs this whole parse -> layout -> font-render chain on the 8 KB
@@ -171,16 +177,16 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
       currentPageNextY_ += pendingSpacing_;
       pendingSpacing_ = 0;
     }
-    if (currentTextBlock_) {
-      if (currentTextBlock_->isEmpty()) {
-        currentTextBlock_.reset();
-      } else {
-        makePages();
-        if (stopRequested_) return true;
-      }
+    if (currentTextBlock_ && !currentTextBlock_->isEmpty()) {
+      makePages();
+      if (stopRequested_) return true;
     }
 
-    auto status = XML_ResumeParser(xmlParser_);
+    if (pendingImage_) {
+      addPendingImage();
+      if (stopRequested_) return true;
+    }
+    auto status = processImages(XML_ResumeParser(xmlParser_));
     if (status == XML_STATUS_ERROR) {
       LOG_ERR(TAG, "Resume parse error: %s", XML_ErrorString(XML_GetErrorCode(xmlParser_)));
       bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_)) + static_cast<uint32_t>(bomSkip_);
@@ -205,7 +211,11 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
 
     fileSize_ = resumeFile_.size();
 
-    size_t peekBytes = resumeFile_.read(buffer, READ_CHUNK_SIZE);
+    const int peekBytes = resumeFile_.read(buffer, READ_CHUNK_SIZE);
+    if (peekBytes < 0) {
+      resumeFile_.close();
+      return false;
+    }
     const char* explicitEncoding = nullptr;
     bomSkip_ = 0;
     if (peekBytes > 0) {
@@ -214,7 +224,10 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
         explicitEncoding = "UTF-8";
       }
     }
-    resumeFile_.seekSet(bomSkip_);
+    if (!resumeFile_.seekSet(bomSkip_)) {
+      resumeFile_.close();
+      return false;
+    }
 
     xmlParser_ = XML_ParserCreate(explicitEncoding);
     if (!xmlParser_) {
@@ -249,11 +262,17 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
       return false;
     }
 
-    size_t bytesRead = resumeFile_.read(buffer, READ_CHUNK_SIZE);
-    if (bytesRead == 0) break;
+    const int bytesRead = resumeFile_.read(buffer, READ_CHUNK_SIZE);
+    if (bytesRead <= 0) {
+      XML_ParserFree(xmlParser_);
+      xmlParser_ = nullptr;
+      resumeFile_.close();
+      return false;
+    }
 
     int done = (resumeFile_.available() == 0) ? 1 : 0;
-    auto status = XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done);
+    auto status =
+        processImages(XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done));
     if (status == XML_STATUS_ERROR) {
       LOG_ERR(TAG, "Parse error at line %lu: %s", XML_GetCurrentLineNumber(xmlParser_),
               XML_ErrorString(XML_GetErrorCode(xmlParser_)));
@@ -285,8 +304,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
 
   // Emit final page
   if (currentPage_ && !currentPage_->elements.empty()) {
-    onPageComplete_(std::move(currentPage_));
-    pagesCreated_++;
+    emitPage();
   }
 
   bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_)) + static_cast<uint32_t>(bomSkip_);
@@ -344,8 +362,7 @@ void XMLCALL Fb2Parser::startElement(void* userData, const XML_Char* name, const
       }
       // Section break: start new page
       if (self->currentPage_ && !self->currentPage_->elements.empty()) {
-        self->onPageComplete_(std::move(self->currentPage_));
-        self->pagesCreated_++;
+        self->emitPage();
       }
       self->startNewPage();
     }
@@ -396,8 +413,16 @@ void XMLCALL Fb2Parser::startElement(void* userData, const XML_Char* name, const
       self->makePages();
     }
     self->addVerticalSpacing(1);
-  } else if (strcmp(localName, "image") == 0) {
-    // Skip images in v1
+  } else if (strcmp(localName, "image") == 0 && self->config_.showImages) {
+    for (int i = 0; atts[i]; i += 2) {
+      if (strcmp(stripNamespace(atts[i]), "href") != 0) continue;
+      const char* ref = atts[i + 1];
+      if (ref[0] == '#' && ref[1] && strlen(ref + 1) <= UINT8_MAX) {
+        self->pendingImageId_ = ref + 1;
+        XML_StopParser(self->xmlParser_, XML_TRUE);
+      }
+      break;
+    }
   } else if (matches(localName, PARAGRAPH_TAGS, NUM_PARAGRAPH_TAGS)) {
     self->inParagraph_ = true;
     if (!self->currentTextBlock_) {
@@ -519,7 +544,8 @@ void Fb2Parser::flushPartWordBuffer() {
     currentTextBlock_->setRtl(true);
   }
 
-  currentTextBlock_->addWord(partWordBuffer_, getCurrentFontFamily());
+  sourceEnd_ += partWordBufferIndex_;
+  currentTextBlock_->addWord(partWordBuffer_, getCurrentFontFamily(), sourceEnd_, partWordBufferIndex_);
   partWordBufferIndex_ = 0;
 }
 
@@ -583,16 +609,65 @@ void Fb2Parser::makePages() {
   }
 }
 
-void Fb2Parser::addLineToPage(std::shared_ptr<TextBlock> line) {
-  const int lineHeight = static_cast<int>(renderer_.getLineHeight(config_.fontId) * config_.lineCompression);
+// Convert outside the Expat callback so the decoder can use the loop task stack.
+XML_Status Fb2Parser::processImages(XML_Status status) {
+  while (status == XML_STATUS_SUSPENDED && !pendingImageId_.empty()) {
+    hasImageRefs_ = true;
+    flushPartWordBuffer();
+    bool cancelled = false;
+    const auto abort = [&] {
+      if (!cancelled && shouldAbort_ && shouldAbort_()) cancelled = true;
+      return cancelled;
+    };
+    bool retry = false;
+    pendingImage_ = book_.loadImage(pendingImageId_, config_, abort, retry);
+    pendingImageId_.clear();
+    if (abort()) return XML_STATUS_ERROR;
+    if (retry) {
+      imageRetryRequired_ = true;
+      // Keep image-only sections reachable while the cache waits for a retry.
+      pendingImage_ = std::make_shared<ImageBlock>("", config_.viewportWidth, renderer_.getLineHeight(config_.fontId));
+    }
+    if (pendingImage_) {
+      if (currentTextBlock_) imageTextStyle_ = currentTextBlock_->getStyle();
+      makePages();
+      if (stopRequested_) break;
+      addPendingImage();
+      if (stopRequested_) break;
+    } else {
+      ++sourceEnd_;
+    }
+    status = XML_ResumeParser(xmlParser_);
+  }
+  return status;
+}
 
+void Fb2Parser::addPendingImage() {
+  if (inParagraph_ || inTitle_ || inSubtitle_) startNewTextBlock(imageTextStyle_);
+  const int height = pendingImage_->getHeight();
+  const int x = (config_.viewportWidth - pendingImage_->getWidth()) / 2;
+  const bool tall = height > config_.viewportHeight / 2;
+  ensureRoom(tall ? config_.viewportHeight : height);
+  const int y = tall ? (config_.viewportHeight - height) / 2 : currentPageNextY_;
+  currentPage_->elements.push_back(std::make_shared<PageImage>(std::move(pendingImage_), x, y));
+  currentPage_->sourceEnd = ++sourceEnd_;
+  currentPageNextY_ = tall ? config_.viewportHeight : y + height;
+}
+
+void Fb2Parser::emitPage() {
+  emittedSourceEnd_ = currentPage_->sourceEnd;
+  onPageComplete_(std::move(currentPage_));
+  pagesCreated_++;
+}
+
+void Fb2Parser::ensureRoom(int height) {
   if (!currentPage_) {
     startNewPage();
   }
 
-  if (currentPageNextY_ + lineHeight > config_.viewportHeight) {
-    onPageComplete_(std::move(currentPage_));
-    pagesCreated_++;
+  if (currentPageNextY_ + height > config_.viewportHeight && currentPage_->elements.empty()) currentPageNextY_ = 0;
+  if (currentPageNextY_ + height > config_.viewportHeight && !currentPage_->elements.empty()) {
+    emitPage();
     startNewPage();
 
     if (maxPages_ > 0 && pagesCreated_ >= maxPages_) {
@@ -603,8 +678,14 @@ void Fb2Parser::addLineToPage(std::shared_ptr<TextBlock> line) {
       if (status.parsing != XML_SUSPENDED) XML_StopParser(xmlParser_, XML_TRUE);
     }
   }
+}
+
+void Fb2Parser::addLineToPage(std::shared_ptr<TextBlock> line) {
+  const int lineHeight = static_cast<int>(renderer_.getLineHeight(config_.fontId) * config_.lineCompression);
+  ensureRoom(lineHeight);
 
   currentPage_->elements.push_back(std::make_shared<PageLine>(line, 0, currentPageNextY_));
+  currentPage_->sourceEnd = line->sourceLast();
   currentPageNextY_ += lineHeight;
 }
 

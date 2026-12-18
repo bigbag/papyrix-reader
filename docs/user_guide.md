@@ -272,7 +272,7 @@ Text and reading settings, in menu order:
   - It splits words that are too wide for a line at character boundaries.
 
 - **Show Images** (default: ON)
-  - Show inline images in EPUB content and book covers
+  - Show book covers and embedded images in EPUB and FB2 books.
   - Set to off for faster page rendering (images show an "[Image]" placeholder)
 
 - **Status Bar** (default: Title)
@@ -845,7 +845,7 @@ Available from the Reader Menu if you select **Chapters**. The screen header sho
 - EPUB 2 and EPUB 3 files (`.epub`) use `nav.xhtml` for navigation, with NCX as a fallback.
 - The reader parses CSS `text-align`, `font-style`, `font-weight`, `text-indent`, margins, and `direction`. It does not support all CSS.
 - The reader shows `<pre>`, `<code>`, `<tt>`, `<kbd>`, and `<samp>` in italic. The firmware has no monospace font.
-- FB2 (`.fb2`) supports metadata, table of contents navigation, and text formatting, but not inline images.
+- FB2 (`.fb2`) supports metadata, table of contents navigation, text formatting, and embedded images.
 - HTML (`.html`, `.htm`) shows standalone documents.
 - Markdown (`.md`, `.markdown`) supports headings, bold, italic, and lists.
 - Plain text uses `.txt` or `.text` files.
@@ -854,7 +854,7 @@ Available from the Reader Menu if you select **Chapters**. The screen header sho
 - See [image formats and limits](images.md#supported-formats) for image restrictions.
 
 * **Tables:** The reader shows a `[Table omitted]` placeholder for HTML tables.
-* **Image formats:** EPUB supports JPEG, PNG, and BMP images. GIF, SVG, and WebP images show a placeholder.
+* **Image formats:** EPUB and FB2 support JPEG, PNG, and BMP images. FB2 does not load external illustrations.
 
 ---
 

@@ -115,7 +115,7 @@ class EpubChapterParser : public Parser {
 };
 class Fb2Parser : public Parser {
  public:
-  Fb2Parser(const std::string&, Renderer&, const RenderConfig&, const std::string&) {}
+  Fb2Parser(const Provider&, int, Renderer&, const RenderConfig&) {}
 };
 class HtmlParser : public Parser {
  public:

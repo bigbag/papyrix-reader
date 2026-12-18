@@ -14,29 +14,32 @@
 #include <string>
 
 class BuildArena;
+class Fb2;
+class ImageBlock;
 class Page;
 class GfxRenderer;
 class ParsedText;
 
 class Fb2Parser : public ContentParser {
  public:
-  Fb2Parser(std::string filepath, GfxRenderer& renderer, const RenderConfig& config, const std::string& language = "");
+  Fb2Parser(const Fb2& book, int section, GfxRenderer& renderer, const RenderConfig& config);
   ~Fb2Parser() override;
 
   bool parsePages(const std::function<void(std::unique_ptr<Page>)>& onPageComplete, uint32_t maxPages = 0,
                   const AbortCallback& shouldAbort = nullptr) override;
   bool hasMoreContent() const override { return hasMore_; }
   bool canResume() const override { return xmlParser_ != nullptr; }
+  bool requiresImageRebuild() const override { return imageRetryRequired_; }
   void reset() override;
   const std::vector<std::pair<std::string, uint32_t>>& getAnchorMap() const override { return anchorMap_; }
-  uint32_t bytesConsumed() const override { return bytesConsumed_; }
-  uint32_t totalBytes() const override { return static_cast<uint32_t>(fileSize_); }
+  uint32_t bytesConsumed() const override { return hasImageRefs_ ? emittedSourceEnd_ : bytesConsumed_; }
+  uint32_t totalBytes() const override { return hasImageRefs_ ? 0 : static_cast<uint32_t>(fileSize_); }
 
  private:
+  const Fb2& book_;
   std::string filepath_;
   GfxRenderer& renderer_;
   RenderConfig config_;
-  std::string language_;
   bool hasMore_ = true;
   bool isRtl_ = false;
   BuildArena* buildScratch_ = nullptr;
@@ -67,6 +70,13 @@ class Fb2Parser : public ContentParser {
   std::unique_ptr<ParsedText> currentTextBlock_;
   std::unique_ptr<Page> currentPage_;
   int16_t currentPageNextY_ = 0;
+  std::string pendingImageId_;
+  std::shared_ptr<ImageBlock> pendingImage_;
+  TextBlock::BLOCK_STYLE imageTextStyle_ = TextBlock::LEFT_ALIGN;
+  bool imageRetryRequired_ = false;
+  bool hasImageRefs_ = false;
+  uint32_t sourceEnd_ = 0;
+  uint32_t emittedSourceEnd_ = 0;
 
   // Anchor map for TOC navigation (section_N → page index)
   std::vector<std::pair<std::string, uint32_t>> anchorMap_;
@@ -96,6 +106,10 @@ class Fb2Parser : public ContentParser {
   void flushPartWordBuffer();
   void startNewTextBlock(TextBlock::BLOCK_STYLE style);
   void makePages();
+  XML_Status processImages(XML_Status status);
+  void addPendingImage();
+  void emitPage();
+  void ensureRoom(int height);
   void addLineToPage(std::shared_ptr<TextBlock> line);
   void startNewPage();
   EpdFontFamily::Style getCurrentFontFamily() const;

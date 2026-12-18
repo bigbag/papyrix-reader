@@ -367,9 +367,7 @@ void ReaderState::initializeGlobalPageMetrics(Core& core) {
   }
   if (spineCount <= 0) return;
 
-  // Complete caches may legitimately have 0 pages (e.g. FB2 image-only sections
-  // where Fb2Parser skips <image>). Those must still count as exact so Full Book
-  // Process can clear the status-bar "~" (Issue #136 residual).
+  // Count empty sections as exact, including image-only sections when images are off.
   auto applyLivePageCacheOverlay = [&]() -> bool {
     if (currentSpineIndex_ < 0 || currentSpineIndex_ >= spineCount || !pageCache_) {
       return false;
@@ -846,7 +844,14 @@ void ReaderState::enter(Core& core) {
 
   contentLoaded_ = true;
   const auto* epubProvider = core.content.asEpub();
-  sourceFingerprint_ = epubProvider ? epubProvider->getEpub()->sourceFingerprint() : fileFingerprint(contentPath_);
+  const auto* fb2Provider = core.content.asFb2();
+  if (epubProvider) {
+    sourceFingerprint_ = epubProvider->getEpub()->sourceFingerprint();
+  } else if (fb2Provider) {
+    sourceFingerprint_ = fb2Provider->getFb2()->sourceFingerprint();
+  } else {
+    sourceFingerprint_ = fileFingerprint(contentPath_);
+  }
   if (sourceFingerprint_ == 0) {
     sourceFingerprint_ = fingerprintOrSession(sourceFingerprint_);
     LOG_WRN(TAG, "Content fingerprint unavailable; using session cache ID for %s", contentPath_);
@@ -1920,8 +1925,7 @@ void ReaderState::createOrExtendCache(Core& core, bool required) {
     cachePath = fb2Provider->getSectionCachePath(currentSpineIndex_);
 
     if (!parser_ || parserSpineIndex_ != currentSpineIndex_) {
-      std::string lang = fb2Provider->getFb2()->getLanguage();
-      parser_.reset(new Fb2Parser(fb2Provider->getSectionPath(currentSpineIndex_), renderer_, config, lang));
+      parser_.reset(new Fb2Parser(*fb2Provider->getFb2(), currentSpineIndex_, renderer_, config));
       parserSpineIndex_ = currentSpineIndex_;
     }
   } else if (type == ContentType::Html) {
@@ -2197,8 +2201,7 @@ void ReaderState::startBackgroundCaching(Core& core) {
             if (fb2Provider && fb2Provider->getFb2()) {
               cachePath = fb2Provider->getSectionCachePath(targetSpine);
               if (!parser_ || parserSpineIndex_ != targetSpine) {
-                std::string lang = fb2Provider->getFb2()->getLanguage();
-                parser_.reset(new Fb2Parser(fb2Provider->getSectionPath(targetSpine), renderer_, config, lang));
+                parser_.reset(new Fb2Parser(*fb2Provider->getFb2(), targetSpine, renderer_, config));
                 parserSpineIndex_ = targetSpine;
               }
             }
@@ -2599,8 +2602,7 @@ void ReaderState::processIndexingChunk(Core& core) {
       return;
     }
     cachePath = fb2Provider->getSectionCachePath(indexingSpine_);
-    std::string lang = fb2Provider->getFb2()->getLanguage();
-    auto* p = new (std::nothrow) Fb2Parser(fb2Provider->getSectionPath(indexingSpine_), renderer_, config, lang);
+    auto* p = new (std::nothrow) Fb2Parser(*fb2Provider->getFb2(), indexingSpine_, renderer_, config);
     if (!p) {
       LOG_ERR(TAG, "Indexing: alloc failed for parser at spine %d", indexingSpine_);
       stopIndexing();

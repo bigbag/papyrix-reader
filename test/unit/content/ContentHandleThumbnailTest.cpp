@@ -391,12 +391,16 @@ int main() {
     SdMan.reset();
     const std::string path = "/books/story.fb2";
     const std::string dir = "/cache/fb2_" + std::to_string(std::hash<std::string>{}(path));
+    SdMan.mkdir((dir + "/images").c_str());
+    SdMan.registerFile(dir + "/images/1.bmp", "data");
+    SdMan.registerFile(dir + "/images.idx", "data");
     for (const char* name : {"/pages_2.bin.g12.anchors.bak", "/section_2.fb2", "/pages_notes.bin", "/bookmarks.bin"})
       SdMan.registerFile(dir + name, "data");
     runner.expectTrue(papyrix::clearBookCache(path.c_str(), "/cache") &&
                           !SdMan.exists(dir + "/pages_2.bin.g12.anchors.bak") && !SdMan.exists(dir + "/section_2.fb2") &&
+                          !SdMan.exists(dir + "/images/1.bmp") && !SdMan.exists(dir + "/images.idx") &&
                           SdMan.exists(dir + "/pages_notes.bin") && SdMan.exists(dir + "/bookmarks.bin"),
-                      "FB2 clear only removes generated sections and pages");
+                      "FB2 clear removes generated sections, pages and images but keeps bookmarks");
   }
 
   // ---- XTC: cover derives from page 0 (no sidecar involved) ----

@@ -66,9 +66,13 @@ bool clearBookCache(const char* path, const char* cacheRoot) {
   if (type == ContentType::Xtc) return true;
   if (type == ContentType::Markdown && !removeCacheFile(dir + "/title.txt")) return false;
   if (type == ContentType::Html && !removeCacheFile(dir + "/.norm_tmp.html")) return false;
-  if (type == ContentType::Fb2 && (!removeCacheFile(dir + "/.section_cache_v2") ||
-                                   !removeCacheFile(dir + "/meta.bin") || !removeCacheFile(dir + "/metrics.bin")))
-    return false;
+  if (type == ContentType::Fb2) {
+    for (const char* name : {"/.section_cache_v2", "/meta.bin", "/metrics.bin", "/images.idx", "/images.idx.tmp"}) {
+      if (!removeCacheFile(dir + name)) return false;
+    }
+    const auto images = dir + "/images";
+    if (!SdMan.isMissing(images.c_str()) && !SdMan.removeDir(images.c_str())) return false;
+  }
   return SdMan.removeMatchingFiles(dir.c_str(), [type](const char* name) { return generatedFile(name, type); });
 }
 

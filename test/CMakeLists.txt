@@ -679,7 +679,8 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${TEST_HELPERS}
     )
   elseif(TEST_NAME STREQUAL "ContentHandleThumbnailTest" OR TEST_NAME STREQUAL "EpubIndexAnchorsTest" OR
-         TEST_NAME STREQUAL "EpubTocRecoveryTest" OR TEST_NAME STREQUAL "EpubCoverDiscoveryTest")
+         TEST_NAME STREQUAL "EpubTocRecoveryTest" OR TEST_NAME STREQUAL "EpubCoverDiscoveryTest" OR
+         TEST_NAME STREQUAL "Fb2ImagesTest")
     find_package(EXPAT REQUIRED)
     add_executable(${TEST_NAME}
       ${TEST_SRC}
@@ -765,7 +766,7 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${PROJECT_ROOT}/lib/PngToBmpConverter/src
       ${PROJECT_ROOT}/lib/JpegToBmpConverter/src
     )
-    if(TEST_NAME STREQUAL "EpubCoverDiscoveryTest")
+    if(TEST_NAME STREQUAL "EpubCoverDiscoveryTest" OR TEST_NAME STREQUAL "Fb2ImagesTest")
       target_sources(${TEST_NAME} PRIVATE
         ${PROJECT_ROOT}/lib/picojpeg/src/picojpeg.c
         ${PNGLE_DIR}/pngle.c ${PNGLE_DIR}/miniz.c)

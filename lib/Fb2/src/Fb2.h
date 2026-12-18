@@ -13,8 +13,12 @@
 #include <climits>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+class ImageBlock;
+struct RenderConfig;
 
 /**
  * Fb2 File Handler
@@ -43,11 +47,14 @@ class Fb2 {
   std::string language;
   int64_t coverBinaryOffset_ = -1;  // Byte offset of cover <binary> tag (-1 = not found)
   size_t fileSize;
+  uint32_t sourceFingerprint_ = 0;
   bool loaded;
   std::vector<SectionOffset> sectionOffsets_;
 
   // XML parsing state
   XML_Parser xmlParser_ = nullptr;
+  size_t bomSkip_ = 0;
+  const char* explicitEncoding_ = nullptr;
   int depth = 0;
   int skipUntilDepth = INT_MAX;  // Skip content inside binary tags
 
@@ -85,9 +92,10 @@ class Fb2 {
   bool metadataOnly_ = false;
 
   bool parseXmlStream();
-  bool scanSectionOffsets();
+  bool scanSectionOffsets(bool& indexed);
   void filterNestedSections();
-  bool generateSectionFiles();
+  bool generateSectionFiles(bool reuse);
+  uint32_t imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool& retry) const;
   void postProcessMetadata();
   bool loadMetaCache();
   bool saveMetaCache() const;
@@ -127,6 +135,9 @@ class Fb2 {
   // Path accessors
   const std::string& getCachePath() const { return cachePath; }
   const std::string& getPath() const { return filepath; }
+  uint32_t sourceFingerprint() const { return sourceFingerprint_; }
+  std::shared_ptr<ImageBlock> loadImage(const std::string& id, const RenderConfig& config,
+                                        const std::function<bool()>& shouldAbort, bool& retry) const;
 
   // Metadata
   const std::string& getTitle() const { return title; }

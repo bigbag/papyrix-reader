@@ -173,8 +173,7 @@ The image is converted to 1-bit dithered BMP format for display.
 - **TOC navigation** — Built from section titles. Supports jump to sections
 - **RTL detection** — Arabic text found from the first chunk. Enables RTL layout
 - **Namespace handling** — Removes XML namespace prefixes for compatibility
-- **Binary skip** — `<binary>` tags (embedded images) skipped to save memory
-- **Images** — Not supported (inline images are skipped)
+- **Images** — Turn on **Show Images** to see embedded illustrations.
 
 ---
 
