@@ -51,6 +51,8 @@ struct TestWifi {
     int encryption;
   };
   std::vector<ScanEntry> scanEntries;
+  int asyncScans = 0;
+  uint32_t syncFailureDelay = 0;
   int synchronousScans = 0;
   int apStarts = 0;
   std::vector<std::string> attemptedSsids;
@@ -87,7 +89,15 @@ struct TestWifi {
   }
   void scanDelete() {}
   int16_t scanNetworks(bool async, bool = false, bool = false, uint32_t = 0) {
-    if (!async) ++synchronousScans;
+    if (async) {
+      ++asyncScans;
+    } else {
+      ++synchronousScans;
+      if (syncFailureDelay) {
+        delay(syncFailureDelay);
+        return WIFI_SCAN_FAILED;
+      }
+    }
     return scanCount;
   }
   int16_t scanComplete() const { return scanCount; }

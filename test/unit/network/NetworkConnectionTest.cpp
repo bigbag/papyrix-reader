@@ -22,6 +22,7 @@
 namespace {
 int serverStarts = 0;
 bool portalRunning = false;
+int portalNetworks = 0;
 bool failPortal = false;
 bool submitted = false;
 const char* submittedSsid = "First";
@@ -30,7 +31,8 @@ const char* submittedPassword = "replacement";
 
 namespace papyrix {
 WifiSetupPortal::~WifiSetupPortal() { portalRunning = false; }
-bool WifiSetupPortal::begin(const ui::WifiListView&) {
+bool WifiSetupPortal::begin(const ui::WifiListView& list) {
+  portalNetworks = list.networkCount;
   if (failPortal) return false;
   portalRunning = true;
   return true;
@@ -132,6 +134,124 @@ int main(int argc, char** argv) {
     }
   };
 
+  auto exhaustRefusals = [&](papyrix::NetworkState& state) {
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+      delay(499);
+      state.update(core);
+      runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_STA, "phone setup waits during scan backoff");
+      delay(1);
+      state.update(core);
+    }
+  };
+
+  for (int refusals = 1; refusals <= 3; ++refusals) {
+    prepare(SyncMode::NtpSync);
+    testSetManualMillis(UINT32_MAX - 599);
+    WiFi.scanCount = WIFI_SCAN_FAILED;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    for (int attempt = 1; attempt <= refusals; ++attempt) {
+      delay(499);
+      state.update(core);
+      runner.expectEq(attempt, WiFi.asyncScans, "no early retry across millis rollover");
+      if (attempt == refusals) WiFi.scanCount = 1;
+      delay(1);
+      state.update(core);
+      runner.expectEq(attempt + 1, WiFi.asyncScans, "retry starts at 500 ms");
+    }
+    if (refusals == 3) capture(state, "recovered-scan.pbm");
+    press(state, Button::Center);
+    runner.expectTrue(WiFi.attemptedSsids == std::vector<std::string>{"fixture"},
+                      "the recovered network can be selected");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::NtpSync);
+    WiFi.scanCount = WIFI_SCAN_FAILED;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      delay(500);
+      state.update(core);
+    }
+    runner.expectTrue(WiFi.asyncScans == 4 && WiFi.synchronousScans == 0, "a refusal stops after three retries");
+    press(state, Button::Right);
+    WiFi.scanCount = 1;
+    delay(500);
+    state.update(core);
+    press(state, Button::Center);
+    runner.expectTrue(WiFi.asyncScans == 6 && !WiFi.attemptedSsids.empty(), "manual scan has a new retry budget");
+    state.exit(core);
+  }
+  for (const bool phone : {false, true}) {
+    for (const uint32_t duration : {4999u, 5000u, 60001u}) {
+      prepare(phone ? SyncMode::FileTransfer : SyncMode::NtpSync);
+      WiFi.scanCount = WIFI_SCAN_RUNNING;
+      papyrix::NetworkState state(renderer);
+      if (phone) openPhoneSetup(state);
+      else state.enter(core);
+      delay(duration);
+      WiFi.scanCount = WIFI_SCAN_FAILED;
+      state.update(core);
+      const bool retry = duration < 5000;
+      runner.expectTrue(portalRunning == (phone && !retry), "only a terminal phone scan opens the portal");
+      WiFi.scanCount = 1;
+      delay(500);
+      state.update(core);
+      runner.expectTrue(WiFi.asyncScans == (retry ? 2 : 1) && !WiFi.synchronousScans,
+                        "only a quick asynchronous refusal is retried");
+      if (phone) runner.expectTrue(portalRunning && portalNetworks == int(retry), "portal uses the final scan list");
+      state.exit(core);
+    }
+  }
+  for (const bool touch : {false, true}) {
+    prepare(SyncMode::FileTransfer);
+    WiFi.scanCount = WIFI_SCAN_FAILED;
+    papyrix::NetworkState state(renderer);
+    openPhoneSetup(state);
+    delay(500);
+    pushBack(touch);
+    state.update(core);
+    delay(1000);
+    state.update(core);
+    runner.expectTrue(WiFi.asyncScans == 1 && !WiFi.apStarts && WiFi.getMode() == WIFI_OFF,
+                      "Back cancels a due retry before it can start a scan or hotspot");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::NtpSync);
+    WiFi.syncFailureDelay = 1;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    delay(5000);
+    state.update(core);
+    WiFi.scanCount = 1;
+    delay(500);
+    state.update(core);
+    runner.expectTrue(WiFi.asyncScans == 2 && WiFi.synchronousScans == 1,
+                      "a fast fallback refusal has its own timer after a slow empty scan");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::NtpSync);
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    state.update(core);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      delay(500);
+      state.update(core);
+    }
+    runner.expectTrue(WiFi.asyncScans == 3 && WiFi.synchronousScans == 3,
+                      "genuinely empty lists keep two retries with synchronous fallback");
+    WiFi.syncFailureDelay = 60001;
+    press(state, Button::Right);
+    state.update(core);
+    delay(500);
+    state.update(core);
+    runner.expectTrue(WiFi.asyncScans == 4 && WiFi.synchronousScans == 4, "a fallback timeout is not an empty list");
+    state.exit(core);
+  }
+
   {
     prepare(SyncMode::FileTransfer);
     store.clearAll();
@@ -156,14 +276,17 @@ int main(int argc, char** argv) {
     WiFi.failAP = true;
     papyrix::NetworkState state(renderer);
     openPhoneSetup(state);
+    exhaustRefusals(state);
     runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "failed phone hotspot leaves the radio off");
     WiFi.failAP = false;
     failPortal = true;
     press(state, Button::Center);
+    exhaustRefusals(state);
     state.update(core);
     runner.expectTrue(!portalRunning && WiFi.getMode() == WIFI_OFF, "portal startup failure stops the hotspot");
     failPortal = false;
     press(state, Button::Center);
+    exhaustRefusals(state);
     state.update(core);
     runner.expectTrue(portalRunning, "manual phone entry remains available when scanning fails");
     submitted = true;
@@ -322,7 +445,11 @@ int main(int argc, char** argv) {
     papyrix::NetworkState state(renderer);
     state.enter(core);
     press(state, Button::Center);
-    runner.expectTrue(portalRunning, "immediate scan failure starts phone setup in the selection frame");
+    runner.expectTrue(!portalRunning && !WiFi.apStarts, "an immediate refusal keeps phone setup in scan mode");
+    capture(state, "phone-scan-retry.pbm");
+    exhaustRefusals(state);
+    runner.expectTrue(portalRunning && WiFi.asyncScans == 4 && WiFi.apStarts == 1 && portalNetworks == 0,
+                      "phone setup offers manual input after three refused retries");
     state.exit(core);
   }
   for (const bool cancel : {true, false}) {
@@ -374,6 +501,7 @@ int main(int argc, char** argv) {
     WiFi.scannedEncryption = WIFI_AUTH_WPA2_PSK;
     papyrix::NetworkState state(renderer);
     state.enter(core);
+    state.update(core);
     press(state, Button::Center);
     for (int i = 0; i < 8; ++i) press(state, Button::Center);
     pushTap(ui::KeyboardView{}.keyBounds(0, 8, renderer.getScreenWidth(), THEME.screenMarginSide));

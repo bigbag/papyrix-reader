@@ -38,8 +38,8 @@ class WifiRadio {
 
   // WiFi scanning
   Result<void> startScan();
-  bool isScanComplete() const;
-  int getScanResults(WifiNetwork* out, int maxCount, bool synchronousFallback = true);
+  // Return WIFI_SCAN_RUNNING until the network count is available.
+  Result<int> pollScan(WifiNetwork* out, int maxCount, bool synchronousFallback = true);
 
   // Access Point mode
   Result<void> startAP(const char* ssid, const char* password = nullptr);
@@ -52,6 +52,7 @@ class WifiRadio {
   bool connected_ = false;
   bool apMode_ = false;
   bool scanInProgress_ = false;
+  uint32_t scanStartedAt_ = 0;
 };
 
 class WifiSession final {

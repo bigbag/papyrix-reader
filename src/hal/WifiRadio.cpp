@@ -22,6 +22,11 @@ extern "C" esp_err_t papyrix_stop_default_event_worker();
 namespace papyrix::hal {
 
 namespace {
+Error scanFailure(uint32_t startedAt) {
+  constexpr uint32_t refusalWindowMs = 5000;
+  return static_cast<uint32_t>(millis() - startedAt) < refusalWindowMs ? Error::IOError : Error::Timeout;
+}
+
 bool applyTxPowerLimit() {
 #if PAPYRIX_TARGET_STICKY
   const auto result = esp_wifi_set_max_tx_power(WIFI_POWER_17dBm);
@@ -175,49 +180,36 @@ Result<void> WifiRadio::startScan() {
 
   LOG_INF(TAG, "Starting WiFi scan...");
   WiFi.scanDelete();
-  int16_t result = WiFi.scanNetworks(true);  // Async scan
-  if (result == WIFI_SCAN_FAILED) {
+  scanStartedAt_ = millis();
+  scanInProgress_ = WiFi.scanNetworks(true) != WIFI_SCAN_FAILED;
+  if (!scanInProgress_) {
     LOG_ERR(TAG, "Failed to start scan");
-    return ErrVoid(Error::IOError);
+    return ErrVoid(scanFailure(scanStartedAt_));
   }
-  scanInProgress_ = true;
   return Ok();
 }
 
-bool WifiRadio::isScanComplete() const {
-  if (!scanInProgress_) {
-    return true;
-  }
-
+Result<int> WifiRadio::pollScan(WifiNetwork* out, int maxCount, bool synchronousFallback) {
+  if (!out || maxCount <= 0 || !scanInProgress_) return Err<int>(Error::InvalidOperation);
   int16_t result = WiFi.scanComplete();
-  return result != WIFI_SCAN_RUNNING;
-}
-
-int WifiRadio::getScanResults(WifiNetwork* out, int maxCount, bool synchronousFallback) {
-  if (!out || maxCount <= 0 || !scanInProgress_) {
-    return 0;
-  }
-
-  int16_t result = WiFi.scanComplete();
-  if (result == WIFI_SCAN_RUNNING) {
-    return 0;
-  }
+  if (result == WIFI_SCAN_RUNNING) return Ok(WIFI_SCAN_RUNNING);
 
   scanInProgress_ = false;
 
-  if (result == WIFI_SCAN_FAILED || result < 0) {
+  if (result < 0) {
     LOG_ERR(TAG, "Scan failed");
-    return 0;
+    return Err<int>(scanFailure(scanStartedAt_));
   }
 
   if (result == 0 && synchronousFallback) {
     LOG_INF(TAG, "Async scan returned 0 networks, retrying synchronously");
     WiFi.scanDelete();
+    scanStartedAt_ = millis();
     result = WiFi.scanNetworks(false, false, false, 500);
-    if (result == WIFI_SCAN_FAILED || result < 0) {
+    if (result < 0) {
       LOG_ERR(TAG, "Synchronous scan fallback failed: %d", static_cast<int>(result));
       WiFi.scanDelete();
-      return 0;
+      return Err<int>(scanFailure(scanStartedAt_));
     }
   }
 
@@ -263,7 +255,7 @@ int WifiRadio::getScanResults(WifiNetwork* out, int maxCount, bool synchronousFa
 
   LOG_INF(TAG, "Scan found %d networks (raw=%d)", count, rawCount);
   WiFi.scanDelete();
-  return count;
+  return Ok(count);
 }
 
 Result<void> WifiRadio::startAP(const char* ssid, const char* password) {

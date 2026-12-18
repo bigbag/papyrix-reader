@@ -71,12 +71,13 @@ class NetworkState : public State {
   bool goCalibreSync_;
   bool goApp_;
   StateId returnState_ = StateId::AppLauncher;
-  uint8_t scanRetryCount_ = 0;
-  uint32_t scanRetryAt_ = 0;
+  uint8_t emptyScanRetries_ = 0;
+  uint8_t refusedScanRetries_ = 0;
+  bool scanRetryPending_ = false;
+  uint32_t scanRetryStarted_ = 0;
   uint32_t connectStartedAt_ = 0;
   int8_t autoConnectIndex_ = -1;
   bool connectionStarted_ = false;
-  static constexpr uint8_t MAX_SCAN_RETRIES = 2;
 
   // Screen handlers
   void handleModeSelect(Core& core, Button button);
@@ -94,6 +95,9 @@ class NetworkState : public State {
 
   // Actions
   void startWifiScan(Core& core);
+  void requestWifiScan(Core& core);
+  void updateWifiScan(Core& core);
+  void retryWifiScan(bool refused);
   void refreshSavedNetworks();
   void startEdit(const char* ssid);
   void connectToNetwork(Core& core, const char* ssid, const char* password);

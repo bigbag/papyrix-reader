@@ -115,7 +115,8 @@ int main() {
       papyrix::hal::WifiRadio radio;
       runner.expectTrue(radio.startScan().ok(), "duplicate SSID scan starts");
       papyrix::hal::WifiNetwork result[2]{};
-      runner.expectTrue(radio.getScanResults(result, 2) == 1 && result[0].secured && result[0].rssi == -30,
+      const auto count = radio.pollScan(result, 2);
+      runner.expectTrue(count.ok() && *count == 1 && result[0].secured && result[0].rssi == -30,
                         "any protected access point protects the shared SSID regardless of scan order");
       radio.shutdown();
     }
@@ -125,7 +126,8 @@ int main() {
     papyrix::hal::WifiRadio radio;
     radio.startScan();
     papyrix::hal::WifiNetwork result[1]{};
-    radio.getScanResults(result, 1);
+    const auto count = radio.pollScan(result, 1);
+    runner.expectTrue(count.ok() && *count == 0, "a completed empty scan is not an error");
     runner.expectEq(1, WiFi.synchronousScans, "ordinary empty scans retain the synchronous fallback");
     radio.shutdown();
   }

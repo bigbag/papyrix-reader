@@ -23,6 +23,7 @@ namespace papyrix {
 
 namespace {
 constexpr const char* AP_SSID = "PapyriX";
+constexpr uint32_t SCAN_RETRY_DELAY_MS = 500;
 }  // namespace
 
 NetworkState::NetworkState(GfxRenderer& renderer)
@@ -59,8 +60,7 @@ void NetworkState::enter(Core& core) {
   wifiListView_.phoneSetup = false;
   goCalibreSync_ = false;
   goApp_ = false;
-  scanRetryCount_ = 0;
-  scanRetryAt_ = 0;
+  wifiListView_.setScanning(false);
   autoConnectIndex_ = -1;
   connectionStarted_ = false;
   selectedSSID_[0] = '\0';
@@ -88,6 +88,7 @@ void NetworkState::exit(Core& core) {
   stopWebServer(core);
   portal_.reset();
   setupView_ = {};
+  wifiListView_.setScanning(false);
   keyboardView_.clear();
 
   // Don't shutdown WiFi if transitioning to CalibreSync or app that needs connection
@@ -264,48 +265,6 @@ StateTransition NetworkState::update(Core& core) {
     }
   }
 
-  // Check for deferred scan retry
-  if (scanRetryAt_ != 0 && millis() >= scanRetryAt_) {
-    scanRetryAt_ = 0;
-    if (currentScreen_ != NetworkScreen::WifiList) {
-      scanRetryCount_ = 0;
-    } else if (core.wifi.startScan().ok()) {
-      wifiListView_.setScanning(true, tr(SCANNING));
-      needsRender_ = true;
-    } else {
-      wifiListView_.setScanning(false);
-      needsRender_ = true;
-    }
-  }
-
-  // Check for scan completion (skip while retry is pending)
-  if (currentScreen_ == NetworkScreen::WifiList && wifiListView_.scanning && scanRetryAt_ == 0) {
-    if (core.wifi.isScanComplete()) {
-      hal::WifiNetwork networks[ui::WifiListView::MAX_NETWORKS];
-      int count = core.wifi.getScanResults(networks, ui::WifiListView::MAX_NETWORKS, !wifiListView_.phoneSetup);
-
-      if (!wifiListView_.phoneSetup && count == 0 && scanRetryCount_ < MAX_SCAN_RETRIES) {
-        scanRetryCount_++;
-        LOG_DBG(TAG, "Scan returned 0 results, retry %d/%d", scanRetryCount_, MAX_SCAN_RETRIES);
-        wifiListView_.setScanning(true, tr(INITIALIZING_WIFI));
-        scanRetryAt_ = millis() + 500;
-        needsRender_ = true;
-        return StateTransition::stay(StateId::Network);
-      }
-
-      wifiListView_.clear();
-      for (int i = 0; i < count; i++) {
-        // Convert RSSI to percentage (roughly -100 to -30 dBm -> 0-100%)
-        int signal = constrain(map(networks[i].rssi, -100, -30, 0, 100), 0, 100);
-        wifiListView_.addNetwork(networks[i].ssid, signal, networks[i].secured);
-      }
-
-      scanRetryCount_ = 0;
-      wifiListView_.setScanning(false);
-      needsRender_ = true;
-    }
-  }
-
   Event e;
   while (!goBack_ && !goCalibreSync_ && !goApp_ && core.events.pop(e)) {
     if (e.type == EventType::Tap) {
@@ -363,6 +322,7 @@ StateTransition NetworkState::update(Core& core) {
     }
   }
   if (!goBack_ && !goCalibreSync_ && !goApp_) {
+    if (currentScreen_ == NetworkScreen::WifiList && wifiListView_.scanning) updateWifiScan(core);
     if (wifiListView_.phoneSetup && currentScreen_ == NetworkScreen::WifiList && !wifiListView_.scanning)
       startPhoneSetup(core);
     if (portal_) {
@@ -762,6 +722,7 @@ void NetworkState::handleForgetPrompt(Core& core, Button button) {
 }
 
 void NetworkState::handleWifiList(Core& core, Button button) {
+  if (button == Button::Back) wifiListView_.setScanning(false);
   if (wifiListView_.phoneSetup) {
     if (button == Button::Back) cancelPhoneSetup(core);
     return;
@@ -802,6 +763,7 @@ void NetworkState::handleWifiList(Core& core, Button button) {
       break;
 
     case Button::Right:
+      if (wifiListView_.scanning) break;
       startWifiScan(core);
       needsRender_ = true;
       break;
@@ -994,16 +956,63 @@ void NetworkState::startWifiScan(Core& core) {
   LOG_INF(TAG, "Starting WiFi scan");
   connectingFromSaved_ = false;
 
-  scanRetryCount_ = 0;
-  scanRetryAt_ = 0;
+  emptyScanRetries_ = 0;
+  refusedScanRetries_ = 0;
   wifiListView_.clear();
-  wifiListView_.setScanning(true, tr(SCANNING));
+  requestWifiScan(core);
+}
 
-  auto result = core.wifi.startScan();
-  if (!result.ok()) {
-    LOG_ERR(TAG, "Failed to start scan");
+void NetworkState::requestWifiScan(Core& core) {
+  scanRetryPending_ = false;
+  const auto result = core.wifi.startScan();
+  if (result.err == Error::IOError) {
+    retryWifiScan(true);
+  } else {
+    wifiListView_.setScanning(result.ok(), tr(SCANNING));
+  }
+}
+
+void NetworkState::retryWifiScan(bool refused) {
+  auto& retries = refused ? refusedScanRetries_ : emptyScanRetries_;
+  const uint8_t limit = refused ? 3 : 2;
+  if (retries < limit) {
+    ++retries;
+    scanRetryPending_ = true;
+    scanRetryStarted_ = millis();
+    wifiListView_.setScanning(true, tr(INITIALIZING_WIFI));
+  } else {
     wifiListView_.setScanning(false);
   }
+}
+
+void NetworkState::updateWifiScan(Core& core) {
+  if (scanRetryPending_) {
+    if (static_cast<uint32_t>(millis() - scanRetryStarted_) < SCAN_RETRY_DELAY_MS) return;
+    requestWifiScan(core);
+    if (scanRetryPending_ || !wifiListView_.scanning) return;
+  }
+
+  hal::WifiNetwork networks[ui::WifiListView::MAX_NETWORKS];
+  const auto result = core.wifi.pollScan(networks, ui::WifiListView::MAX_NETWORKS, !wifiListView_.phoneSetup);
+  if (!result.ok()) {
+    if (result.err == Error::IOError)
+      retryWifiScan(true);
+    else
+      wifiListView_.setScanning(false);
+    return;
+  }
+  const int count = *result;
+  if (count == WIFI_SCAN_RUNNING) return;
+  if (count == 0 && !wifiListView_.phoneSetup) {
+    retryWifiScan(false);
+    return;
+  }
+
+  for (int i = 0; i < count; ++i) {
+    const int signal = constrain(map(networks[i].rssi, -100, -30, 0, 100), 0, 100);
+    wifiListView_.addNetwork(networks[i].ssid, signal, networks[i].secured);
+  }
+  wifiListView_.setScanning(false);
 }
 
 void NetworkState::connectToNetwork(Core& core, const char* ssid, const char* password) {
