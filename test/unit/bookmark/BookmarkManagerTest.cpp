@@ -145,6 +145,13 @@ static void test_bookmark_recovery() {
   Bookmark unread{};
   assert(BookmarkManager::load(storage, "/cache", &unread, 1) < 0);
   assert(save(0) && page() == -1);
+  SdMan.reset();
+  assert(save(1));
+  assert(SdMan.rename("/cache/bookmarks.bin", "/cache/bookmarks.bin.tmp"));
+  SdMan.registerFile("/cache/bookmarks.bin", "");
+  assert(page() == 45);
+  mark.sectionPage = 61;
+  assert(save(1) && page() == 61);
 }
 
 int main() {

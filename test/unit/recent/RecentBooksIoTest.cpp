@@ -194,5 +194,16 @@ int main() {
   store.add("/c.epub", "Another title", "C");
   runner.expectTrue(store.clearAndSave() && store.load() && store.books().empty(),
                     "a shorter recovery record excludes bytes from the previous list");
+
+  SdMan.reset();
+  SdMan.setFileExists("/first.epub", true);
+  store.add("/first.epub", "First", "");
+  runner.expectTrue(SdMan.rename(recentFile.c_str(), recentTmp.c_str()), "stage first recent list");
+  SdMan.registerFile(recentFile, "");
+  runner.expectTrue(store.load() && listContains(store.books(), "/first.epub"), "recover first publication");
+  store.add("/next.epub", "Next", "");
+  runner.expectTrue(store.load() && listContains(store.books(), "/first.epub") &&
+                        listContains(store.books(), "/next.epub"),
+                    "the next save retains the recovered book");
   return runner.allPassed() ? 0 : 1;
 }

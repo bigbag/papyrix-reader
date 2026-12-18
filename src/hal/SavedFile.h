@@ -14,7 +14,10 @@ class SavedFile {
     while (slot.size() - nameStart + 4 <= 255) {
       FsFile current, backup, tmp;
       if (!probe(slot, current) || !probe(slot + ".bak", backup) || !probe(slot + ".tmp", tmp)) return;
-      if (current && (current.size() || (!backup && readable_.empty()))) {
+      // exFAT syncs an empty destination before it links the first saved record.
+      if (current && !current.size() && !backup && tmp && readable_.empty()) {
+        readable_ = slot + ".tmp";
+      } else if (current && (current.size() || (!backup && readable_.empty()))) {
         readable_ = slot;
       } else if (backup && (backup.size() || readable_.empty())) {
         readable_ = slot + ".bak";

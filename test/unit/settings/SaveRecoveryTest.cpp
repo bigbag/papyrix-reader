@@ -79,8 +79,19 @@ int main() {
     }
   }
   SdMan.reset();
+  assert(save());
+  assert(SdMan.rename(path, "/book/progress.bin.tmp"));
+  assert(page() == 0);  // A temporary file alone does not prove that publication started.
+  SdMan.registerFile(path, "");
+  assert(page() == 55);
+  progress.sectionPage = 63;
+  assert(save() && page() == 63);
+  assert(SdMan.exists(path) && SdMan.exists("/book/progress.bin.tmp"));
+  SdMan.reset();
+  progress.sectionPage = 55;
   SdMan.registerFile("/book/progress.bin.bak", std::string("\3\0\12\0", 4));
   SdMan.registerFile(path, "");
+  SdMan.registerFile("/book/progress.bin.tmp", std::string("\3\0\14\0", 4));
   SdMan.setOpenFailCount(1);
   assert(page() == 10);
   SdMan.setOpenFileForReadFailCount(1);
