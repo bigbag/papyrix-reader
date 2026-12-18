@@ -37,7 +37,7 @@ static esp_err_t enablePowerButtonWakeup(const board::BoardProfile& profile, uin
 
 [[noreturn]] void enterDeepSleepWithHardwareShutdown(bool externalPower) {
   inputManager.stopSampling();
-#if PAPYRIX_TARGET_MURPHY_M4
+#if PAPYRIX_CAP_TOUCH
   if (!board::stopTouchAcquisition()) {
     LOG_ERR("POWER", "Touch task does not stop; restart without hardware shutdown");
     esp_restart();

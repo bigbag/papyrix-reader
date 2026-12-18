@@ -72,6 +72,21 @@ void Input::poll() {
   pollTouch();
 }
 
+void Input::waitForNextPoll(unsigned long ms) const {
+#if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
+  if (touchBackend_.available()) {
+    while (ms > 0) {
+      const auto slice = ms < TOUCH_POLL_INTERVAL_MS ? ms : TOUCH_POLL_INTERVAL_MS;
+      delay(slice);
+      if (board::consumeTouchEdge() || tapClassifier_.active()) break;
+      ms -= slice;
+    }
+    return;
+  }
+#endif
+  delay(ms);
+}
+
 void Input::setPageButtonsBlocked(const bool blocked) { mappedInputManager.setPageButtonsBlocked(blocked); }
 
 void Input::checkButton(Button btn, uint8_t mask) {

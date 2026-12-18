@@ -832,6 +832,7 @@ void loop() {
   // Increase delay after idle to save power (~4x less CPU load)
   // Idea: https://github.com/crosspoint-reader/crosspoint-reader/commit/0991782 by @ngxson (https://github.com/ngxson)
   const auto loopDelayMs = papyrix::core.cpu.loopDelayMs();
-  delay(inputManager.isSampling() ? loopDelayMs
-                                  : std::min<unsigned long>(loopDelayMs, InputManager::IDLE_SAMPLE_INTERVAL_MS));
+  papyrix::core.input.waitForNextPoll(
+      inputManager.isSampling() ? loopDelayMs
+                                : std::min<unsigned long>(loopDelayMs, InputManager::IDLE_SAMPLE_INTERVAL_MS));
 }

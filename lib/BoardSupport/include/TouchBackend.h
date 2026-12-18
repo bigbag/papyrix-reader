@@ -34,6 +34,7 @@ uint32_t touchInvalidationRevision();
 bool pauseTouchForDisplayReset();
 bool resumeTouchAfterDisplayReset();
 bool stopTouchAcquisition();
+bool consumeTouchEdge();
 
 struct TouchSample {
   bool fresh = false;
@@ -61,6 +62,7 @@ class TapClassifier {
   TapFrame update(const TouchSample& sample, uint32_t nowMs, bool enabled, bool refreshActive,
                   uint8_t orientationRevision);
   void resetAfterWake();
+  bool active() const { return active_; }
 
  private:
   TapFrame cancelActive(uint32_t nowMs, bool ignoreUntilIdle);

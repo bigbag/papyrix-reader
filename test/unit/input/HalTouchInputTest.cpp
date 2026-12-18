@@ -1,5 +1,7 @@
+#include <Arduino.h>
 #include <InputManager.h>
 #include <MappedInputManager.h>
+#include <TargetConfig.h>
 #include <Wire.h>
 
 #if PAPYRIX_TARGET_MURPHY_M4
@@ -41,6 +43,25 @@ int main() {
   };
   Event event{};
   poll(0);
+#if !PAPYRIX_TARGET_MURPHY_M4
+  constexpr int irq = PAPYRIX_TARGET_STICKY ? 21 : 10;
+  const auto waitMs = [&]() {
+    const auto start = millis();
+    input.waitForNextPoll(50);
+    return millis() - start;
+  };
+  runner.expectEq(50UL, waitMs(), "idle polling retains the full delay without a report");
+  runner.expectTrue(testInterruptHandlers[irq] != nullptr, "GT911 listens on the board interrupt pin");
+  if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
+  runner.expectEq(10UL, waitMs(), "a short interrupt pulse wakes the next poll");
+  input.poll();
+  runner.expectFalse(queue.pop(event), "an interrupt without a report does not emit a gesture");
+  runner.expectEq(50UL, waitMs(), "one pulse does not keep the reader awake");
+  if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
+  input.waitForNextPoll(10);
+  input.poll();
+  runner.expectEq(50UL, waitMs(), "an active poll consumes its own interrupt");
+#endif
   poll(0x90);
   poll(0);
   runner.expectFalse(queue.pop(event), "held Home does not emit an early Back or Tap");
@@ -61,6 +82,9 @@ int main() {
   poll(0x81);
   runner.expectFalse(queue.pop(event), "first contact after a refresh holds events until release");
   runner.expectTrue(input.hasPendingInteraction(), "a held contact prevents Clock standby");
+#if !PAPYRIX_TARGET_MURPHY_M4
+  runner.expectEq(10UL, waitMs(), "a pending release keeps active polling");
+#endif
   poll(0);
   runner.expectFalse(queue.pop(event), "unchanged held contact emits nothing");
   runner.expectTrue(input.hasPendingInteraction(), "an unchanged contact still prevents Clock standby");
@@ -85,10 +109,22 @@ int main() {
   runner.expectFalse(input.hasPendingInteraction(), "a canceled gesture does not block Clock after release");
   runner.expectEq(static_cast<uint32_t>(millis()) - lastTapMs, input.userIdleTimeMs(),
                   "a suppressed contact does not restore the light");
-#if PAPYRIX_TARGET_MURPHY_M4
+#if !PAPYRIX_TARGET_MURPHY_M4
+  poll(0x81);
+  runner.expectEq(10UL, waitMs(), "new contact resumes active polling");
+  Wire.setPresent(0x5D, false);
+  testManualMillisValue += board::TapClassifier::STALE_CONTACT_MS;
+  input.poll();
+  runner.expectEq(50UL, waitMs(), "a disconnected controller cannot hold fast polling");
+  runner.expectFalse(queue.pop(event), "a stale contact is not a tap");
+#else
   fixture.releaseForStop();
 #endif
   input.shutdown();
+#if !PAPYRIX_TARGET_MURPHY_M4
+  runner.expectTrue(testInterruptHandlers[irq] == nullptr, "shutdown detaches the GT911 interrupt");
+  runner.expectEq(50UL, waitMs(), "shutdown restores normal waits");
+#endif
   cleanupMockTasks();
   testManualMillisEnabled = false;
   return runner.allPassed() ? 0 : 1;

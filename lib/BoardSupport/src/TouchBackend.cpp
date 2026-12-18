@@ -22,6 +22,11 @@ namespace {
 int16_t absolute(int16_t value) { return value < 0 ? static_cast<int16_t>(-value) : value; }
 std::atomic<uint32_t> gTouchSuppressionRevision{0};
 std::atomic<uint32_t> gTouchInvalidationRevision{0};
+#if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
+int8_t gTouchIrq = kPinUnused;
+std::atomic<uint32_t> gTouchEdge{0};
+void IRAM_ATTR onTouchEdge() { gTouchEdge.store(1, std::memory_order_relaxed); }
+#endif
 
 }  // namespace
 
@@ -55,9 +60,22 @@ bool resumeTouchAfterDisplayReset() {
 #endif
 }
 
+bool consumeTouchEdge() {
+#if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
+  return gTouchEdge.exchange(0, std::memory_order_relaxed) != 0;
+#else
+  return false;
+#endif
+}
+
 bool stopTouchAcquisition() {
 #if PAPYRIX_TARGET_MURPHY_M4
   return ft6336uBackend().shutdown();
+#elif PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
+  if (gTouchIrq != kPinUnused) detachInterrupt(gTouchIrq);
+  gTouchIrq = kPinUnused;
+  gTouchEdge.store(0, std::memory_order_relaxed);
+  return true;
 #else
   return true;
 #endif
@@ -229,9 +247,15 @@ bool TouchBackend::begin(const BoardProfile& profile) {
   if (config_.controller == TouchController::Ft6336u) available_ = ft6336uBackend().begin(profile);
 #else
   if (config_.controller == TouchController::Gt911) {
+    stopTouchAcquisition();
     enableTouch(config_);
     available_ = beginGt911();
-    if (!available_) shutdown();
+    if (!available_) {
+      shutdown();
+    } else if (config_.irq != kPinUnused) {
+      gTouchIrq = config_.irq;
+      attachInterrupt(gTouchIrq, onTouchEdge, CHANGE);
+    }
   }
 #endif
 #endif
@@ -259,9 +283,8 @@ RawTouchSample TouchBackend::poll() {
 void TouchBackend::shutdown() {
 #if PAPYRIX_CAP_TOUCH
   if (config_.controller == TouchController::None) return;
-#if PAPYRIX_TARGET_MURPHY_M4
   if (!stopTouchAcquisition()) return;
-#else
+#if !PAPYRIX_TARGET_MURPHY_M4
   if (config_.rst != kPinUnused) {
     pinMode(config_.rst, OUTPUT);
     digitalWrite(config_.rst, LOW);

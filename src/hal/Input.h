@@ -31,6 +31,7 @@ class Input {
 
   // Call each frame to check buttons and push events
   void poll();
+  void waitForNextPoll(unsigned long ms) const;
   void setPageButtonsBlocked(bool blocked);
   void cancelTouchGesture();
 
