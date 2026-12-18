@@ -16,6 +16,7 @@ HARNESS = r'''
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <SDStartupError.h>
 #include "apps/ClockPower.h"
 #define LOG_INF(...)
 #define LOG_DBG(...)
@@ -25,6 +26,11 @@ HARNESS = r'''
 int mounts, settingsReads, fileWrites, coreStarts, timerCycles, uiStarts, readerStarts;
 int serialStarts, delayMs, normalStarts, panelBegins, panelRetries, splashes;
 bool storageOk = true, flashOk = true, boardOk = true, panelOk = true, timerSleeps = true;
+struct {
+  papyrix::sd::StartupError startupError() const {
+    return storageOk ? papyrix::sd::StartupError::None : papyrix::sd::StartupError::Communication;
+  }
+} SdMan;
 struct Sleeping {};
 struct { uint8_t app_elf_sha256[32]{}; } descriptor;
 auto esp_app_get_description() { return &descriptor; }
@@ -228,8 +234,13 @@ int main() {
       assert(panelBegins == 0 && panelRetries == 0);
     }
   }
+  prepare(); testWakeCause = ESP_SLEEP_WAKEUP_GPIO; storageOk = false; setup();
+  assert(stateMachine.current == StateId::Error && !std::strcmp(core.buf.text, "SD card I/O error"));
+  prepare(); testWakeCause = ESP_SLEEP_WAKEUP_GPIO; flashOk = false; setup();
+  assert(stateMachine.current == StateId::Error && std::strstr(core.buf.text, "Clock"));
   prepare(); timerSleeps = false; timerResult = StandbyResult::DisplayError; storageOk = false; setup();
   assert(stateMachine.current == StateId::Error && core.input.ready);
+  assert(std::strstr(core.buf.text, "display"));
   assert(panelBegins == 0 && panelRetries == 0);
 
   prepare(); timerSleeps = false; timerResult = StandbyResult::TimeRequired; setup();
@@ -287,6 +298,7 @@ def main():
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++17",
             f"-I{path}", f"-I{ROOT / 'test/mocks'}", f"-I{ROOT / 'src'}",
+            f"-I{ROOT / 'lib/SDCardManager/include'}",
             f"-I{ROOT / 'lib/BoardSupport/include'}", f"-I{ROOT / 'lib/EInkDisplay/include'}",
             f"-I{ROOT / 'lib/uzlib/src'}", str(path / "boot.cpp"),
             str(ROOT / "src/apps/ClockPower.cpp"), str(path / "crc32.o"), "-o", str(path / "boot"),

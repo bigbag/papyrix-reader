@@ -8,7 +8,73 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
+SPI_HARNESS = r'''
+#include <cassert>
+#include <BoardProfiles.h>
+#include <SDStartupError.h>
+#define LOG_INF(...)
+#define LOG_ERR(...)
+namespace papyrix::board {
+struct HardwareIdentity {
+  static HardwareIdentity instance() { return {}; }
+  const auto& profile() const { return bootProfile(); }
+};
+}
+using papyrix::sd::StartupError;
+constexpr int SD_CARD_ERROR_CMD0 = 1, SD_CARD_ERROR_INVALID_CARD_CONFIG = 9, SHARED_SPI = 0;
+struct {
+  bool fail = true, active = false;
+  bool begin(int sck, int miso, int mosi, int cs) {
+    const auto& p = papyrix::board::bootProfile();
+    assert(sck == p.display.sclk && miso == p.storage.spiMiso && mosi == p.display.mosi && cs == p.display.cs);
+    active = true;
+    return !fail;
+  }
+  void end() { active = false; }
+} SPI;
+struct SdSpiConfig {
+  SdSpiConfig(int pin, int mode, uint32_t hz) {
+    assert(pin == papyrix::board::bootProfile().storage.spiCs && mode == SHARED_SPI && hz == EXPECT_HZ);
+  }
+};
+struct SDCardManager {
+  bool initialized = false;
+  StartupError startupError_ = StartupError::None;
+  bool begin();
+  void end();
+  struct {
+    int code = 0;
+    bool card = false, volume = false;
+    bool cardBegin(SdSpiConfig) { assert(SPI.active && !SPI.fail); return card; }
+    bool volumeBegin() { assert(card); return volume; }
+    int sdErrorCode() { return code; }
+    void end() {}
+  } sd;
+};
+@MOUNT@
+int main() {
+  SDCardManager m;
+  auto fail = [&](int code, StartupError expected) {
+    m.sd.code = code;
+    assert(!m.begin() && m.startupError_ == expected);
+  };
+  fail(0, StartupError::Controller);
+  assert(!SPI.active);
+  SPI.fail = false;
+  fail(SD_CARD_ERROR_CMD0, StartupError::NoResponse);
+  fail(3, StartupError::Communication);
+  m.sd.card = true;
+  fail(3, StartupError::Communication);
+  fail(0, StartupError::Filesystem);
+  m.sd.volume = true;
+  m.sd.code = 3;
+  assert(m.begin() && m.startupError_ == StartupError::None);
+}
+'''
+
 HARNESS = r'''
+#include <SDStartupError.h>
+using papyrix::sd::StartupError;
 #include <FsLib/FsVolume.h>
 #include <FsLib/FsFile.h>
 #include <FatLib/FatFormatter.h>
@@ -57,14 +123,16 @@ class Disk : public FsBlockDeviceInterface {
     std::memcpy(boot.data() + 54, "FAT16   ", 8);
     boot[510] = 0x55; boot[511] = 0xAA;
   }
-  bool begin(int) { return true; }
+  StartupError failure = StartupError::None;
+  bool begin(int) { failure = StartupError::None; return true; }
+  StartupError error() const { return failure; }
   bool isBusy() override { return false; }
   bool syncDevice() override { return true; }
   Sector_t sectorCount() override { return generated ? 0x800000 : 16385; }
   bool readSector(Sector_t sector, uint8_t* dst) override {
     lastRead = sector;
     if (sector == blockedSector) {
-      if (!allowedReads) return false;
+      if (!allowedReads) { failure = StartupError::Communication; return false; }
       --allowedReads;
     }
     if (sector >= sectorCount()) return false;
@@ -115,6 +183,7 @@ class SDCardManager {
  public:
   FsVolume sd;
   bool initialized = false;
+  StartupError startupError_ = StartupError::None;
   bool begin();
   void end();
   bool isMissing(const char* path);
@@ -143,10 +212,17 @@ int main() {
   sdmmc.partitioned = true;
   assert(manager.begin());
   manager.end();
+  sdmmc.blockedSector = 1;
+  assert(!manager.begin() && manager.startupError_ == StartupError::Communication);
+  sdmmc.blockedSector = ~Sector_t{0};
   sdmmc.formatted = false;
   const auto writes = sdmmc.writes;
   assert(!manager.begin());
+  assert(manager.startupError_ == StartupError::Filesystem);
   assert(sdmmc.writes == writes);
+  sdmmc.formatted = true;
+  assert(manager.begin() && manager.startupError_ == StartupError::None);
+  manager.end();
   for (bool exfat : {false, true}) {
     sdmmc.generated = true;
     sdmmc.image.clear();
@@ -273,6 +349,16 @@ def main():
     settings_reader = image[image.index("enum class SettingsRead"):image.index("static uint32_t settingsChecksum")]
     with tempfile.TemporaryDirectory(prefix="papyrix-sdmmc-mount-") as directory:
         path = Path(directory)
+        frequency = next(line for line in source.splitlines() if line.startswith("constexpr uint32_t SPI_FQ"))
+        (path / "spi.cpp").write_text(SPI_HARNESS.replace("@MOUNT@", frequency + "\n" + mount))
+        for target, hz in (("STICKY", 20000000), ("XTEINK_C3", 40000000)):
+            subprocess.run([
+                os.environ.get("CXX", "c++"), "-std=c++17", f"-DPAPYRIX_TARGET_{target}=1",
+                f"-DEXPECT_HZ={hz}", "-Ilib/BoardSupport/include", "-Ilib/EInkDisplay/include",
+                "-Ilib/BatteryMonitor/include", "-Ilib/SDCardManager/include",
+                "lib/BoardSupport/src/BoardProfiles.cpp", str(path / "spi.cpp"), "-o", str(path / "spi"),
+            ], cwd=ROOT, check=True)
+            subprocess.run([str(path / "spi")], check=True)
         (path / "mount.cpp").write_text(
             HARNESS.replace("@MOUNT@", mount).replace("@MISSING@", missing)
             .replace("@CLEANUP@", cleanup).replace("@SETTINGS_READER@", settings_reader))
@@ -283,6 +369,7 @@ def main():
             "-DENABLE_ARDUINO_FEATURES=0", "-DENABLE_ARDUINO_SERIAL=0", "-DENABLE_ARDUINO_STRING=0",
             "-DUSE_BLOCK_DEVICE_INTERFACE=1", "-DSPI_DRIVER_SELECT=3", "-DUSE_UTF8_LONG_NAMES=1",
             "-DDESTRUCTOR_CLOSES_FILE=1", "-O1", f"-I{ROOT / 'test/mocks'}",
+            f"-I{ROOT / 'lib/SDCardManager/include'}",
             "-include", str(path / "host.h"), f"-I{sdfat}", str(path / "mount.cpp"),
         ]
         command += [str(sdfat / folder / (name + ".cpp"))

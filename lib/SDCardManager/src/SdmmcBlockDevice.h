@@ -5,6 +5,7 @@
 #if PAPYRIX_CAP_SDMMC
 
 #include <BoardProfile.h>
+#include <SDStartupError.h>
 #include <SdFat.h>
 #include <sdmmc_cmd.h>
 
@@ -13,6 +14,7 @@ namespace papyrix::sd {
 class SdmmcBlockDevice : public FsBlockDeviceInterface {
  public:
   bool begin(const board::StorageConfig& config);
+  StartupError error() const { return error_; }
   void end() override;
 
   bool isBusy() override { return false; }
@@ -33,6 +35,7 @@ class SdmmcBlockDevice : public FsBlockDeviceInterface {
   board::StorageConfig config_{};
   uint8_t* dmaBuffer_ = nullptr;
   bool hostReady_ = false;
+  StartupError error_ = StartupError::None;
 };
 
 }  // namespace papyrix::sd

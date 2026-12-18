@@ -15,12 +15,16 @@
 namespace papyrix::sd {
 
 bool SdmmcBlockDevice::begin(const board::StorageConfig& config) {
+  error_ = StartupError::Controller;
   const bool fourBit = config.transport == board::StorageTransport::Sdmmc4Bit;
   if (!fourBit && config.transport != board::StorageTransport::Sdmmc1Bit) return false;
   if (config.powerPin < 0 || config.sdmmcClk < 0 || config.sdmmcCmd < 0 || config.sdmmcDat0 < 0 ||
       (fourBit && (config.sdmmcDat1 < 0 || config.sdmmcDat2 < 0 || config.sdmmcDat3 < 0)))
     return false;
-  if (hostReady_) return true;
+  if (hostReady_) {
+    error_ = StartupError::None;
+    return true;
+  }
 
   const auto plan = makeStorageMountPlan(config);
   if (!plan.controlsPowerPin) return false;
@@ -51,6 +55,7 @@ bool SdmmcBlockDevice::begin(const board::StorageConfig& config) {
   }
 
   for (int attempt = 0; attempt < 4; ++attempt) {
+    error_ = StartupError::Controller;
     if (hostReady_) {
       sdmmc_host_deinit();
       hostReady_ = false;
@@ -71,8 +76,15 @@ bool SdmmcBlockDevice::begin(const board::StorageConfig& config) {
     }
     card_ = {};
     const esp_err_t initResult = sdmmc_card_init(&host, &card_);
-    if (initResult != ESP_OK && card_.csd.capacity == 0) continue;
-    if (sdmmc_read_sectors(&card_, dmaBuffer_, 0, 1) == ESP_OK) return true;
+    if (initResult != ESP_OK && card_.csd.capacity == 0) {
+      error_ = initResult == ESP_ERR_TIMEOUT ? StartupError::NoResponse : StartupError::Communication;
+      continue;
+    }
+    if (sdmmc_read_sectors(&card_, dmaBuffer_, 0, 1) == ESP_OK) {
+      error_ = StartupError::None;
+      return true;
+    }
+    error_ = StartupError::Communication;
   }
 
   end();
@@ -111,7 +123,10 @@ bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t count) 
   while (count > 0) {
     const size_t transferCount = count > kMaxTransferSectors ? kMaxTransferSectors : count;
     const size_t bytes = transferCount * kSectorSize;
-    if (sdmmc_read_sectors(&card_, dmaBuffer_, sector, transferCount) != ESP_OK) return false;
+    if (sdmmc_read_sectors(&card_, dmaBuffer_, sector, transferCount) != ESP_OK) {
+      error_ = StartupError::Communication;
+      return false;
+    }
     memcpy(dst, dmaBuffer_, bytes);
     sector += transferCount;
     dst += bytes;

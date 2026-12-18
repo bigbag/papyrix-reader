@@ -124,7 +124,8 @@ void restoreRecoveryStorage(const BoardProfile& profile) {
     for (const int8_t pin : {profile.display.sclk, profile.display.mosi, profile.storage.spiMiso}) {
       if (pin != kPinUnused) gpio_hold_dis(static_cast<gpio_num_t>(pin));
     }
-    SPI.begin(profile.display.sclk, profile.storage.spiMiso, profile.display.mosi, profile.storage.spiCs);
+    if (!SPI.begin(profile.display.sclk, profile.storage.spiMiso, profile.display.mosi, profile.storage.spiCs))
+      SPI.end();
   } else if (profile.storage.powerPin != kPinUnused) {
     gpio_hold_dis(static_cast<gpio_num_t>(profile.storage.powerPin));
     pinMode(profile.storage.powerPin, OUTPUT);

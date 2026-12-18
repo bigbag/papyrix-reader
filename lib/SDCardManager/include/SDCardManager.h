@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SDStartupError.h>
 #include <SdFat.h>
 #include <TargetConfig.h>
 #include <WString.h>
@@ -13,6 +14,7 @@ class SDCardManager {
  public:
   SDCardManager();
   bool begin();
+  papyrix::sd::StartupError startupError() const { return startupError_; }
   void end();
   bool ready() const;
   std::vector<String> listFiles(const char* path = "/", int maxFiles = 200);
@@ -73,6 +75,7 @@ class SDCardManager {
   static SDCardManager instance;
 
   bool initialized = false;
+  papyrix::sd::StartupError startupError_ = papyrix::sd::StartupError::None;
 #if PAPYRIX_CAP_SDMMC
   FsVolume sd;
 #else

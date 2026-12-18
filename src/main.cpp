@@ -12,7 +12,6 @@
 #include <PowerPolicy.h>
 #include <SDCardManager.h>
 #include <SDPowerControl.h>
-#include <SPI.h>
 #include <TargetConfig.h>
 #include <builtinFonts/reader_2b.h>
 #include <builtinFonts/reader_bold_2b.h>
@@ -348,7 +347,7 @@ void applyThemeFonts() {
 }
 
 void showErrorScreen(const char* message) {
-  renderer.clearScreen(false);
+  renderer.clearScreen();
   renderer.drawCenteredText(UI_FONT_ID, 100, message, true, BOLD);
   renderer.displayBuffer();
 }
@@ -401,13 +400,10 @@ bool earlyInit() {
   papyrix::board::preparePanelProbe(papyrix::board::HardwareIdentity::instance().profile());
   papyrix::board::selectPanel(identity);
 
-  if (profile.storage.transport == papyrix::board::StorageTransport::Spi) {
-    SPI.begin(profile.display.sclk, profile.storage.spiMiso, profile.display.mosi, profile.display.cs);
-  }
   if (!SdMan.begin()) {
-    LOG_ERR(TAG, "SD card initialization failed");
+    const char* message = papyrix::sd::startupMessage(SdMan.startupError());
     setupDisplayAndFonts();
-    showErrorScreen("SD card error");
+    showErrorScreen(message);
     return false;
   }
 
@@ -508,6 +504,7 @@ void initUIMode(const papyrix::clock_app::ResumeRecord* clockResume = nullptr,
   stateMachine.registerState(&errorState);
 
   // Initialize core
+  const auto startupError = SdMan.startupError();
   auto result = papyrix::core.init();
   if (!result.ok()) {
     LOG_ERR(TAG, "Init failed: %s", papyrix::errorToString(result.err));
@@ -534,8 +531,12 @@ void initUIMode(const papyrix::clock_app::ResumeRecord* clockResume = nullptr,
       papyrix::core.pendingAppId = papyrix::APP_CLOCK;
       stateMachine.init(papyrix::core, papyrix::StateId::Network);
     } else {
-      snprintf(papyrix::core.buf.text, sizeof(papyrix::core.buf.text), "%s",
-               papyrix::clock_app::standbyErrorMessage(wakeResult));
+      const auto sdError = startupError != papyrix::sd::StartupError::None ? startupError : SdMan.startupError();
+      const bool mountFailed =
+          wakeResult == papyrix::clock_app::StandbyResult::StorageError && sdError != papyrix::sd::StartupError::None;
+      snprintf(
+          papyrix::core.buf.text, sizeof(papyrix::core.buf.text), "%s",
+          mountFailed ? papyrix::sd::startupMessage(sdError) : papyrix::clock_app::standbyErrorMessage(wakeResult));
       stateMachine.init(papyrix::core, papyrix::StateId::Error);
     }
     stateMachine.update(papyrix::core);

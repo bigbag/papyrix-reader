@@ -102,8 +102,8 @@ struct MockSPI {
   int sclkPin = -1, misoPin = -1, mosiPin = -1, selectPin = -1;
   bool active = false;
 
-  void begin(int sclk = -1, int miso = -1, int mosi = -1, int ssel = -1) {
-    if (active) return;
+  bool begin(int sclk = -1, int miso = -1, int mosi = -1, int ssel = -1) {
+    if (active) return true;
     if (sclk == -1 && miso == -1 && mosi == -1 && ssel == -1) {
 #if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_X4CLASSIC || PAPYRIX_TARGET_STICKY
       sclk = 12; miso = 13; mosi = 11; ssel = 10;
@@ -116,6 +116,7 @@ struct MockSPI {
     mosiPin = mosi;
     selectPin = ssel;
     active = true;
+    return true;
   }
   void end() { active = false; }
   void* bus() const { return active ? const_cast<MockSPI*>(this) : nullptr; }

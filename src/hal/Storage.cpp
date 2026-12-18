@@ -10,7 +10,7 @@ Result<void> Storage::init() {
   }
 
   if (!SdMan.begin()) {
-    return ErrVoid(Error::SdCardNotFound);
+    return ErrVoid(SdMan.startupError() == sd::StartupError::NoResponse ? Error::SdCardNotFound : Error::IOError);
   }
 
   mounted_ = true;

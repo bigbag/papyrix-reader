@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../lib/SDCardManager/include/SDStartupError.h"
 #include "SdFat.h"
 
 // Injection outcome for a queued rename() call. AfterMutation mirrors
@@ -19,6 +20,7 @@ class SDCardManager {
  public:
   SDCardManager() = default;
   bool begin() { return true; }
+  papyrix::sd::StartupError startupError() const { return papyrix::sd::StartupError::None; }
   void end() {}
   bool ready() const { return true; }
 

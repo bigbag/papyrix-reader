@@ -2,6 +2,7 @@
 
 #include <HardwareIdentity.h>
 #include <Logging.h>
+#include <SPI.h>
 
 #include <cstdint>
 #include <cstring>
@@ -25,16 +26,35 @@ SDCardManager::SDCardManager() : sd() {}
 
 bool SDCardManager::begin() {
   if (initialized) return true;
+  using papyrix::sd::StartupError;
+  const auto& profile = papyrix::board::HardwareIdentity::instance().profile();
+  const auto& storage = profile.storage;
 #if PAPYRIX_CAP_SDMMC
-  const auto& storage = papyrix::board::HardwareIdentity::instance().profile().storage;
   initialized = sdmmc.begin(storage) && (sd.begin(&sdmmc) || sd.begin(&sdmmc, true, 0));
+  startupError_ = sdmmc.error();
 #else
-  initialized = sd.begin(papyrix::board::HardwareIdentity::instance().profile().storage.spiCs, SPI_FQ);
+  if (!SPI.begin(profile.display.sclk, storage.spiMiso, profile.display.mosi, profile.display.cs)) {
+    SPI.end();
+    startupError_ = StartupError::Controller;
+    LOG_ERR(TAG, "%s", papyrix::sd::startupMessage(startupError_));
+    return false;
+  }
+  const bool cardReady = sd.cardBegin(SdSpiConfig(storage.spiCs, SHARED_SPI, SPI_FQ));
+  initialized = cardReady && sd.volumeBegin();
+  const auto code = sd.sdErrorCode();
+  if (!cardReady && code == SD_CARD_ERROR_INVALID_CARD_CONFIG)
+    startupError_ = StartupError::Controller;
+  else if (code == SD_CARD_ERROR_CMD0)
+    startupError_ = StartupError::NoResponse;
+  else
+    startupError_ = code ? StartupError::Communication : StartupError::None;
 #endif
   if (initialized) {
+    startupError_ = StartupError::None;
     LOG_INF(TAG, "SD card detected");
   } else {
-    LOG_ERR(TAG, "SD card not detected");
+    if (startupError_ == StartupError::None) startupError_ = StartupError::Filesystem;
+    LOG_ERR(TAG, "%s", papyrix::sd::startupMessage(startupError_));
 #if PAPYRIX_CAP_SDMMC
     sdmmc.end();
 #endif
