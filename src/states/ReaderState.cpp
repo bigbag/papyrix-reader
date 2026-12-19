@@ -795,6 +795,8 @@ void ReaderState::enter(Core& core) {
   pageCache_.reset();
   currentSpineIndex_ = 0;
   currentSectionPage_ = 0;  // Will be set to -1 after progress load if at start
+  tocView_.clear();
+  cachedChapterSpine_ = -1;
 
   // Read path from shared buffer if not already set
   if (contentPath_[0] == '\0' && core.buf.path[0] != '\0') {
@@ -2007,15 +2009,10 @@ void ReaderState::renderStatusBar(Core& core, int marginRight, int marginBottom,
   // EPUB resolution opens an .anchors file on SD, so we cache the page range over
   // which the resolved title is valid and only re-resolve when crossing a boundary.
   if (data.mode == Settings::StatusChapter && core.content.tocCount() > 0) {
-    bool needsUpdate;
     if (type == ContentType::Fb2) {
-      // FB2 TOC maps to sections (spines) — title can't change within a spine
-      needsUpdate = (currentSpineIndex_ != cachedChapterSpine_);
-    } else {
-      needsUpdate = (currentSpineIndex_ != cachedChapterSpine_ || currentSectionPage_ < cachedChapterStartPage_ ||
-                     currentSectionPage_ >= cachedChapterEndPage_);
-    }
-    if (needsUpdate) {
+      resolveFb2Chapters(core);
+    } else if (currentSpineIndex_ != cachedChapterSpine_ || currentSectionPage_ < cachedChapterStartPage_ ||
+               currentSectionPage_ >= cachedChapterEndPage_) {
       cachedChapterTitle_[0] = '\0';
       int rangeStart = INT_MIN;
       int rangeEnd = INT_MAX;
@@ -2826,10 +2823,15 @@ void ReaderState::enterTocMode(Core& core) {
   if (!stopBackgroundCaching()) return;
   refreshReadingProgress(core);
 
-  populateTocView(core);
-  int currentIdx = findCurrentTocEntry(core);
-  if (currentIdx >= 0) {
-    tocView_.setCurrentChapter(static_cast<uint16_t>(currentIdx));
+  if (core.content.metadata().type == ContentType::Fb2) {
+    if (!resolveFb2Chapters(core)) return;
+    const uint16_t current = tocView_.currentChapter;
+    tocView_.selected = current < tocView_.chapterCount ? current : 0;
+    tocView_.scrollOffset = tocView_.selected;
+  } else {
+    populateTocView(core);
+    int currentIdx = findCurrentTocEntry(core);
+    if (currentIdx >= 0) tocView_.setCurrentChapter(static_cast<uint16_t>(currentIdx));
   }
 
   tocView_.buttons = ui::ButtonBar(tr(BACK), tr(GO), "<<", ">>");
@@ -2912,6 +2914,39 @@ void ReaderState::handleTocInput(Core& core, const Event& e) {
     case TocInputAction::None:
       break;
   }
+}
+
+bool ReaderState::resolveFb2Chapters(Core& core) {
+  if (cachedChapterSpine_ == currentSpineIndex_ && tocView_.chapterCount) return true;
+  cachedChapterTitle_[0] = '\0';
+  tocView_.currentChapter = UINT16_MAX;
+  if (tocView_.chapterCount == core.content.tocCount()) {
+    for (uint16_t i = 0; i < tocView_.chapterCount; ++i) {
+      if (tocView_.chapters[i].pageNum <= currentSpineIndex_) tocView_.currentChapter = i;
+    }
+    if (tocView_.currentChapter != UINT16_MAX) {
+      utf8SafeCopy(cachedChapterTitle_, sizeof(cachedChapterTitle_), tocView_.chapters[tocView_.currentChapter].title);
+    }
+  } else {
+    auto* provider = core.content.asFb2();
+    auto* book = provider ? provider->getFb2() : nullptr;
+    tocView_.clear();
+    uint16_t index = 0;
+    if (!book || !book->readToc([&](const char* title, uint16_t section) {
+          tocView_.addChapter(title, section);
+          if (section <= currentSpineIndex_) {
+            tocView_.currentChapter = index;
+            utf8SafeCopy(cachedChapterTitle_, sizeof(cachedChapterTitle_), title);
+          }
+          ++index;
+        })) {
+      tocView_.clear();
+      cachedChapterTitle_[0] = '\0';
+      return false;
+    }
+  }
+  cachedChapterSpine_ = currentSpineIndex_;
+  return true;
 }
 
 void ReaderState::populateTocView(Core& core) {
@@ -3018,20 +3053,6 @@ int ReaderState::findCurrentTocEntry(Core& core, int* outRangeStart, int* outRan
     }
     if (outRangeStart) *outRangeStart = lastStart;
     if (outRangeEnd) *outRangeEnd = nextStart;
-    return lastMatch;
-  } else if (type == ContentType::Fb2) {
-    // For FB2 with per-section caching, TOC entries store section indices.
-    // Cache invalidates on spine change, so the page range is unbounded.
-    const uint16_t count = core.content.tocCount();
-    int lastMatch = -1;
-    for (uint16_t i = 0; i < count; i++) {
-      auto result = core.content.getTocEntry(i);
-      if (result.ok() && result.value.pageIndex <= static_cast<uint32_t>(currentSpineIndex_)) {
-        lastMatch = i;
-      }
-    }
-    if (outRangeStart) *outRangeStart = INT_MIN;
-    if (outRangeEnd) *outRangeEnd = INT_MAX;
     return lastMatch;
   } else if (type == ContentType::Markdown || type == ContentType::Txt || type == ContentType::Html) {
     // For flat-page formats, find chapter whose pageIndex <= current section page
@@ -3483,7 +3504,7 @@ void ReaderState::addBookmark(Core& core) {
   bm.sectionPage = static_cast<int16_t>(lastRenderedSectionPage_);
   bm.flatPage = currentPage_;
 
-  if (cachedChapterTitle_[0] != '\0') {
+  if (cachedChapterTitle_[0] != '\0' && (type != ContentType::Fb2 || cachedChapterSpine_ == lastRenderedSpineIndex_)) {
     if (type == ContentType::Xtc) {
       snprintf(bm.label, sizeof(bm.label), "%s, p.%u", cachedChapterTitle_, static_cast<unsigned>(currentPage_ + 1));
     } else {

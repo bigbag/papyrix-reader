@@ -4,6 +4,7 @@
 #include <HomeThumbnail.h>
 #include <I18n.h>
 #include <Theme.h>
+#include <Utf8.h>
 
 #include <cstdint>
 #include <cstring>
@@ -339,8 +340,7 @@ struct ChapterListView {
 
   bool addChapter(const char* title, uint16_t pageNum, uint8_t depth = 0) {
     if (chapterCount < MAX_CHAPTERS) {
-      strncpy(chapters[chapterCount].title, title, TITLE_LEN - 1);
-      chapters[chapterCount].title[TITLE_LEN - 1] = '\0';
+      utf8SafeCopy(chapters[chapterCount].title, TITLE_LEN, title);
       chapters[chapterCount].pageNum = pageNum;
       chapters[chapterCount].depth = depth;
       chapterCount++;

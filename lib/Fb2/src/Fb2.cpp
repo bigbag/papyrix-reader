@@ -16,6 +16,7 @@
 #include <ImageConverter.h>
 #include <Logging.h>
 #include <RenderConfig.h>
+#include <Utf8.h>
 #include <blocks/ImageBlock.h>
 #include <esp_heap_caps.h>
 
@@ -378,6 +379,7 @@ void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
 
     // Trim whitespace and replace newlines with spaces
     std::string& t = self->currentSectionTitle_;
+    if (t.size() > 256) utf8RemoveLastChar(t);
     for (size_t i = 0; i < t.size(); i++) {
       if (t[i] == '\n' || t[i] == '\r') {
         t[i] = ' ';
@@ -414,8 +416,8 @@ void XMLCALL Fb2::characterData(void* userData, const XML_Char* s, int len) {
   }
 
   // Collect section title text for TOC
-  if (self->inSectionTitle_) {
-    self->currentSectionTitle_.append(s, len);
+  if (self->inSectionTitle_ && self->currentSectionTitle_.size() <= 256) {
+    self->currentSectionTitle_.append(s, std::min<size_t>(len, 257 - self->currentSectionTitle_.size()));
   }
 
   // Extract metadata based on current context
@@ -1305,6 +1307,35 @@ bool Fb2::saveMetaCache() {
   tocItemCount_ = tocItemCount;
   LOG_INF(TAG, "Saved meta cache (%u TOC items, %u sections)", tocItemCount, sectionOffsetCount);
   return true;
+}
+
+bool Fb2::readToc(const std::function<void(const char*, uint16_t)>& visit) const {
+  if (!tocItemCount_) return true;
+  if (!tocItems_.empty()) {
+    for (const auto& item : tocItems_) visit(item.title.c_str(), static_cast<uint16_t>(item.sectionIndex));
+    return true;
+  }
+
+  FsFile file;
+  if (!SdMan.openFileForRead(TAG, metaCachePath(), file)) return false;
+  bool ok = file.seek(tocLut_.front());
+  char titlePrefix[257];
+  for (uint16_t i = 0; ok && i < tocItemCount_; ++i) {
+    uint32_t length;
+    if (!serialization::readPodChecked(file, length) || length > 65536) {
+      ok = false;
+      break;
+    }
+    const size_t n = std::min<size_t>(length, sizeof(titlePrefix) - 1);
+    int16_t section;
+    ok = (!n || file.read(titlePrefix, n) == static_cast<int>(n)) && (length == n || file.seekCur(length - n)) &&
+         serialization::readPodChecked(file, section) && section >= 0 && section < getSectionCount();
+    if (ok) {
+      titlePrefix[n] = '\0';
+      visit(titlePrefix, static_cast<uint16_t>(section));
+    }
+  }
+  return file.close() && ok;
 }
 
 Fb2::TocItem Fb2::getTocItem(uint16_t index) const {

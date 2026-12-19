@@ -377,6 +377,27 @@ int main() {
                       "the inline image limit does not change existing cover extraction");
   }
   {
+    SdMan.registerFile(path, bookXml("<title><p>Part</p></title><section><title><p>First</p></title><p>A</p></section>"
+                                     "<section><p>B</p></section><section><title><p>" + std::string(255, 'Z') +
+                                     "Я" + std::string(65536, 'Z') +
+                                     "</p></title><p>C</p></section><section><title><p>Last</p></title></section>"));
+    for (int pass = 0; pass < 2; ++pass) {
+      Fb2 chapters(path, "/cache");
+      runner.expectTrue(chapters.load(), "open nested chapters");
+      runner.expectTrue(chapters.getTocItem(2).title == std::string(255, 'Z'), "do not split a UTF-8 chapter title");
+      const auto opens = SdMan.readOpenCount();
+      std::string titles;
+      const bool ok = chapters.readToc([&](const char* title, uint16_t section) {
+        titles += std::string(title, std::min<size_t>(strlen(title), 5)) + std::to_string(section);
+      });
+      runner.expectTrue(ok && titles == "Part0First0ZZZZZ2Last3" && SdMan.readOpenCount() - opens <= 1,
+                        "read all chapter titles and section numbers in one pass");
+      SdMan.setFailBufferReadAfter(gMockBufferReadCalls + 3);
+      runner.expectTrue(!chapters.readToc([](const char*, uint16_t) {}), "reject a partial chapter list");
+      SdMan.setFailBufferReadAfter(SIZE_MAX);
+    }
+  }
+  {
     SdMan.registerFile(dir + "/section_0.fb2", "<FictionBook><body></FictionBook>");
     Fb2Parser parser(book, 0, renderer, config);
     const unsigned errors = testLogErrorCount;

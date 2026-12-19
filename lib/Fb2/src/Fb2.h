@@ -187,6 +187,7 @@ class Fb2 {
   // TOC access (lazy: reads from cache file on demand)
   uint16_t tocCount() const { return tocItemCount_; }
   TocItem getTocItem(uint16_t index) const;
+  bool readToc(const std::function<void(const char*, uint16_t)>& visit) const;
 
   // Section access (for per-section spine emulation)
   uint16_t getSectionCount() const { return static_cast<uint16_t>(sectionOffsets_.size()); }

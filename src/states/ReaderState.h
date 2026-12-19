@@ -216,6 +216,7 @@ class ReaderState : public State {
   void handleTocInput(Core& core, const Event& e);
   void renderTocOverlay(Core& core);
   int tocVisibleCount() const;
+  bool resolveFb2Chapters(Core& core);
   void populateTocView(Core& core);
   int findCurrentTocEntry(Core& core, int* outRangeStart = nullptr, int* outRangeEnd = nullptr);
   void jumpToTocEntry(Core& core, int tocIndex);
