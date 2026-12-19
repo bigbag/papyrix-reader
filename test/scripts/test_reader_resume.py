@@ -54,9 +54,11 @@ struct Renderer {
   int getScreenWidth() const { return width; }
   int getScreenHeight() const { return height; }
   int displays = 0;
-  template<class... T> void clearScreen(T...) {}
+  bool drawn = false;
+  std::string frames;
+  template<class... T> void clearScreen(T...) { drawn = false; }
   template<class... T> void drawCenteredText(T...) {}
-  template<class... T> void displayBuffer(T...) { ++displays; }
+  template<class... T> void displayBuffer(T...) { ++displays; frames += drawn ? 'P' : '_'; }
   template<class... T> void fillRect(T...) {}
   bool supportsGrayscale() { return false; }
   bool fontSupportsGrayscale(int) { return false; }
@@ -79,12 +81,14 @@ template<class... T> void overlayBox(T&&...) {}
 }
 struct Page {
   void warmGlyphs(Renderer&, int) {}
-  bool hasImages() { return false; }
+  bool illustrated = false;
+  bool hasImages() { return illustrated; }
   bool getImageBoundingBox(int16_t&, int16_t&, int16_t&, int16_t&) { return false; }
   template<class... T> void render(T&...) {}
 };
 struct Cache {
   bool readable = true;
+  bool illustrated = false;
   unsigned count = 1;
   bool partial = false;
   bool retryImages = false;
@@ -94,7 +98,7 @@ struct Cache {
   uint32_t generation() const { return 0; }
   bool needsExtension(uint32_t page) const { return partial && page + 3 >= count; }
   void clear() {}
-  std::unique_ptr<Page> loadPage(uint32_t) { return readable ? std::make_unique<Page>() : nullptr; }
+  std::unique_ptr<Page> loadPage(uint32_t) { return readable ? std::make_unique<Page>(Page{illustrated}) : nullptr; }
 };
 struct Parser { bool canResume() { return false; } };
 struct Task { bool isRunning() { return false; } };
@@ -129,6 +133,8 @@ struct Settings {
   char pendingBookPath[1024] = {};
   uint8_t pendingTransition = 0, transitionReturnTo = 0, startupBehavior = StartupLastDocument;
   bool showImages = false, statusBar = false, sunlightFadingFix = false, textAntiAliasing = false;
+  int refreshInterval = 5;
+  int getPagesPerRefreshValue() const { return refreshInterval; }
   int getReaderFontId(Theme&) { return 0; }
   int getReaderFontId(const Theme&) { return 0; }
   bool saveToFile() const;
@@ -225,6 +231,7 @@ struct ReaderState {
   bool thumbnailDone_ = true, coverDone_ = true, canStop = true;
   bool initialImageRetryPending_ = false;
   bool cacheWaitActive_ = false;
+  uint8_t pagesUntilFullRefresh_ = 4;
   bool loadFailed_ = false, indexingCancelled_ = false, indexingFailed_ = false, suppressRender_ = false;
   bool cancelIndexingChunk = false;
   uint32_t bookmarkNotifyMs_ = 0, indexingLastRenderMs_ = 0;
@@ -332,7 +339,7 @@ struct ReaderState {
     pageCache_->partial = pageCache_->count < static_cast<unsigned>(chapterPages);
   }
   bool ensurePageCached(Core&, uint32_t page);
-  void renderPageContents(Core&, Page&, int, int, int, int) {}
+  void renderPageContents(Core&, Page&, int, int, int, int) { renderer_.drawn = true; }
   void renderStatusBar(Core&, int, int, int) {}
   void renderIndexingScreen(Core&) {}
   void renderBookmarkOverlay(Core&) {}
@@ -440,6 +447,22 @@ int main() {
   check(indexed.update(core).next == StateId::Reader && ESP.count == 0,
         "completed indexing stays in the reader without a restart");
   puts("PASS: indexing cancellation reboots into UI without replacing saved reading progress");
+  for (bool waiting : {false, true}) {
+    for (bool illustrated : {false, true}) {
+      for (int interval : {0, 1, 5}) {
+        reset();
+        core.content.meta.type = ContentType::Fb2;
+        core.settings.refreshInterval = interval;
+        ReaderState reader;
+        reader.cacheWaitActive_ = waiting;
+        reader.pageCache_->illustrated = illustrated;
+        reader.pagesUntilFullRefresh_ = interval == 5 ? 4 : 1;
+        reader.render(core);
+        check(reader.renderer_.frames == (waiting && illustrated && interval != 1 ? "_P" : "P"),
+              "clear Indexing before a fast image refresh, but not before text or a scheduled clean refresh");
+      }
+    }
+  }
   reset();
   for (auto type : {ContentType::Epub, ContentType::Fb2}) {
     core.content.meta.type = type;

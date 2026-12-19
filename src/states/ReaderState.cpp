@@ -1767,6 +1767,17 @@ void ReaderState::renderCachedPage(Core& core) {
 
   const int fontId = core.settings.getReaderFontId(theme);
 
+  const bool aaEnabled =
+      core.settings.textAntiAliasing && renderer_.supportsGrayscale() && renderer_.fontSupportsGrayscale(fontId);
+  if (cacheWaitActive_ && !aaEnabled && page->hasImages() &&
+      (pagesUntilFullRefresh_ > 1 || core.settings.getPagesPerRefreshValue() == 0)) {
+    // Clear the Indexing message before a differential image update.
+    renderer_.displayBuffer(papyrix::hal::Display::FAST_REFRESH, core.settings.sunlightFadingFix != 0);
+#ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+    renderer_.clearScreen(theme.backgroundColor);
+#endif
+  }
+
   page->warmGlyphs(renderer_, fontId);
 #if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_X4CLASSIC || PAPYRIX_TARGET_STICKY || PAPYRIX_TARGET_MURPHY_M4
   BitmapTurnCache bitmapCache(renderer_);
@@ -1776,8 +1787,6 @@ void ReaderState::renderCachedPage(Core& core) {
   renderStatusBar(core, vp.marginRight, vp.marginBottom, vp.marginLeft);
   if (PAPYRIX_CAP_TOUCH) ui::readerTouchHints(renderer_, theme.primaryTextBlack);
 
-  const bool aaEnabled =
-      core.settings.textAntiAliasing && renderer_.supportsGrayscale() && renderer_.fontSupportsGrayscale(fontId);
   const bool imagePageWithAA = aaEnabled && page->hasImages();
 
   if (imagePageWithAA) {
