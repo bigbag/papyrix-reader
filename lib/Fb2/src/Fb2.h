@@ -51,6 +51,7 @@ class Fb2 {
   uint32_t sourceFingerprint_ = 0;
   bool loaded;
   std::vector<SectionOffset> sectionOffsets_;
+  std::vector<SectionOffset> leadingImages_;
 
   // XML parsing state
   XML_Parser xmlParser_ = nullptr;
@@ -99,17 +100,16 @@ class Fb2 {
   bool parseXmlStream();
   struct SectionScan {
     std::vector<SectionOffset>& offsets;
-    std::vector<SectionOffset> leadingImages;
+    std::vector<SectionOffset>& leadingImages;
   };
   bool scanBook(SectionScan* sections, bool& indexed, const std::function<bool()>& shouldAbort = {}) const;
   void filterNestedSections();
-  bool generateSectionFiles(bool reuse, const std::vector<SectionOffset>& leadingImages);
+  uint32_t rangeChecksum() const;
   uint32_t imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool repair, bool& retry) const;
   void postProcessMetadata();
   bool loadMetaCache();
   bool saveMetaCache();
   std::string metaCachePath() const;
-  std::string sectionFilePath(int sectionIndex) const;
   home_thumbnail::Result prepareCoverSource(std::string& sourcePath, bool& temporary,
                                             const std::function<bool()>& shouldAbort) const;
 
@@ -191,7 +191,8 @@ class Fb2 {
 
   // Section access (for per-section spine emulation)
   uint16_t getSectionCount() const { return static_cast<uint16_t>(sectionOffsets_.size()); }
-  std::string getSectionPath(int sectionIndex) const;
   int getSectionForTocEntry(int tocIndex) const;
   const std::vector<SectionOffset>& getSectionOffsets() const { return sectionOffsets_; }
+  const std::vector<SectionOffset>& getLeadingImages() const { return leadingImages_; }
+  uint32_t prologBytes() const { return prologBytes_; }
 };

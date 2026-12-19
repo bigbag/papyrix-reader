@@ -19,6 +19,13 @@ inline bool clearBookArtwork(const std::string& dir) {
   return true;
 }
 
+inline bool isFb2SectionCopy(std::string_view name) {
+  if (name.substr(0, 8) != "section_") return false;
+  name.remove_prefix(8);
+  const auto end = name.find_first_not_of("0123456789");
+  return end != 0 && end != name.npos && name.substr(end) == ".fb2";
+}
+
 inline bool removeBookLayout(const std::string& dir, bool fb2) {
   if (fb2 && !removeCacheFile(dir + "/metrics.bin")) return false;
   return SdMan.removeMatchingFiles(dir.c_str(), [fb2](std::string_view name) {
@@ -28,10 +35,7 @@ inline bool removeBookLayout(const std::string& dir, bool fb2) {
       name.remove_prefix(end == name.npos ? name.size() : end);
       return true;
     };
-    if (fb2 && name.substr(0, 8) == "section_") {
-      name.remove_prefix(8);
-      return consumeNumber() && name == ".fb2";
-    }
+    if (fb2 && isFb2SectionCopy(name)) return true;
     if (name.substr(0, 6) != "pages_") return false;
     name.remove_prefix(6);
     if (!fb2 && !name.empty() && name.front() == '-') name.remove_prefix(1);

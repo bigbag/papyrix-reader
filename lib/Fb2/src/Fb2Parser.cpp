@@ -77,7 +77,7 @@ class ScratchReporter {
 }  // namespace
 
 Fb2Parser::Fb2Parser(const Fb2& book, int section, GfxRenderer& renderer, const RenderConfig& config)
-    : book_(book), filepath_(book.getSectionPath(section)), renderer_(renderer), config_(config) {}
+    : book_(book), section_(section), renderer_(renderer), config_(config) {}
 
 Fb2Parser::~Fb2Parser() {
   if (xmlParser_) {
@@ -180,6 +180,12 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
     return false;
   };
 
+  const auto& sections = book_.getSectionOffsets();
+  if (section_ < 0 || static_cast<size_t>(section_) >= sections.size()) return false;
+  const auto& section = sections[section_];
+  const auto& images = book_.getLeadingImages();
+  constexpr char start[] = "<FictionBook><body>";
+  constexpr char end[] = "</body></FictionBook>";
   if (xmlParser_ && resumeFile_) {
     LOG_DBG(TAG, "Resuming parse from previous position");
 
@@ -206,12 +212,21 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
   } else {
     if (resumeFile_) resumeFile_.close();
 
-    if (!SdMan.openFileForRead("FB2", filepath_, resumeFile_)) {
-      LOG_ERR(TAG, "Failed to open file: %s", filepath_.c_str());
+    if (!SdMan.openFileForRead(TAG, book_.getPath(), resumeFile_)) {
+      LOG_ERR(TAG, "Failed to open file: %s", book_.getPath().c_str());
       return false;
     }
 
-    fileSize_ = resumeFile_.size();
+    fileSize_ = section.endOffset - section.startOffset + book_.prologBytes() + sizeof(start) + sizeof(end) - 2;
+    nextImage_ = 0;
+    if (section_ > 0) {
+      while (nextImage_ < images.size() && images[nextImage_].endOffset <= sections[section_ - 1].endOffset)
+        ++nextImage_;
+    }
+    for (size_t i = nextImage_; i < images.size() && images[i].endOffset <= section.startOffset; ++i)
+      fileSize_ += images[i].endOffset - images[i].startOffset;
+    readingSection_ = false;
+    remaining_ = 0;
     xmlParser_ = XML_ParserCreate(book_.xmlEncoding());
     if (!xmlParser_) {
       LOG_ERR(TAG, "Failed to create XML parser");
@@ -225,11 +240,20 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
     XML_SetCharacterDataHandler(xmlParser_, characterData);
 
     startNewPage();
+    // Keep the source encoding and internal entities for the section fragment.
+    for (uint32_t left = book_.prologBytes(); left;) {
+      if (shouldAbort_ && shouldAbort_()) return failParse();
+      const int n = resumeFile_.read(buffer, std::min<size_t>(left, READ_CHUNK_SIZE));
+      if (n <= 0 || XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), n, XML_FALSE) != XML_STATUS_OK)
+        return failParse();
+      left -= static_cast<uint32_t>(n);
+    }
+    if (XML_Parse(xmlParser_, start, sizeof(start) - 1, XML_FALSE) != XML_STATUS_OK) return failParse();
   }
 
   uint16_t abortCheckCounter = 0;
 
-  while (resumeFile_.available() > 0) {
+  while (!readingSection_ || remaining_) {
     if (++abortCheckCounter % 10 == 0) {
 #ifdef ARDUINO
       if (esp_task_wdt_status(nullptr) == ESP_OK) esp_task_wdt_reset();
@@ -245,26 +269,27 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
       return false;
     }
 
-    const int bytesRead = resumeFile_.read(buffer, READ_CHUNK_SIZE);
-    if (bytesRead <= 0) {
-      XML_ParserFree(xmlParser_);
-      xmlParser_ = nullptr;
-      resumeFile_.close();
-      return false;
+    if (!remaining_) {
+      readingSection_ = nextImage_ >= images.size() || images[nextImage_].endOffset > section.startOffset;
+      const auto& range = readingSection_ ? section : images[nextImage_++];
+      if (range.endOffset > resumeFile_.size() || range.startOffset >= range.endOffset ||
+          !resumeFile_.seek(range.startOffset))
+        return failParse();
+      remaining_ = range.endOffset - range.startOffset;
     }
-
-    int done = (resumeFile_.available() == 0) ? 1 : 0;
-    auto status =
-        processImages(XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done));
+    constexpr size_t endSize = sizeof(end) - 1;
+    int bytesRead = resumeFile_.read(buffer, std::min<size_t>(remaining_, READ_CHUNK_SIZE - endSize));
+    if (bytesRead <= 0) return failParse();
+    remaining_ -= static_cast<uint32_t>(bytesRead);
+    const bool done = readingSection_ && !remaining_;
+    if (done) {
+      memcpy(buffer + bytesRead, end, endSize);
+      bytesRead += endSize;
+    }
+    auto status = processImages(XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), bytesRead, done));
     if (status == XML_STATUS_ERROR) return failParse();
 
-    if (status == XML_STATUS_SUSPENDED) {
-      bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));
-      hasMore_ = true;
-      return true;
-    }
-
-    if (stopRequested_) {
+    if (status == XML_STATUS_SUSPENDED || stopRequested_) {
       bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));
       hasMore_ = true;
       return true;
@@ -290,7 +315,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
   currentPage_.reset();
   hasMore_ = false;
 
-  LOG_INF(TAG, "Parsed %u pages from %s", pagesCreated_, filepath_.c_str());
+  LOG_INF(TAG, "Parsed %u pages from section %d", pagesCreated_, section_);
   return true;
 }
 

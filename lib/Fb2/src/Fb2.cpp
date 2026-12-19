@@ -30,10 +30,8 @@
 #include <string_view>
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 7;
+constexpr uint8_t kMetaCacheVersion = 8;
 constexpr char kMetaCacheFile[] = "/meta.bin";
-constexpr char kSectionFilePrefix[] = "/section_";
-constexpr char kSectionFileSuffix[] = ".fb2";
 constexpr char kImageIndex[] = "/images.idx";
 constexpr size_t kImageBuckets = 64;
 constexpr size_t kImageHeaderSize = (2 + kImageBuckets) * sizeof(uint32_t);
@@ -94,14 +92,9 @@ bool Fb2::load() {
   uint32_t saved = 0;
   const bool matches = readImageIndexHeader(index, saved) && saved == sourceFingerprint_;
   index.close();
-  const bool reuse = matches && loadMetaCache() && !sectionOffsets_.empty();
-  if (reuse) {
-    size_t i = 0;
-    while (i < sectionOffsets_.size() && SdMan.exists(sectionFilePath(static_cast<int>(i)).c_str())) ++i;
-    if (i == sectionOffsets_.size()) {
-      loaded = true;
-      return true;
-    }
+  if (matches && loadMetaCache() && !sectionOffsets_.empty()) {
+    loaded = true;
+    return true;
   }
 
   if (saved && saved != sourceFingerprint_) {
@@ -136,7 +129,7 @@ bool Fb2::load() {
 
   const auto pending = indexPath + ".tmp";
   bool indexed = false;
-  SectionScan sections{sectionOffsets_, {}};
+  SectionScan sections{sectionOffsets_, leadingImages_};
   if (!scanBook(&sections, indexed)) {
     SdMan.remove(pending.c_str());
     LOG_ERR(TAG, "Failed to scan section offsets");
@@ -145,14 +138,12 @@ bool Fb2::load() {
 
   filterNestedSections();
 
-  if (!generateSectionFiles(reuse, sections.leadingImages)) {
-    SdMan.remove(pending.c_str());
-    return false;
-  }
   const bool metaSaved = saveMetaCache();
   if (!metaSaved || !indexed || !SdMan.commitFile(pending.c_str(), indexPath.c_str())) {
     SdMan.remove(pending.c_str());
     LOG_ERR(TAG, "Failed to cache image offsets");
+  } else if (!SdMan.removeMatchingFiles(cachePath.c_str(), papyrix::isFb2SectionCopy)) {
+    LOG_ERR(TAG, "Failed to remove old section copies");
   }
 
   if (metaSaved) {
@@ -204,7 +195,7 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
   auto* self = static_cast<Fb2*>(userData);
 
   self->depth++;
-  if (self->depth == 1 && self->prologBytes_) {
+  if (self->depth == 1) {
     self->prologBytes_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(self->xmlParser_)) + self->bomSkip_;
   }
 
@@ -438,6 +429,7 @@ bool Fb2::parseXmlStream() {
   // A failed cache read can leave metadata and offsets from different sections.
   sectionCounter_ = 0;
   sectionOffsets_.clear();
+  leadingImages_.clear();
   parentSections_.reset();
   lastSectionDepth_ = 0;
   tocItems_.clear();
@@ -484,10 +476,6 @@ bool Fb2::parseXmlStream() {
 
   XML_SetUserData(xmlParser_, this);
   prologBytes_ = 0;
-  XML_SetStartDoctypeDeclHandler(xmlParser_,
-                                 [](void* user, const XML_Char*, const XML_Char*, const XML_Char*, int internal) {
-                                   if (internal) static_cast<Fb2*>(user)->prologBytes_ = 1;
-                                 });
   XML_SetUnknownEncodingHandler(xmlParser_, expatUnknownEncodingHandler, nullptr);
   XML_SetElementHandler(xmlParser_, startElement, endElement);
   XML_SetCharacterDataHandler(xmlParser_, characterData);
@@ -729,99 +717,6 @@ void Fb2::filterNestedSections() {
   sectionOffsets_.resize(leaf);
 }
 
-bool Fb2::generateSectionFiles(bool reuse, const std::vector<SectionOffset>& leadingImages) {
-  if (sectionOffsets_.empty()) {
-    LOG_INF(TAG, "No sections to generate");
-    return true;
-  }
-
-  setupCacheDir();
-
-  std::string xmlDecl = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-  FsFile source;
-  if (!SdMan.openFileForRead(TAG, filepath, source)) return false;
-  char declBuf[256];
-  const int declRead = source.read(declBuf, sizeof(declBuf));
-  if (declRead <= 0) {
-    source.close();
-    return false;
-  }
-  for (int j = 0; j + 1 < declRead; j++) {
-    if (declBuf[j] == '?' && declBuf[j + 1] == '>') {
-      xmlDecl.assign(declBuf, j + 2);
-      xmlDecl += "\n";
-      break;
-    }
-  }
-
-  const std::string wrapperStart =
-      "<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" "
-      "xmlns:l=\"http://www.w3.org/1999/xlink\">\n"
-      "  <body>\n";
-  const std::string wrapperEnd = "  </body>\n</FictionBook>\n";
-
-  uint8_t buffer[1024];
-
-  bool allOk = true;
-  size_t nextImage = 0;
-  for (size_t i = 0; i < sectionOffsets_.size(); i++) {
-    const std::string outPath = sectionFilePath(static_cast<int>(i));
-    const auto& section = sectionOffsets_[i];
-    const size_t firstImage = nextImage;
-    while (nextImage < leadingImages.size() && leadingImages[nextImage].endOffset <= section.startOffset) ++nextImage;
-
-    if (reuse && SdMan.exists(outPath.c_str())) {
-      continue;
-    }
-
-    FsFile outFile;
-    if (!SdMan.openFileForWrite("FB2", outPath, outFile)) {
-      LOG_ERR(TAG, "Failed to create section file: %s", outPath.c_str());
-      allOk = false;
-      continue;
-    }
-
-    const auto copySpan = [&](const SectionOffset& span) {
-      if (span.startOffset >= span.endOffset || span.endOffset > source.size() || !source.seek(span.startOffset))
-        return false;
-      uint32_t remaining = span.endOffset - span.startOffset;
-      while (remaining) {
-        const int n = source.read(buffer, std::min<size_t>(remaining, sizeof(buffer)));
-        if (n <= 0 || outFile.write(buffer, n) != static_cast<size_t>(n)) return false;
-        remaining -= static_cast<uint32_t>(n);
-      }
-      return true;
-    };
-    bool complete =
-        prologBytes_ ? copySpan({0, prologBytes_}) : outFile.write(xmlDecl.c_str(), xmlDecl.size()) == xmlDecl.size();
-    complete = complete && outFile.write(wrapperStart.c_str(), wrapperStart.size()) == wrapperStart.size();
-    for (size_t j = firstImage; complete && j < nextImage; ++j) complete = copySpan(leadingImages[j]);
-    complete = complete && copySpan(section) &&
-               outFile.write(wrapperEnd.c_str(), wrapperEnd.size()) == wrapperEnd.size() && outFile.sync();
-    if (!outFile.close() || !complete) {
-      SdMan.remove(outPath.c_str());
-      allOk = false;
-      continue;
-    }
-  }
-  source.close();
-
-  LOG_INF(TAG, "Generated %u section files (allOk=%d)", static_cast<unsigned int>(sectionOffsets_.size()),
-          allOk ? 1 : 0);
-  return allOk;
-}
-
-std::string Fb2::sectionFilePath(int sectionIndex) const {
-  return cachePath + kSectionFilePrefix + std::to_string(sectionIndex) + kSectionFileSuffix;
-}
-
-std::string Fb2::getSectionPath(int sectionIndex) const {
-  if (sectionIndex < 0 || sectionIndex >= static_cast<int>(sectionOffsets_.size())) {
-    return filepath;  // Fallback to original file
-  }
-  return sectionFilePath(sectionIndex);
-}
-
 int Fb2::getSectionForTocEntry(int tocIndex) const {
   TocItem item = getTocItem(static_cast<uint16_t>(tocIndex));
   return item.sectionIndex;
@@ -898,17 +793,17 @@ std::string Fb2::findCoverImage(const std::function<bool()>& shouldAbort) const 
 }
 
 namespace {
-bool decodeBinary(FsFile& fb2File, const std::string& outputPath, const std::function<bool()>& shouldAbort,
-                  uint32_t prologBytes, const char* encoding, bool inlineImage, bool& retry) {
+bool decodeBinary(FsFile& fb2File, uint32_t offset, const std::string& outputPath,
+                  const std::function<bool()>& shouldAbort, uint32_t prologBytes, const char* encoding,
+                  bool inlineImage, bool& retry) {
   FsFile outFile;
   if (!SdMan.openFileForWrite(TAG, outputPath, outFile)) {
     retry = true;
     return false;
   }
   // Parse the internal entity declarations with the fragment. Do not load external resources.
-  const auto offset = fb2File.position();
   XML_Parser parser = XML_ParserCreate(prologBytes ? encoding : "ISO-8859-1");
-  if (!parser || (prologBytes && !fb2File.seek(0))) retry = true;
+  if (!parser || (!prologBytes && !fb2File.seek(offset))) retry = true;
   size_t written = 0;
   const Base64Decoder::WriteCallback write = [&](const uint8_t* data, size_t size) {
     if (inlineImage && size > 512 * 1024 - written) return false;
@@ -1043,14 +938,12 @@ std::shared_ptr<ImageBlock> Fb2::loadImage(const std::string& id, const RenderCo
                     std::to_string(config.viewportWidth) + "x" + std::to_string(config.viewportHeight) + ".bmp";
   if (!SdMan.exists(path.c_str())) {
     FsFile source;
-    if (!SdMan.ensureDirectoryExists(dir.c_str()) || !SdMan.openFileForRead(TAG, filepath, source) ||
-        !source.seek(offset)) {
-      source.close();
+    if (!SdMan.ensureDirectoryExists(dir.c_str()) || !SdMan.openFileForRead(TAG, filepath, source)) {
       retry = true;
       return nullptr;
     }
     const auto temp = dir + "/source.tmp";
-    const bool decoded = decodeBinary(source, temp, shouldAbort, prologBytes_, explicitEncoding_, true, retry);
+    const bool decoded = decodeBinary(source, offset, temp, shouldAbort, prologBytes_, explicitEncoding_, true, retry);
     source.close();
     if (!decoded) return nullptr;
     bool transient = false;
@@ -1094,13 +987,9 @@ bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::functio
     return false;
   }
 
-  if (!fb2File.seek(static_cast<uint32_t>(coverBinaryOffset_))) {
-    fb2File.close();
-    return false;
-  }
-
   bool retry = false;
-  const bool success = decodeBinary(fb2File, outputPath, shouldAbort, prologBytes_, explicitEncoding_, false, retry);
+  const bool success = decodeBinary(fb2File, static_cast<uint32_t>(coverBinaryOffset_), outputPath, shouldAbort,
+                                    prologBytes_, explicitEncoding_, false, retry);
   fb2File.close();
   return success;
 }
@@ -1168,6 +1057,15 @@ bool Fb2::generateCoverBmp(const bool use1BitDithering, const std::function<bool
   return success;
 }
 
+uint32_t Fb2::rangeChecksum() const {
+  using namespace papyrix::file_fingerprint_detail;
+  uint32_t hash = updateFnv1aValue(kFnvBasis, prologBytes_);
+  hash = updateFnv1aValue(hash, static_cast<uint32_t>(sectionOffsets_.size()));
+  for (const auto& range : sectionOffsets_) hash = updateFnv1aValue(hash, range);
+  for (const auto& range : leadingImages_) hash = updateFnv1aValue(hash, range);
+  return hash;
+}
+
 bool Fb2::loadMetaCache() {
   FsFile file;
   if (!SdMan.openFileForRead("FB2", metaCachePath(), file)) {
@@ -1233,28 +1131,33 @@ bool Fb2::loadMetaCache() {
     }
   }
 
-  sectionOffsets_.clear();
-  uint16_t sectionOffsetCount;
-  if (serialization::readPodChecked(file, sectionOffsetCount) && sectionOffsetCount <= sectionCount &&
-      heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= sectionOffsetCount * sizeof(SectionOffset)) {
-    sectionOffsets_.reserve(sectionOffsetCount);
-    for (uint16_t i = 0; i < sectionOffsetCount; i++) {
-      SectionOffset off;
-      if (!serialization::readPodChecked(file, off.startOffset) ||
-          !serialization::readPodChecked(file, off.endOffset)) {
-        sectionOffsets_.clear();
-        file.close();
+  auto readRanges = [&](std::vector<SectionOffset>& ranges, uint32_t count) {
+    ranges.clear();
+    if (count > (file.size() - file.position()) / sizeof(SectionOffset) ||
+        count > heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / sizeof(SectionOffset))
+      return false;
+    ranges.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      SectionOffset range;
+      if (!serialization::readPodChecked(file, range) || range.startOffset >= range.endOffset ||
+          range.endOffset > fileSize)
         return false;
-      }
-      sectionOffsets_.push_back(off);
+      // Sections in one entity share the same source range.
+      if (i && range.startOffset < ranges.back().endOffset &&
+          (range.startOffset != ranges.back().startOffset || range.endOffset != ranges.back().endOffset))
+        return false;
+      ranges.push_back(range);
     }
-  } else {
-    file.close();
-    return false;
-  }
+    return true;
+  };
+  uint16_t sectionOffsetCount;
+  uint32_t leadingCount, checksum;
   uint8_t forceUtf8;
-  if (!serialization::readPodChecked(file, prologBytes_) || prologBytes_ > fileSize ||
-      !serialization::readPodChecked(file, forceUtf8) || forceUtf8 > 1) {
+  if (!serialization::readPodChecked(file, sectionOffsetCount) || sectionOffsetCount > sectionCount ||
+      !readRanges(sectionOffsets_, sectionOffsetCount) || !serialization::readPodChecked(file, prologBytes_) ||
+      prologBytes_ > fileSize || !serialization::readPodChecked(file, forceUtf8) || forceUtf8 > 1 ||
+      !serialization::readPodChecked(file, leadingCount) || !readRanges(leadingImages_, leadingCount) ||
+      !serialization::readPodChecked(file, checksum) || checksum != rangeChecksum()) {
     file.close();
     return false;
   }
@@ -1293,16 +1196,15 @@ bool Fb2::saveMetaCache() {
          serialization::writePodChecked(file, static_cast<int16_t>(item.sectionIndex));
   }
 
-  // Save section offsets (v5+)
+  static_assert(sizeof(SectionOffset) == 2 * sizeof(uint32_t));
   const uint16_t sectionOffsetCount = static_cast<uint16_t>(sectionOffsets_.size());
   ok = ok && serialization::writePodChecked(file, sectionOffsetCount);
-  for (const auto& off : sectionOffsets_) {
-    if (!ok) break;
-    ok = serialization::writePodChecked(file, off.startOffset) && serialization::writePodChecked(file, off.endOffset);
-  }
-
+  for (const auto& off : sectionOffsets_) ok = ok && serialization::writePodChecked(file, off);
   ok = ok && serialization::writePodChecked(file, prologBytes_) &&
-       serialization::writePodChecked(file, static_cast<uint8_t>(explicitEncoding_ != nullptr)) && file.sync();
+       serialization::writePodChecked(file, static_cast<uint8_t>(explicitEncoding_ != nullptr)) &&
+       serialization::writePodChecked(file, static_cast<uint32_t>(leadingImages_.size()));
+  for (const auto& off : leadingImages_) ok = ok && serialization::writePodChecked(file, off);
+  ok = ok && serialization::writePodChecked(file, rangeChecksum()) && file.sync();
   if (!file.close() || !ok) return false;
   tocItemCount_ = tocItemCount;
   LOG_INF(TAG, "Saved meta cache (%u TOC items, %u sections)", tocItemCount, sectionOffsetCount);

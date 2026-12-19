@@ -2734,17 +2734,11 @@ void ReaderState::processIndexingChunk(Core& core) {
 
   if (type == ContentType::Fb2) {
     const auto* fb2Provider = core.content.asFb2();
-    if (fb2Provider) {
-      std::string sectionPath = fb2Provider->getSectionPath(indexingSpine_);
-      FsFile file;
-      if (file.open(sectionPath.c_str(), O_RDONLY)) {
-        size_t fileSize = file.size();
-        file.close();
-        indexingItemBytes = fileSize;
-        if (!config.showImages && page_metrics::estimatePagesForBytes(fileSize) < 30) {
-          maxPages = 0;
-        }
-      }
+    if (fb2Provider && fb2Provider->getFb2()) {
+      const auto& offsets = fb2Provider->getFb2()->getSectionOffsets();
+      const auto& section = offsets[indexingSpine_];
+      indexingItemBytes = section.endOffset - section.startOffset;
+      if (!config.showImages && page_metrics::estimatePagesForBytes(indexingItemBytes) < 30) maxPages = 0;
     }
   } else if (type == ContentType::Epub) {
     auto* provider = core.content.asEpub();

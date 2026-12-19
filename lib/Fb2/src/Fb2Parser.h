@@ -37,7 +37,7 @@ class Fb2Parser : public ContentParser {
 
  private:
   const Fb2& book_;
-  std::string filepath_;
+  const int section_;
   GfxRenderer& renderer_;
   RenderConfig config_;
   bool hasMore_ = true;
@@ -92,6 +92,9 @@ class Fb2Parser : public ContentParser {
   // File reading — kept open between resume calls
   FsFile resumeFile_;
   size_t fileSize_ = 0;
+  size_t nextImage_ = 0;
+  uint32_t remaining_ = 0;
+  bool readingSection_ = false;
   // PageCache uses the XML byte offset to estimate the number of pages.
   uint32_t bytesConsumed_ = 0;
 

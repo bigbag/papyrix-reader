@@ -86,7 +86,6 @@ struct Provider {
   Provider* getFb2() { return this; }
   size_t getSectionCount() const { return epub.count; }
   std::string getSectionCachePath(int i) { return "/cache/sections/" + std::to_string(i) + ".bin"; }
-  std::string getSectionPath(int) { return ""; }
   std::string getLanguage() { return ""; }
 };
 namespace home_thumbnail { enum class Result { Cancelled, Done }; }

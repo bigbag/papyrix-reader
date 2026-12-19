@@ -50,6 +50,10 @@ int main() {
   SdMan.registerFile(path, bookXml("<p>before<image x:href='#art'/>after</p><image href='#art'/>"));
   Fb2 book(path, "/cache");
   runner.expectTrue(book.load() && book.extractEmbeddedCover("/cover.png"), "BOM offsets preserve the embedded cover");
+  SdMan.setFailSeekAfter(1);
+  runner.expectTrue(book.extractEmbeddedCover("/single-seek.png") && SdMan.getWrittenData("/single-seek.png") ==
+                        SdMan.getWrittenData("/cover.png"), "seek once to the binary after reading the prolog");
+  SdMan.setFailSeekAfter(SIZE_MAX);
   RenderConfig config(1, 1.0f, 0, 0, 0, false, true, 80, 40, book.sourceFingerprint());
   const auto dir = book.getCachePath();
   {
@@ -97,13 +101,13 @@ int main() {
     }
     runner.expectEqual("before#after#", result, "cached pages retain text on both sides of an inline image");
     Fb2 reopened(path, "/cache");
-    runner.expectTrue(reopened.load(), "reopen a book with generated sections");
+    runner.expectTrue(reopened.load(), "reopen a book with indexed sections");
     Fb2Parser replay(reopened, 0, renderer, config);
     std::string full;
     int sourceReads = 0;
     SdMan.setReadObserver([&](const char* name) { if (std::string(name) == path) ++sourceReads; });
-    runner.expectTrue(replay.parsePages([&](auto page) { full += contents(*page); }) && full == result && !sourceReads,
-                      "full layout reuses the cached bitmaps without reading the book");
+    runner.expectTrue(replay.parsePages([&](auto page) { full += contents(*page); }) && full == result && sourceReads == 1,
+                      "reflow reads the section once without extracting cached images again");
     SdMan.setReadObserver({});
     const auto index = dir + "/images.idx";
     SdMan.registerFile(index, SdMan.getWrittenData(index).substr(0, 8));
@@ -189,11 +193,11 @@ int main() {
   {
     SdMan.registerFile(path, bookXml("<p>start</p><image href='#art'/><p>next</p>"));
     Fb2 mixed(path, "/cache");
-    SdMan.setPathWriteLimit(dir + "/section_0.fb2", 20);
-    runner.expectTrue(!mixed.load(), "do not publish a replacement with a short section write");
+    SdMan.setPathWriteLimit(dir + "/section_0.fb2", 0);
+    runner.expectTrue(mixed.load() && !SdMan.exists(dir + "/section_0.fb2"), "open without copying the chapter to SD");
     SdMan.clearPathWriteLimit(dir + "/section_0.fb2");
     Fb2 next(path, "/cache");
-    runner.expectTrue(next.load(), "retry the interrupted replacement");
+    runner.expectTrue(next.load(), "reopen without section copies");
     config.sourceFingerprint = next.sourceFingerprint();
     Fb2Parser parser(next, 0, renderer, config);
     PageCache cache(dir + "/reflow.bin");
@@ -206,6 +210,27 @@ int main() {
     const bool rebuilt = cache.create(parser, config, 4, 0, nullptr, false, &turn);
     auto page = cache.loadPage(turn.resolve(cache, 1));
     runner.expectTrue(rebuilt && page && contents(*page) == "next", "a recovered tall image does not repeat text");
+  }
+  {
+    SdMan.registerFile(path, bookXml(std::string(4096 - strlen("<section>"), ' ') + "<!--" +
+                                    std::string(4096, 'x') + "--><p>A</p><image href='#art'/><p>B</p>"));
+    Fb2 deferred(path, "/cache");
+    runner.expectTrue(deferred.load(), "index a chapter with a long comment");
+    Fb2Parser parser(deferred, 0, renderer, config);
+    std::string text;
+    for (int i = 0; i < 5 && parser.hasMoreContent(); ++i)
+      runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }, 1), "resume the final XML block");
+    runner.expectTrue(!parser.hasMoreContent() && text == "A#B", "render the image after a deferred XML token");
+  }
+  {
+    SdMan.registerFile(path, "<!DOCTYPE FictionBook [<!ENTITY pair '<section/><section/>'>]>"
+                             "<FictionBook><body>&pair;</body></FictionBook>");
+    Fb2 first(path, "/cache"), warm(path, "/cache");
+    runner.expectTrue(first.load(), "index sibling sections in one entity");
+    int opens = 0;
+    SdMan.setReadObserver([&](const char* name) { if (std::string(name) == path) ++opens; });
+    runner.expectTrue(warm.load() && opens == 1, "reuse shared entity offsets without a full book scan");
+    SdMan.setReadObserver({});
   }
   {
     SdMan.registerFile(path, "<FictionBook><body><section><p>Text</p></section><section/></body></FictionBook>");
@@ -224,18 +249,17 @@ int main() {
     Fb2 nested(path, "/cache");
     runner.expectTrue(nested.load() && nested.getSectionCount() == 2, "scan adjacent sections after a UTF-8 BOM");
     auto metadata = SdMan.getWrittenData(dir + "/meta.bin");
-    const size_t suffix = sizeof(uint32_t) + sizeof(uint8_t);
+    const size_t suffix = 3 * sizeof(uint32_t) + sizeof(uint8_t);
     if (metadata.size() < sizeof(uint32_t) + suffix || nested.getSectionCount() != 2) return 1;
     const uint32_t shortened = nested.getSectionOffsets().back().endOffset - 1;
     memcpy(&metadata[metadata.size() - suffix - sizeof(shortened)], &shortened, sizeof(shortened));
     SdMan.registerFile(dir + "/meta.bin", metadata);
-    SdMan.remove(nested.getSectionPath(1).c_str());
     Fb2 reopened(path, "/cache");
-    runner.expectTrue(reopened.load(), "rescan missing sections instead of trusting damaged offsets");
+    runner.expectTrue(reopened.load(), "rescan damaged section offsets");
     Fb2Parser parser(reopened, 1, renderer, config);
     std::string text;
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "Next#",
-                      "section copies ignore tag text in comments and retain illustrations");
+                      "section ranges ignore tag text in comments and retain illustrations");
     int opens = 0;
     SdMan.setReadObserver([&](const char* name) {
       if (std::string(name) == path && ++opens > 1) SdMan.setOpenFileForReadFailCount(1);
@@ -272,6 +296,20 @@ int main() {
     runner.expectTrue(home.loadMetadataOnly() && home.getTitle() == "Pictures" && reader.load() &&
                           reader.tocCount() == 1 && reader.getTocItem(0).title == "Chapter",
                       "Home cannot publish partially read offsets without their TOC");
+    metadata.front() = 7;
+    SdMan.registerFile(dir + "/meta.bin", metadata);
+    SdMan.registerFile(dir + "/section_0.fb2", "old");
+    SdMan.registerFile(dir + "/section_notes.fb2", "notes");
+    SdMan.registerFile(dir + "/pages_0.bin", "pages");
+    Fb2 migrated(path, "/cache");
+    runner.expectTrue(migrated.load() && !SdMan.exists(dir + "/section_0.fb2") &&
+                          SdMan.exists(dir + "/section_notes.fb2") && SdMan.exists(dir + "/pages_0.bin"),
+                      "remove only legacy section copies after migration");
+    SdMan.remove((dir + "/images.idx").c_str());
+    SdMan.registerFile(dir + "/section_1.fb2", "old");
+    Fb2 missingIndex(path, "/cache");
+    runner.expectTrue(missingIndex.load() && !SdMan.exists(dir + "/section_1.fb2"),
+                      "remove legacy copies even without an image index");
   }
   {
     const std::string data = jpeg;
@@ -294,6 +332,13 @@ int main() {
       runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }), "read an illustrated parent");
     }
     runner.expectEqual("#####ChildEnd", text, "body, title and parent images precede only the first leaf");
+    Fb2 warm(path, "/cache");
+    runner.expectTrue(warm.load(), "reopen parent image ranges");
+    Fb2Parser resumed(warm, 0, renderer, config);
+    text.clear();
+    for (int i = 0; i < 8 && resumed.hasMoreContent(); ++i)
+      runner.expectTrue(resumed.parsePages([&](auto page) { text += contents(*page); }, 1), "resume a parent image");
+    runner.expectEqual("#####Child", text, "resume inside parent images without reading the next section");
   }
   {
     SdMan.registerFile(path, bookXml("<p>A</p><p>B</p><subtitle>One two three four five six</subtitle>"
@@ -398,8 +443,20 @@ int main() {
     }
   }
   {
-    SdMan.registerFile(dir + "/section_0.fb2", "<FictionBook><body></FictionBook>");
-    Fb2Parser parser(book, 0, renderer, config);
+    std::string source = bookXml("<p>safe</p>");
+    SdMan.registerFile(path, source);
+    Fb2 changed(path, "/cache");
+    runner.expectTrue(changed.load(), "index the source before a read failure");
+    Fb2Parser parser(changed, 0, renderer, config);
+    SdMan.setReadLimit(10);
+    runner.expectTrue(!parser.parsePages([](auto) {}) && !parser.canResume(), "reject a short prolog read");
+    parser.reset();
+    SdMan.setReadLimit(changed.prologBytes() + 10);
+    runner.expectTrue(!parser.parsePages([](auto) {}) && !parser.canResume(), "reject a short section read");
+    SdMan.setReadLimit(SIZE_MAX);
+    parser.reset();
+    source.replace(source.find("</p>", source.find("<body>")), 4, "</x>");
+    SdMan.registerFile(path, source);
     const unsigned errors = testLogErrorCount;
     runner.expectTrue(!parser.parsePages([](auto) {}) && testLogErrorCount > errors, "report malformed section XML");
   }

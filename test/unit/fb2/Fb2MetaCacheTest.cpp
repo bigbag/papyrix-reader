@@ -19,7 +19,7 @@
 #include "Serialization.h"
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 7;
+constexpr uint8_t kMetaCacheVersion = 8;
 }
 
 struct SectionOffset {
@@ -65,6 +65,8 @@ static void writeMetaCache(FsFile& file, const std::string& title, const std::st
   }
   serialization::writePod(file, uint32_t{0});
   serialization::writePod(file, uint8_t{0});
+  serialization::writePod(file, uint32_t{0});
+  serialization::writePod(file, uint32_t{0});
 }
 
 // Read meta cache in the same format as Fb2::loadMetaCache()
@@ -143,7 +145,9 @@ static bool readMetaCache(FsFile& file, MetaCacheData& data) {
     }
   }
 
-  return serialization::readPodChecked(file, data.prologBytes) && serialization::readPodChecked(file, data.forceUtf8);
+  uint32_t leadingCount, checksum;
+  return serialization::readPodChecked(file, data.prologBytes) && serialization::readPodChecked(file, data.forceUtf8) &&
+         serialization::readPodChecked(file, leadingCount) && leadingCount == 0 && serialization::readPodChecked(file, checksum);
 }
 
 // Build a compact LUT of file offsets (mirrors Fb2::loadMetaCache LUT logic)

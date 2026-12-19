@@ -133,7 +133,6 @@ struct Provider {
   std::string getSectionCachePath(int section) const {
     return "/book/" + std::to_string(section) + ".bin";
   }
-  std::string getSectionPath(int) const { return "/section.fb2"; }
 };
 struct Content {
   struct Metadata { ContentType type = ContentType::Epub; } data;
