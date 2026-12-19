@@ -91,6 +91,7 @@ struct Cache {
   bool requiresImageRebuild() const { return retryImages; }
   bool isPartial() { return partial; }
   unsigned pageCount() { return count; }
+  uint32_t generation() const { return 0; }
   bool needsExtension(uint32_t page) const { return partial && page + 3 >= count; }
   void clear() {}
   std::unique_ptr<Page> loadPage(uint32_t) { return readable ? std::make_unique<Page>() : nullptr; }
@@ -199,10 +200,11 @@ void clearTransition();
 @BOOT@
 struct ReaderNavigation {
   struct Position { int spineIndex = 0, sectionPage = 0; };
-  struct Skip { bool needsRender = false; Position position; };
+  struct NavResult { bool needsRender = false, needsCacheReset = false; Position position; };
   static bool isCoverPosition(int spine, int page) { return spine == 0 && page == -1; }
-  static Skip skipEmptySection(Position, int, bool) { return {}; }
+  static NavResult skipEmptySection(const Position&, int, bool);
 };
+@SKIP_EMPTY@
 struct XtcPageRenderer {
   enum class RefreshRequest { GrayscaleBase, Normal };
   enum class RenderResult { Success, EndOfBook, InvalidDimensions, AllocationFailed, PageLoadFailed };
@@ -232,6 +234,9 @@ struct ReaderState {
   int currentSpineIndex_ = 0, currentSectionPage_ = 0, lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
   int textStartIndex_ = 0, parserSpineIndex_ = -1;
   uint32_t currentPage_ = 0, lastRenderedPage_ = 0;
+  uint32_t lastRenderedGeneration_ = 0;
+  bool lastRenderedAtSectionEnd_ = false;
+  int emptyTailStart_ = -1;
   int storedChapterPages = -1, chapterPages = -1;
   bool storedChapterPartial = false;
   bool rebuiltPageReadable = true;
@@ -252,8 +257,10 @@ struct ReaderState {
   struct GlobalPageMetrics {};
   GlobalPageMetrics resolveGlobalPageMetrics(Core&) { return {}; }
   std::vector<page_metrics::Section> globalSectionPageMetrics_;
-  void updateGlobalPageMetrics(Core&) {
-    page_metrics::applyCache(globalSectionPageMetrics_.at(currentSpineIndex_), pageCache_->pageCount(), pageCache_->isPartial());
+  void updateGlobalPageMetrics(Core&, int first, int count) {
+    if (globalSectionPageMetrics_.empty()) return;
+    for (int i = first; i < first + count; ++i)
+      page_metrics::applyCache(globalSectionPageMetrics_.at(i), 0, false);
   }
   struct Viewport { int marginTop = 0, marginRight = 0, marginBottom = 0, marginLeft = 0; };
   Viewport getReaderViewport(bool) { return {}; }
@@ -446,6 +453,7 @@ int main() {
       ReaderState tail;
       tail.hasRenderedPage_ = true;
       tail.lastRenderedSectionPage_ = lastPage;
+      tail.lastRenderedAtSectionEnd_ = lastPage == 2;
       tail.globalSectionPageMetrics_ = {{3, true, 200}, {1, false, 30}};
       tail.currentSpineIndex_ = 1;
       tail.pageCache_->count = 0;
@@ -453,6 +461,26 @@ int main() {
       check((tail.readingSession_.progress == 100) == (lastPage == 2),
             "an empty tail confirms the last readable page but not a chapter jump");
     }
+    core.content.provider.sections = 3;
+    for (int next : {1, 2}) {
+      ReaderState lowHeap;
+      lowHeap.hasRenderedPage_ = lowHeap.lastRenderedAtSectionEnd_ = true;
+      lowHeap.currentSpineIndex_ = next;
+      lowHeap.storedChapterPages = 0;
+      lowHeap.pageCache_->count = 0;
+      lowHeap.render(core);
+      check(lowHeap.currentSpineIndex_ == 2, "all trailing empty sections are traversed");
+      check(lowHeap.emptyTailStart_ == next, "the reader remembers the confirmed empty suffix");
+      check((lowHeap.readingSession_.progress == 100) == (next == 1),
+            "without metrics only a contiguous empty tail confirms completion");
+    }
+    ReaderState reflow;
+    reflow.hasRenderedPage_ = true;
+    reflow.globalSectionPageMetrics_ = {{1, true, 200}, {0, true, 10}, {0, true, 20}};
+    reflow.currentSpineIndex_ = 2;
+    reflow.pageCache_->count = 0;
+    reflow.render(core);
+    check(reflow.readingSession_.progress != 100, "old metrics cannot confirm a replacement layout");
     core.content.provider.sections = 1;
     for (int pages : {1, 17}) {
       ReaderState cached;
@@ -772,6 +800,8 @@ def main():
         reader_methods.append("void ReaderState::onPageRendered(")
     harness = HARNESS.replace("@BOOT@", "\n".join(block(boot, name) for name in boot_methods))
     harness = harness.replace("@READER@", "\n".join(block(reader, name) for name in reader_methods))
+    navigation = (ROOT / "src/content/ReaderNavigation.cpp").read_text()
+    harness = harness.replace("@SKIP_EMPTY@", block(navigation, "ReaderNavigation::NavResult ReaderNavigation::skipEmptySection("))
     views = (ROOT / "src/ui/views/ReaderViews.h").read_text()
     harness = harness.replace("@TAP_GUARD@", block(views, "class OverlayTapGuard"))
     harness = harness.replace("@MENU_VIEW@", block(views, "struct ReaderMenuView"))

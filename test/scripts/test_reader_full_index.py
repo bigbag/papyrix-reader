@@ -23,6 +23,7 @@ HARNESS = r'''
 #include <SDCardManager.h>
 #include <Serialization.h>
 #include <content/GlobalPageMetrics.h>
+#include <content/ReadingSessionTracker.h>
 #include <platform_stubs.h>
 namespace page_metrics = papyrix::page_metrics;
 
@@ -143,6 +144,14 @@ struct Core {
 };
 int getReaderViewport(bool) { return 0; }
 RenderConfig makeRenderConfig(const Core&, const Theme&, int) { return {}; }
+struct {
+  int savedPercent = -1;
+  bool recordSession(const std::string&, uint32_t, bool hasProgress, uint8_t percent) {
+    savedPercent = hasProgress ? percent : -1;
+    return true;
+  }
+  bool save() { return true; }
+} READING_STATS;
 class ReaderState {
  public:
   using SectionPageMetric = page_metrics::Section;
@@ -164,12 +173,17 @@ class ReaderState {
   void processIndexingChunk(Core&);
   bool saveMetricsIndex(const std::string&, const RenderConfig&);
   bool loadMetricsIndex(const std::string&, const RenderConfig&, int);
-  void initializeGlobalPageMetrics(Core&);
-  void updateGlobalPageMetrics(Core&);
+  int emptyTailStart_ = -1;
+  bool applyLivePageCounts(int, int);
+  void initializeGlobalPageMetrics(Core&, int, int);
+  void updateGlobalPageMetrics(Core&, int = 0, int = 0);
   GlobalPageMetrics resolveGlobalPageMetrics(Core&);
   bool hasRenderedPage_ = false;
   int lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
-  struct Session { int progress = -1; void updateProgress(int value) { progress = value; } } readingSession_;
+  uint32_t lastRenderedGeneration_ = 0;
+  bool lastRenderedAtSectionEnd_ = false;
+  papyrix::ReadingSessionTracker readingSession_;
+  void flushReadingSession(Core&);
   void updateReadingProgress(const GlobalPageMetrics&);
   void refreshReadingProgress(Core&);
   void deleteMetricsIndex(Core&);
@@ -380,6 +394,49 @@ int main() {
     afterTail.pageCache_ = std::make_unique<PageCache>(cachePath(core, 1));
     check(afterTail.pageCache_->load(config) && afterTail.resolveGlobalPageMetrics(core).progressPercent() == 100,
           "reopening at the last readable page retains the confirmed empty tail");
+    afterTail.hasRenderedPage_ = true;
+    afterTail.lastRenderedSpineIndex_ = 1;
+    afterTail.lastRenderedSectionPage_ = 2;
+    afterTail.lastRenderedGeneration_ = afterTail.pageCache_->generation();
+    afterTail.readingSession_.begin("book", millis());
+    afterTail.readingSession_.updateProgress(100);
+    Parser replacement;
+    check(afterTail.pageCache_->create(replacement, config, 0), "replace the displayed layout");
+    afterTail.currentSectionPage_ = 0;
+    afterTail.refreshReadingProgress(core);
+    check(!afterTail.lastRenderedAtSectionEnd_ && afterTail.readingSession_.snapshot(millis()).progressPercent < 100,
+          "a new layout cannot complete the book until its last page is displayed");
+    afterTail.readingSession_.updateProgress(50);
+    afterTail.refreshReadingProgress(core);
+    check(afterTail.readingSession_.snapshot(millis()).progressPercent == 50,
+          "a replacement layout does not change the displayed fraction after a failed jump");
+    afterTail.currentSectionPage_ = 2;
+    afterTail.lastRenderedGeneration_ = afterTail.pageCache_->generation();
+    afterTail.refreshReadingProgress(core);
+    check(afterTail.lastRenderedAtSectionEnd_, "the displayed last page confirms its section boundary");
+    afterTail.currentSpineIndex_ = 2;
+    afterTail.pageCache_.reset();
+    afterTail.flushReadingSession(core);
+    check(READING_STATS.savedPercent == 100, "a failed jump preserves the confirmed page in reading statistics");
+    afterTail.updateGlobalPageMetrics(core, 1, 2);
+    std::vector<page_metrics::Section> updated;
+    check(readMetricsIndexFile(metricsDir(type), config, 3, updated) && updated[1].exact && !updated[1].pages &&
+          updated[2].exact && !updated[2].pages, "a run of empty sections persists all its counts");
+
+    SdMan.reset();
+    ReaderState estimated;
+    estimated.globalSectionPageMetrics_ = {{1, false, 100}, {3, true, 100}, {0, true, 0}};
+    check(estimated.saveMetricsIndex(metricsDir(type), config), "seed an underestimated chapter");
+    ReaderState growing;
+    growing.pageCache_ = std::make_unique<PageCache>(path);
+    Parser growingParser;
+    check(growing.pageCache_->create(growingParser, config, 2), "a partial cache exceeds the estimate");
+    growing.updateGlobalPageMetrics(core);
+    ReaderState nextChapter;
+    nextChapter.currentSpineIndex_ = 1;
+    const auto nextPage = nextChapter.resolveGlobalPageMetrics(core);
+    check(nextPage.currentPage == 3 && nextPage.totalPages == 5 && !nextPage.totalIsExact,
+          "reopening in another chapter preserves a partial lower bound without declaring it exact");
 
     SdMan.reset();
     Parser deferredParser;
@@ -433,6 +490,9 @@ int main() {
     lowHeapLive.currentSectionPage_ = 2;
     check(lowHeapLive.resolveGlobalPageMetrics(core).progressPercent() == 99,
           "a chapter fallback cannot imply completion");
+    lowHeapLive.emptyTailStart_ = 1;
+    check(lowHeapLive.resolveGlobalPageMetrics(core).progressPercent() == 100,
+          "returning from an empty tail retains confirmed completion without an index");
     testResetLargestFreeBlock();
     const auto recoveredTotal = lowHeapReopen.resolveGlobalPageMetrics(core);
     check(recoveredTotal.totalPages == 3 && !recoveredTotal.totalIsExact,
@@ -440,6 +500,9 @@ int main() {
     ReaderState unwrittenReopen;
     const auto fallbackTotal = unwrittenReopen.resolveGlobalPageMetrics(core);
     check(!fallbackTotal.totalIsExact, "the next open falls back when the metrics write failed");
+    lowHeapLive.updateGlobalPageMetrics(core, 2, 1);
+    check(lowHeapLive.resolveGlobalPageMetrics(core).progressPercent() == 100,
+          "restoring metrics during a shorter skip retains the whole confirmed tail");
 
     RenderConfig otherConfig = config;
     otherConfig.fontId ^= 1;
@@ -473,6 +536,18 @@ int main() {
     cancelled.processIndexingChunk(core);
     check(cancelled.indexingCancelled_ && !cancelled.indexingInProgress_,
           "back is preserved while probing a complete flat document");
+    cached.pageCache_ = std::make_unique<PageCache>(path);
+    cached.currentSectionPage_ = 2;
+    check(cached.pageCache_->load(config) && cached.resolveGlobalPageMetrics(core).progressPercent() == 100,
+          "the complete flat document ends at its last page");
+    parser.reset();
+    cached.currentSectionPage_ = 1;
+    check(cached.pageCache_->create(parser, config, 2) && cached.resolveGlobalPageMetrics(core).progressPercent() < 100,
+          "a partial flat document is not complete");
+    EmptyParser empty;
+    cached.currentSectionPage_ = 0;
+    check(cached.pageCache_->create(empty, config, 0) && cached.resolveGlobalPageMetrics(core).progressPercent() == 0,
+          "an empty flat document has no last page");
   }
   {
     SdMan.reset();
@@ -489,13 +564,17 @@ int main() {
     check(total.currentPage == 2 && total.totalPages == 3 && total.totalIsExact,
           "a complete single-section document keeps its exact total under memory pressure");
     document.hasRenderedPage_ = true;
+    document.lastRenderedGeneration_ = document.pageCache_->generation();
+    document.readingSession_.begin("plain", millis());
+    document.readingSession_.updateProgress(99);
     document.currentSectionPage_ = 2;
     document.lastRenderedSectionPage_ = 1;
     document.refreshReadingProgress(core);
-    check(document.readingSession_.progress != 100, "an unrendered page cannot complete the book");
+    check(document.readingSession_.snapshot(millis()).progressPercent == 99, "an unrendered page cannot complete the book");
     document.lastRenderedSectionPage_ = 2;
-    document.refreshReadingProgress(core);
-    check(document.readingSession_.progress == 100, "finished background pagination confirms the displayed page");
+    READING_STATS.savedPercent = -1;
+    document.flushReadingSession(core);
+    check(READING_STATS.savedPercent == 100, "exit saves the confirmed page after background pagination finishes");
     core.content.data.type = ContentType::Xtc;
     document.currentPage_ = 1;
     check(document.resolveGlobalPageMetrics(core).progressPercent() == 66, "XTC penultimate page");
@@ -521,7 +600,9 @@ def main():
         "static bool anchorMapValid(", "void ReaderState::saveAnchorMap(", "void ReaderState::startFullBookIndexing(",
         "void ReaderState::processIndexingChunk(", "bool ReaderState::saveMetricsIndex(", "void ReaderState::deleteMetricsIndex(",
         "bool ReaderState::loadMetricsIndex(", "void ReaderState::initializeGlobalPageMetrics(",
+        "bool ReaderState::applyLivePageCounts(",
         "void ReaderState::updateReadingProgress(", "void ReaderState::refreshReadingProgress(",
+        "void ReaderState::flushReadingSession(",
         "void ReaderState::updateGlobalPageMetrics(", "ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics("))
     harness = HARNESS.replace("@CONSTANTS@", constants).replace("@PATHS@", paths).replace("@FUNCTIONS@", functions)
     harness = harness.replace("@METRICS_READER@", block(reader, "bool readMetricsIndexFile("))
@@ -548,7 +629,7 @@ inline bool openByDirScan(const char* path, int, FsFile&) {
                 "lib/BoardSupport/include", "lib/EInkDisplay/include"]
     sources = ["lib/PageCache/src/PageCache.cpp", "lib/RenderTypes/src/Page.cpp",
                "lib/RenderTypes/src/blocks/TextBlock.cpp", "lib/Utf8/src/Utf8.cpp",
-               "src/content/GlobalPageMetrics.cpp", "test/mocks/platform_stubs.cpp"]
+               "src/content/GlobalPageMetrics.cpp", "src/content/ReadingSessionTracker.cpp", "test/mocks/platform_stubs.cpp"]
     with tempfile.TemporaryDirectory(prefix="papyrix-full-index-") as directory:
         source = Path(directory) / "index.cpp"
         binary = Path(directory) / "index"

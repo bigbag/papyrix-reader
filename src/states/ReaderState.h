@@ -75,6 +75,9 @@ class ReaderState : public State {
   int lastRenderedSpineIndex_ = 0;
   int lastRenderedSectionPage_ = 0;
   uint32_t lastRenderedPage_ = 0;
+  uint32_t lastRenderedGeneration_ = 0;
+  bool lastRenderedAtSectionEnd_ = false;
+  int emptyTailStart_ = -1;
   bool hasRenderedPage_ = false;
   bool progressLoaded_ = false;
   bool initialImageRetryPending_ = true;
@@ -137,8 +140,9 @@ class ReaderState : public State {
   using GlobalPageMetrics = page_metrics::Display;
   using SectionPageMetric = page_metrics::Section;
   void invalidateGlobalPageMetrics();
-  void initializeGlobalPageMetrics(Core& core);
-  void updateGlobalPageMetrics(Core& core);
+  bool applyLivePageCounts(int firstEmpty, int emptyCount);
+  void initializeGlobalPageMetrics(Core& core, int firstEmpty, int emptyCount);
+  void updateGlobalPageMetrics(Core& core, int firstEmpty = 0, int emptyCount = 0);
   GlobalPageMetrics resolveGlobalPageMetrics(Core& core);
   bool saveMetricsIndex(const std::string& sectionsDir, const RenderConfig& config);
   bool loadMetricsIndex(const std::string& sectionsDir, const RenderConfig& config, int spineCount);

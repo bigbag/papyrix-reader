@@ -20,6 +20,9 @@ class ReadingSessionTracker {
   void begin(const std::string& path, uint32_t nowMs);
   void onActivity(uint32_t nowMs);
   void updateProgress(uint8_t progressPercent);
+  void invalidateCompletion() {
+    if (progressPercent_ == 100) progressPercent_ = 99;
+  }
   ReadingSessionSnapshot snapshot(uint32_t nowMs) const;
   ReadingSessionSnapshot end(uint32_t nowMs);
   bool isActive() const { return active_; }

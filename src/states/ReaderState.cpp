@@ -339,7 +339,27 @@ void ReaderState::invalidateGlobalPageMetrics() {
   globalSectionPageMetricsInitialized_ = false;
 }
 
-void ReaderState::initializeGlobalPageMetrics(Core& core) {
+bool ReaderState::applyLivePageCounts(int firstEmpty, int emptyCount) {
+  bool changed = false;
+  const auto markEmpty = [&](int begin, int end) {
+    for (int i = begin; i < end; ++i) {
+      auto& metric = globalSectionPageMetrics_[static_cast<size_t>(i)];
+      if (page_metrics::applyCache(metric, 0, false).changed) changed = true;
+    }
+  };
+  markEmpty(firstEmpty, firstEmpty + emptyCount);
+  if (!globalSectionPageMetricsInitialized_ && emptyTailStart_ >= 0)
+    markEmpty(emptyTailStart_, static_cast<int>(globalSectionPageMetrics_.size()));
+  if (pageCache_ && currentSpineIndex_ >= 0 &&
+      currentSpineIndex_ < static_cast<int>(globalSectionPageMetrics_.size())) {
+    auto& metric = globalSectionPageMetrics_[static_cast<size_t>(currentSpineIndex_)];
+    const auto cacheUpdate = page_metrics::applyCache(metric, pageCache_->pageCount(), pageCache_->isPartial());
+    if (cacheUpdate.changed && (metric.exact || !globalSectionPageMetricsInitialized_)) changed = true;
+  }
+  return changed;
+}
+
+void ReaderState::initializeGlobalPageMetrics(Core& core, int firstEmpty, int emptyCount) {
   invalidateGlobalPageMetrics();
 
   const ContentType type = core.content.metadata().type;
@@ -367,24 +387,9 @@ void ReaderState::initializeGlobalPageMetrics(Core& core) {
   }
   if (spineCount <= 0) return;
 
-  // Count empty sections as exact, including image-only sections when images are off.
-  auto applyLivePageCacheOverlay = [&]() -> bool {
-    if (currentSpineIndex_ < 0 || currentSpineIndex_ >= spineCount || !pageCache_) {
-      return false;
-    }
-    auto& metric = globalSectionPageMetrics_[static_cast<size_t>(currentSpineIndex_)];
-    const auto cacheUpdate = page_metrics::applyCache(metric, pageCache_->pageCount(), pageCache_->isPartial());
-    return cacheUpdate.changed;
-  };
-
-  // Fast path: metrics.bin already has exact page counts for every spine.
-  // Skip the per-spine getItemSize / directory-scan / calibration work entirely.
   if (loadMetricsIndex(sectionsDir, config, spineCount)) {
-    const bool overlayChanged = applyLivePageCacheOverlay();
+    if (applyLivePageCounts(firstEmpty, emptyCount)) saveMetricsIndex(sectionsDir, config);
     globalSectionPageMetricsInitialized_ = true;
-    if (overlayChanged) {
-      saveMetricsIndex(sectionsDir, config);
-    }
     return;
   }
 
@@ -458,7 +463,7 @@ void ReaderState::initializeGlobalPageMetrics(Core& core) {
     dir.close();
   }
 
-  applyLivePageCacheOverlay();
+  applyLivePageCounts(firstEmpty, emptyCount);
 
   uint64_t calibrationBytes = 0;
   uint32_t calibrationPages = 0;
@@ -479,23 +484,18 @@ void ReaderState::initializeGlobalPageMetrics(Core& core) {
   saveMetricsIndex(sectionsDir, config);
 }
 
-void ReaderState::updateGlobalPageMetrics(Core& core) {
+void ReaderState::updateGlobalPageMetrics(Core& core, int firstEmpty, int emptyCount) {
   const ContentType type = core.content.metadata().type;
   if (type != ContentType::Epub && type != ContentType::Fb2) return;
 
+  if (emptyTailStart_ >= 0 && currentSpineIndex_ >= emptyTailStart_ && pageCache_ && pageCache_->pageCount() > 0)
+    emptyTailStart_ = -1;
   if (!globalSectionPageMetricsInitialized_) {
-    initializeGlobalPageMetrics(core);
-  }
-
-  if (!globalSectionPageMetricsInitialized_ || currentSpineIndex_ < 0 ||
-      currentSpineIndex_ >= static_cast<int>(globalSectionPageMetrics_.size()) || !pageCache_) {
+    initializeGlobalPageMetrics(core, firstEmpty, emptyCount);
     return;
   }
 
-  auto& metric = globalSectionPageMetrics_[static_cast<size_t>(currentSpineIndex_)];
-  const auto cacheUpdate = page_metrics::applyCache(metric, pageCache_->pageCount(), pageCache_->isPartial());
-
-  if (cacheUpdate.changed && metric.exact) {
+  if (applyLivePageCounts(firstEmpty, emptyCount)) {
     page_metrics::recalibrate(globalSectionPageMetrics_);
     // Persist updated metrics to skip directory scan on next book open
     std::string sectionsDir;
@@ -545,10 +545,12 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
         if (type == ContentType::Epub) {
           const auto* provider = core.content.asEpub();
           metrics.atEnd = provider && provider->getEpub() && currentSpineIndex_ >= textStartIndex_ &&
-                          currentSpineIndex_ + 1 == static_cast<int>(provider->getEpub()->getSpineItemsCount());
+                          (currentSpineIndex_ + 1 == emptyTailStart_ ||
+                           currentSpineIndex_ + 1 == static_cast<int>(provider->getEpub()->getSpineItemsCount()));
         } else if (type == ContentType::Fb2) {
           const auto* provider = core.content.asFb2();
-          metrics.atEnd = provider && currentSpineIndex_ + 1 == static_cast<int>(provider->getSectionCount());
+          metrics.atEnd = provider && (currentSpineIndex_ + 1 == emptyTailStart_ ||
+                                       currentSpineIndex_ + 1 == static_cast<int>(provider->getSectionCount()));
         } else {
           metrics.atEnd = true;
         }
@@ -767,6 +769,7 @@ void ReaderState::enter(Core& core) {
   contentLoaded_ = false;
   loadFailed_ = false;
   hasRenderedPage_ = false;
+  emptyTailStart_ = -1;
   resumeRegistered_ = false;
   needsRender_ = true;
   readerButtons_ = {};
@@ -1023,12 +1026,20 @@ void ReaderState::updateReadingProgress(const GlobalPageMetrics& metrics) {
 }
 
 void ReaderState::refreshReadingProgress(Core& core) {
-  // Background pagination can finish after the last render.
-  if (!hasRenderedPage_ || !pageCache_ || pageCache_->isPartial() || currentSectionPage_ < 0 ||
-      currentSpineIndex_ != lastRenderedSpineIndex_ || currentSectionPage_ != lastRenderedSectionPage_ ||
-      static_cast<uint32_t>(currentSectionPage_) + 1 != pageCache_->pageCount())
+  if (!hasRenderedPage_ || !pageCache_ || lastRenderedSectionPage_ < 0 || currentSpineIndex_ != lastRenderedSpineIndex_)
     return;
-  updateReadingProgress(resolveGlobalPageMetrics(core));
+
+  // An extension keeps the displayed pages. An image retry can replace them.
+  if (lastRenderedGeneration_ != pageCache_->generation()) {
+    lastRenderedAtSectionEnd_ = false;
+    readingSession_.invalidateCompletion();
+    updateGlobalPageMetrics(core);
+    return;
+  }
+  if (currentSectionPage_ != lastRenderedSectionPage_) return;
+  lastRenderedAtSectionEnd_ =
+      !pageCache_->isPartial() && static_cast<uint32_t>(lastRenderedSectionPage_) + 1 == pageCache_->pageCount();
+  if (lastRenderedAtSectionEnd_) updateReadingProgress(resolveGlobalPageMetrics(core));
 }
 
 void ReaderState::flushReadingSession(Core& core) {
@@ -1209,6 +1220,8 @@ void ReaderState::onPageRendered(Core& core) {
   lastRenderedSpineIndex_ = currentSpineIndex_;
   lastRenderedSectionPage_ = currentSectionPage_;
   lastRenderedPage_ = currentPage_;
+  lastRenderedGeneration_ = pageCache_ ? pageCache_->generation() : 0;
+  lastRenderedAtSectionEnd_ = false;
   hasRenderedPage_ = true;
   if (resumeRegistered_) return;
 
@@ -1282,6 +1295,7 @@ void ReaderState::navigateNext(Core& core) {
 void ReaderState::navigatePrev(Core& core) {
   // Stop background task before accessing pageCache_ (ownership model)
   if (!stopBackgroundCaching()) return;
+  refreshReadingProgress(core);
 
   ContentType type = core.content.metadata().type;
 
@@ -1403,6 +1417,7 @@ void ReaderState::navigateNextChapter(Core& core) {
   if (currentSpineIndex_ + 1 >= static_cast<int>(spineCount)) return;
 
   if (!stopBackgroundCaching()) return;
+  refreshReadingProgress(core);
   const int oldSpine = currentSpineIndex_;
   const int oldSection = currentSectionPage_;
   const uint32_t oldPage = currentPage_;
@@ -1456,6 +1471,7 @@ void ReaderState::navigatePrevChapter(Core& core) {
   if (type != ContentType::Epub && type != ContentType::Fb2) return;
 
   if (!stopBackgroundCaching()) return;
+  refreshReadingProgress(core);
   const int oldSpine = currentSpineIndex_;
   const int oldSection = currentSectionPage_;
   const uint32_t oldPage = currentPage_;
@@ -1656,6 +1672,8 @@ void ReaderState::renderCachedPage(Core& core) {
     // On first open lastRenderedSpineIndex_ equals currentSpineIndex_, so leading
     // empty sections are skipped forward. Previous-page navigation prefers back.
     const bool preferBack = (lastRenderedSpineIndex_ > currentSpineIndex_);
+    const int startSpine = currentSpineIndex_;
+    bool reachedEnd = false;
     int guard = 0;
     while (pageCache_ && !pageCache_->isPartial() && pageCache_->pageCount() == 0 &&
            guard < static_cast<int>(spineCount)) {
@@ -1665,7 +1683,6 @@ void ReaderState::renderCachedPage(Core& core) {
       position.sectionPage = currentSectionPage_;
       const auto skip = ReaderNavigation::skipEmptySection(position, static_cast<int>(spineCount), preferBack);
 
-      updateGlobalPageMetrics(core);
       pageCache_.reset();
       parser_.reset();
       parserSpineIndex_ = -1;
@@ -1677,21 +1694,30 @@ void ReaderState::renderCachedPage(Core& core) {
           currentSpineIndex_ = lastRenderedSpineIndex_;
           currentSectionPage_ = lastRenderedSectionPage_;
           ensureSectionCacheLoaded();
-          break;
+        } else {
+          reachedEnd = true;
         }
-        const auto last =
-            page_metrics::resolve(globalSectionPageMetrics_, lastRenderedSpineIndex_, lastRenderedSectionPage_,
-                                  type == ContentType::Epub ? textStartIndex_ : 0);
-        if (hasRenderedPage_ && last.atEnd) readingSession_.updateProgress(100);
-        renderer_.drawCenteredText(core.settings.getReaderFontId(theme), 300, tr(END_OF_BOOK), theme.primaryTextBlack,
-                                   BOLD);
-        renderer_.displayBuffer();
-        return;
+        break;
       }
 
       currentSpineIndex_ = skip.position.spineIndex;
       currentSectionPage_ = skip.position.sectionPage;
       ensureSectionCacheLoaded();
+    }
+    if (reachedEnd && (emptyTailStart_ < 0 || startSpine < emptyTailStart_)) emptyTailStart_ = startSpine;
+    if (guard > 0) updateGlobalPageMetrics(core, preferBack ? startSpine - guard + 1 : startSpine, guard);
+    if (reachedEnd) {
+      const int textStart = type == ContentType::Epub ? textStartIndex_ : 0;
+      if (hasRenderedPage_ && lastRenderedAtSectionEnd_ && lastRenderedSpineIndex_ >= textStart &&
+          (emptyTailStart_ == lastRenderedSpineIndex_ + 1 ||
+           page_metrics::resolve(globalSectionPageMetrics_, lastRenderedSpineIndex_, lastRenderedSectionPage_,
+                                 textStart)
+               .atEnd))
+        readingSession_.updateProgress(100);
+      renderer_.drawCenteredText(core.settings.getReaderFontId(theme), 300, tr(END_OF_BOOK), theme.primaryTextBlack,
+                                 BOLD);
+      renderer_.displayBuffer();
+      return;
     }
   }
 
@@ -2769,6 +2795,7 @@ void ReaderState::enterTocMode(Core& core) {
   // Stop background task before TOC overlay — cache/cover SD I/O and e-ink
   // display updates share the same SPI bus.
   if (!stopBackgroundCaching()) return;
+  refreshReadingProgress(core);
 
   populateTocView(core);
   int currentIdx = findCurrentTocEntry(core);
@@ -3323,6 +3350,7 @@ void ReaderState::populateBookStatsView(Core& core) {
 
 void ReaderState::enterBookmarkMode(Core& core) {
   if (!stopBackgroundCaching()) return;
+  refreshReadingProgress(core);
   populateBookmarkView();
   bookmarkView_.buttons = ui::ButtonBar(tr(BACK), tr(GO), tr(ADD), tr(DELETE_BTN));
   bookmarkMode_ = true;

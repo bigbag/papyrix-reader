@@ -134,6 +134,7 @@ class PageCache {
 
   // Accessors
   uint32_t pageCount() const { return pageCount_; }
+  uint32_t generation() const { return hasGeneration_ ? generation_ : UINT32_MAX; }
   uint32_t lutOffset() const { return lutOffset_; }
   uint32_t previousLutOffset() const { return previousLutOffset_; }
   bool isPartial() const { return isPartial_; }
