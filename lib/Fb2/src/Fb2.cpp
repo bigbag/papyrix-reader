@@ -17,6 +17,7 @@
 #include <Logging.h>
 #include <RenderConfig.h>
 #include <blocks/ImageBlock.h>
+#include <esp_heap_caps.h>
 
 #include "Base64Decoder.h"
 
@@ -25,18 +26,23 @@
 #include <Serialization.h>
 
 #include <cstring>
+#include <string_view>
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 6;
+constexpr uint8_t kMetaCacheVersion = 7;
 constexpr char kMetaCacheFile[] = "/meta.bin";
 constexpr char kSectionFilePrefix[] = "/section_";
 constexpr char kSectionFileSuffix[] = ".fb2";
 constexpr char kImageIndex[] = "/images.idx";
+constexpr size_t kImageBuckets = 64;
+constexpr size_t kImageHeaderSize = (2 + kImageBuckets) * sizeof(uint32_t);
+
+size_t imageBucket(std::string_view id) { return std::hash<std::string_view>{}(id) % kImageBuckets; }
 
 bool readImageIndexHeader(FsFile& file, uint32_t& fingerprint) {
   uint32_t size;
   return file && serialization::readPodChecked(file, fingerprint) && serialization::readPodChecked(file, size) &&
-         size == file.size();
+         size >= kImageHeaderSize && size == file.size();
 }
 }  // namespace
 
@@ -81,7 +87,7 @@ bool Fb2::load() {
 
   // Invalidate page counts and text-only pages from the old FB2 layout.
   const uint32_t fingerprint = papyrix::fileFingerprint(filepath.c_str());
-  sourceFingerprint_ = papyrix::fingerprintOrSession(fingerprint ? fingerprint ^ 0x46423202u : 0);
+  sourceFingerprint_ = papyrix::fingerprintOrSession(fingerprint ? fingerprint ^ 0x46423203u : 0);
   const auto indexPath = cachePath + kImageIndex;
   FsFile index = SdMan.open(indexPath.c_str());
   uint32_t saved = 0;
@@ -97,10 +103,19 @@ bool Fb2::load() {
     }
   }
 
-  const auto images = cachePath + "/images";
-  if (!papyrix::removeCacheFile(indexPath)) return false;
-  if (saved && saved != sourceFingerprint_ && !SdMan.isMissing(images.c_str()) && !SdMan.removeDir(images.c_str()))
-    return false;
+  if (saved && saved != sourceFingerprint_) {
+    if (!papyrix::removeBookLayout(cachePath, true)) return false;
+    const auto images = cachePath + "/images";
+    const auto prefix = std::to_string(saved) + "_";
+    if (!SdMan.removeMatchingFiles(images.c_str(), [&](std::string_view name) {
+          if (name == "source.tmp") return true;
+          if (name.substr(0, prefix.size()) != prefix) return false;
+          if (name.size() >= 5 && name.substr(name.size() - 5) == ".part") name.remove_suffix(5);
+          return name.size() >= 4 && name.substr(name.size() - 4) == ".bmp";
+        }))
+      return false;
+  }
+  if (!papyrix::removeCacheFile(indexPath) || !papyrix::removeCacheFile(metaCachePath())) return false;
   setupCacheDir();
 
   FsFile file;
@@ -112,12 +127,6 @@ bool Fb2::load() {
   fileSize = file.size();
   file.close();
 
-  // Rescan missing sections. Cached offsets are not safe copy boundaries.
-  sectionCounter_ = 0;
-  bodyCount_ = 0;
-  coverBinaryOffset_ = -1;
-  author.clear();
-
   // Stream-parse in chunks (file may exceed available RAM)
   if (!parseXmlStream()) {
     LOG_ERR(TAG, "Failed to parse XML");
@@ -126,7 +135,8 @@ bool Fb2::load() {
 
   const auto pending = indexPath + ".tmp";
   bool indexed = false;
-  if (!scanSectionOffsets(indexed)) {
+  SectionScan sections{sectionOffsets_, {}};
+  if (!scanBook(&sections, indexed)) {
     SdMan.remove(pending.c_str());
     LOG_ERR(TAG, "Failed to scan section offsets");
     return false;
@@ -134,19 +144,21 @@ bool Fb2::load() {
 
   filterNestedSections();
 
-  if (!generateSectionFiles(reuse)) {
+  if (!generateSectionFiles(reuse, sections.leadingImages)) {
     SdMan.remove(pending.c_str());
     return false;
   }
-  if (!saveMetaCache() || !indexed || !SdMan.commitFile(pending.c_str(), indexPath.c_str())) {
+  const bool metaSaved = saveMetaCache();
+  if (!metaSaved || !indexed || !SdMan.commitFile(pending.c_str(), indexPath.c_str())) {
     SdMan.remove(pending.c_str());
     LOG_ERR(TAG, "Failed to cache image offsets");
   }
 
-  // Free TOC strings, rebuild as compact LUT from cache
-  std::vector<TocItem>().swap(tocItems_);
-  if (!loadMetaCache()) {
-    LOG_ERR(TAG, "Failed to reload meta cache for LUT");
+  if (metaSaved) {
+    std::vector<TocItem>().swap(tocItems_);
+  } else {
+    if (!papyrix::removeCacheFile(metaCachePath())) return false;
+    tocItemCount_ = static_cast<uint16_t>(tocItems_.size());
   }
 
   loaded = true;
@@ -191,6 +203,9 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
   auto* self = static_cast<Fb2*>(userData);
 
   self->depth++;
+  if (self->depth == 1 && self->prologBytes_) {
+    self->prologBytes_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(self->xmlParser_)) + self->bomSkip_;
+  }
 
   // Prevent stack overflow from deeply nested XML
   if (self->depth >= 100) {
@@ -286,8 +301,17 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
     self->bodyCount_++;
     self->inBody = (self->bodyCount_ == 1);
   } else if (strcmp(tag, "section") == 0 && self->inBody) {
+    if (self->sectionCounter_ >= kMaxSections) {
+      XML_StopParser(self->xmlParser_, XML_FALSE);
+      return;
+    }
+    if (self->sectionCounter_ && self->depth > self->lastSectionDepth_)
+      self->parentSections_.set(self->sectionCounter_ - 1);
+    self->lastSectionDepth_ = self->depth;
     self->sectionCounter_++;
-  } else if (strcmp(tag, "title") == 0 && self->inBody && self->sectionCounter_ > 0) {
+  } else if (strcmp(tag, "title") == 0 && self->inBody && self->sectionCounter_ > 0 &&
+             self->depth == self->lastSectionDepth_ + 1 &&
+             (self->tocItems_.empty() || self->tocItems_.back().sectionIndex != self->sectionCounter_ - 1)) {
     self->inSectionTitle_ = true;
     self->sectionTitleDepth_ = self->depth;
     self->currentSectionTitle_.clear();
@@ -409,6 +433,23 @@ void XMLCALL Fb2::characterData(void* userData, const XML_Char* s, int len) {
 bool Fb2::parseXmlStream() {
   LOG_INF(TAG, "Starting streaming XML parse");
 
+  // A failed cache read can leave metadata and offsets from different sections.
+  sectionCounter_ = 0;
+  sectionOffsets_.clear();
+  parentSections_.reset();
+  lastSectionDepth_ = 0;
+  tocItems_.clear();
+  tocLut_.clear();
+  tocItemCount_ = 0;
+  depth = 0;
+  bodyCount_ = 0;
+  coverBinaryOffset_ = -1;
+  coverRef.clear();
+  coverContentType.clear();
+  title.clear();
+  author.clear();
+  language.clear();
+
   FsFile file;
   if (!SdMan.openFileForRead("FB2", filepath, file)) {
     return false;
@@ -440,6 +481,11 @@ bool Fb2::parseXmlStream() {
   }
 
   XML_SetUserData(xmlParser_, this);
+  prologBytes_ = 0;
+  XML_SetStartDoctypeDeclHandler(xmlParser_,
+                                 [](void* user, const XML_Char*, const XML_Char*, const XML_Char*, int internal) {
+                                   if (internal) static_cast<Fb2*>(user)->prologBytes_ = 1;
+                                 });
   XML_SetUnknownEncodingHandler(xmlParser_, expatUnknownEncodingHandler, nullptr);
   XML_SetElementHandler(xmlParser_, startElement, endElement);
   XML_SetCharacterDataHandler(xmlParser_, characterData);
@@ -477,7 +523,7 @@ bool Fb2::parseXmlStream() {
   return success;
 }
 
-bool Fb2::scanSectionOffsets(bool& indexed) {
+bool Fb2::scanBook(SectionScan* sections, bool& indexed, const std::function<bool()>& shouldAbort) const {
   LOG_INF(TAG, "Scanning section offsets");
 
   FsFile file;
@@ -493,7 +539,10 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
   }
 
   struct SectionScanCtx {
-    std::vector<SectionOffset>* offsets;
+    SectionScan* sections;
+    const std::bitset<kMaxSections>* parents;
+    uint32_t imageStart = 0;
+    uint32_t buckets[kImageBuckets] = {};
     FsFile index;
     bool indexOk = false;
     size_t bomSkip = 0;
@@ -506,8 +555,8 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
   };
 
   SectionScanCtx ctx;
-  ctx.offsets = &sectionOffsets_;
-  sectionOffsets_.clear();
+  ctx.sections = sections;
+  ctx.parents = &parentSections_;
 
   XML_Parser parser = XML_ParserCreate(explicitEncoding_);
   if (!parser) {
@@ -517,9 +566,11 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
   }
   ctx.parser = parser;
   ctx.bomSkip = bomSkip_;
-  ctx.indexOk = SdMan.openFileForWrite(TAG, cachePath + kImageIndex + ".tmp", ctx.index) &&
-                serialization::writePodChecked(ctx.index, sourceFingerprint_) &&
-                serialization::writePodChecked(ctx.index, uint32_t{0});
+  ctx.indexOk =
+      SdMan.openFileForWrite(TAG, cachePath + kImageIndex + ".tmp", ctx.index) &&
+      serialization::writePodChecked(ctx.index, sourceFingerprint_) &&
+      serialization::writePodChecked(ctx.index, uint32_t{0}) &&
+      ctx.index.write(reinterpret_cast<const uint8_t*>(ctx.buckets), sizeof(ctx.buckets)) == sizeof(ctx.buckets);
 
   auto scanStart = [](void* userData, const XML_Char* name, const XML_Char** atts) {
     auto* c = static_cast<SectionScanCtx*>(userData);
@@ -538,31 +589,42 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
         if (strcmp(atts[i], "id") != 0) continue;
         const size_t length = strlen(atts[i + 1]);
         const auto start = XML_GetCurrentByteIndex(c->parser);
-        const int count = XML_GetCurrentByteCount(c->parser);
-        if (start < 0 || count <= 0 || !length || length > UINT8_MAX) break;
-        const uint64_t offset = static_cast<uint64_t>(start) + count + c->bomSkip;
+        if (start < 0 || !length || length > UINT8_MAX) break;
+        const uint64_t offset = static_cast<uint64_t>(start) + c->bomSkip;
         if (offset > UINT32_MAX) break;
-        c->indexOk = serialization::writePodChecked(c->index, static_cast<uint32_t>(offset)) &&
+        auto& head = c->buckets[imageBucket({atts[i + 1], length})];
+        const uint32_t pos = c->index.position();
+        c->indexOk = serialization::writePodChecked(c->index, head) &&
+                     serialization::writePodChecked(c->index, static_cast<uint32_t>(offset)) &&
                      serialization::writePodChecked(c->index, static_cast<uint8_t>(length)) &&
                      c->index.write(atts[i + 1], length) == length;
+        head = pos;
         break;
       }
       c->skipUntilDepth = c->depth - 1;
       return;
     }
+    if (!c->sections) return;
     if (strcmp(tag, "body") == 0) {
       c->bodyCount++;
       c->inBody = (c->bodyCount == 1);
       return;
     }
+    if (c->inBody && strcmp(tag, "image") == 0 && (c->sectionStack.empty() || (*c->parents)[c->sectionStack.back()])) {
+      const auto start = static_cast<uint32_t>(XML_GetCurrentByteIndex(c->parser)) + c->bomSkip;
+      const auto& images = c->sections->leadingImages;
+      // Each image in one XML entity refers to the same source span.
+      if (images.empty() || images.back().startOffset != start) c->imageStart = start;
+    }
     if (strcmp(tag, "section") == 0 && c->inBody) {
       const auto start = XML_GetCurrentByteIndex(c->parser);
-      if (start < 0 || static_cast<uint64_t>(start) + c->bomSkip > UINT32_MAX) {
+      if (start < 0 || static_cast<uint64_t>(start) + c->bomSkip > UINT32_MAX ||
+          c->sections->offsets.size() >= kMaxSections) {
         XML_StopParser(c->parser, XML_FALSE);
         return;
       }
-      c->offsets->push_back({static_cast<uint32_t>(start) + static_cast<uint32_t>(c->bomSkip), 0});
-      c->sectionStack.push_back(static_cast<int>(c->offsets->size()) - 1);
+      c->sections->offsets.push_back({static_cast<uint32_t>(start) + static_cast<uint32_t>(c->bomSkip), 0});
+      c->sectionStack.push_back(static_cast<int>(c->sections->offsets.size()) - 1);
     }
   };
 
@@ -584,6 +646,19 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
     if (strcmp(tag, "body") == 0) {
       c->inBody = false;
     }
+    if (c->imageStart && strcmp(tag, "image") == 0) {
+      auto& images = c->sections->leadingImages;
+      const auto end = XML_GetCurrentByteIndex(c->parser);
+      const int count = XML_GetCurrentByteCount(c->parser);
+      if (end < 0 || count < 0 || static_cast<uint64_t>(end) + count + c->bomSkip > UINT32_MAX ||
+          (images.size() == images.capacity() && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) <
+                                                     std::max<size_t>(1, images.size() * 2) * sizeof(SectionOffset))) {
+        XML_StopParser(c->parser, XML_FALSE);
+        return;
+      }
+      images.push_back({c->imageStart, static_cast<uint32_t>(static_cast<uint64_t>(end) + count + c->bomSkip)});
+      c->imageStart = 0;
+    }
     if (strcmp(tag, "section") == 0 && c->inBody && !c->sectionStack.empty()) {
       int sectionIdx = c->sectionStack.back();
       c->sectionStack.pop_back();
@@ -594,7 +669,8 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
         XML_StopParser(c->parser, XML_FALSE);
         return;
       }
-      (*c->offsets)[sectionIdx].endOffset = static_cast<uint32_t>(static_cast<uint64_t>(end) + count + c->bomSkip);
+      c->sections->offsets[sectionIdx].endOffset =
+          static_cast<uint32_t>(static_cast<uint64_t>(end) + count + c->bomSkip);
     }
     c->depth--;
   };
@@ -605,6 +681,10 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
 
   bool success = true;
   while (file.available() > 0) {
+    if (CoverHelpers::isAbortRequested(shouldAbort)) {
+      success = false;
+      break;
+    }
     const int bytesRead = file.read(buffer, kChunkSize);
     if (bytesRead <= 0) {
       success = false;
@@ -621,10 +701,12 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
   XML_ParserFree(parser);
   if (success && ctx.indexOk) {
     const uint32_t size = ctx.index.position();
-    indexed = ctx.index.seek(sizeof(sourceFingerprint_)) && serialization::writePodChecked(ctx.index, size) &&
-              ctx.index.sync();
+    indexed =
+        ctx.index.seek(sizeof(sourceFingerprint_)) && serialization::writePodChecked(ctx.index, size) &&
+        ctx.index.write(reinterpret_cast<const uint8_t*>(ctx.buckets), sizeof(ctx.buckets)) == sizeof(ctx.buckets) &&
+        ctx.index.sync();
   }
-  ctx.index.close();
+  if (!ctx.index.close()) indexed = false;
 
   if (success) {
     LOG_INF(TAG, "Scanned %u section offsets", static_cast<unsigned int>(sectionOffsets_.size()));
@@ -633,70 +715,19 @@ bool Fb2::scanSectionOffsets(bool& indexed) {
 }
 
 void Fb2::filterNestedSections() {
-  if (sectionOffsets_.size() <= 1) return;
-
-  const size_t n = sectionOffsets_.size();
-
-  std::vector<bool> isParent(n, false);
-  for (size_t i = 0; i < n; i++) {
-    for (size_t j = 0; j < n; j++) {
-      if (i != j && sectionOffsets_[i].startOffset <= sectionOffsets_[j].startOffset &&
-          sectionOffsets_[i].endOffset >= sectionOffsets_[j].endOffset &&
-          (sectionOffsets_[i].startOffset != sectionOffsets_[j].startOffset ||
-           sectionOffsets_[i].endOffset != sectionOffsets_[j].endOffset)) {
-        isParent[i] = true;
-        break;
-      }
-    }
+  if (parentSections_.none()) return;
+  // A parent and its first leaf have the same position after compaction.
+  size_t leaf = 0;
+  size_t toc = 0;
+  for (size_t i = 0; i < sectionOffsets_.size(); ++i) {
+    while (toc < tocItems_.size() && tocItems_[toc].sectionIndex == static_cast<int>(i))
+      tocItems_[toc++].sectionIndex = static_cast<int>(leaf);
+    if (!parentSections_[i]) sectionOffsets_[leaf++] = sectionOffsets_[i];
   }
-
-  size_t parentCount = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (isParent[i]) parentCount++;
-  }
-  if (parentCount == 0) return;
-
-  // Build remap: old index → new index for leaves
-  std::vector<int> remap(n, -1);
-  int newIndex = 0;
-  for (size_t i = 0; i < n; i++) {
-    if (!isParent[i]) {
-      remap[i] = newIndex++;
-    }
-  }
-
-  // Parent sections → first child leaf
-  for (size_t i = 0; i < n; i++) {
-    if (!isParent[i]) continue;
-    for (size_t j = i + 1; j < n; j++) {
-      if (!isParent[j] && sectionOffsets_[j].startOffset >= sectionOffsets_[i].startOffset &&
-          sectionOffsets_[j].endOffset <= sectionOffsets_[i].endOffset) {
-        remap[i] = remap[j];
-        break;
-      }
-    }
-  }
-
-  for (auto& toc : tocItems_) {
-    if (toc.sectionIndex >= 0 && toc.sectionIndex < static_cast<int>(n)) {
-      toc.sectionIndex = remap[toc.sectionIndex];
-    }
-  }
-
-  std::vector<SectionOffset> filtered;
-  filtered.reserve(n - parentCount);
-  for (size_t i = 0; i < n; i++) {
-    if (!isParent[i]) {
-      filtered.push_back(sectionOffsets_[i]);
-    }
-  }
-  sectionOffsets_ = std::move(filtered);
-
-  LOG_INF(TAG, "Filtered %u parent sections, %u leaf sections remain", static_cast<unsigned int>(parentCount),
-          static_cast<unsigned int>(sectionOffsets_.size()));
+  sectionOffsets_.resize(leaf);
 }
 
-bool Fb2::generateSectionFiles(bool reuse) {
+bool Fb2::generateSectionFiles(bool reuse, const std::vector<SectionOffset>& leadingImages) {
   if (sectionOffsets_.empty()) {
     LOG_INF(TAG, "No sections to generate");
     return true;
@@ -730,18 +761,15 @@ bool Fb2::generateSectionFiles(bool reuse) {
   uint8_t buffer[1024];
 
   bool allOk = true;
+  size_t nextImage = 0;
   for (size_t i = 0; i < sectionOffsets_.size(); i++) {
     const std::string outPath = sectionFilePath(static_cast<int>(i));
+    const auto& section = sectionOffsets_[i];
+    const size_t firstImage = nextImage;
+    while (nextImage < leadingImages.size() && leadingImages[nextImage].endOffset <= section.startOffset) ++nextImage;
 
     if (reuse && SdMan.exists(outPath.c_str())) {
       continue;
-    }
-
-    const auto& section = sectionOffsets_[i];
-    if (section.startOffset >= section.endOffset || section.endOffset > source.size() ||
-        !source.seek(section.startOffset)) {
-      allOk = false;
-      break;
     }
 
     FsFile outFile;
@@ -751,19 +779,23 @@ bool Fb2::generateSectionFiles(bool reuse) {
       continue;
     }
 
-    const bool headerOk = outFile.write(xmlDecl.c_str(), xmlDecl.size()) == xmlDecl.size() &&
-                          outFile.write(wrapperStart.c_str(), wrapperStart.size()) == wrapperStart.size();
-
-    uint32_t remaining = section.endOffset - section.startOffset;
-    while (headerOk && remaining) {
-      const size_t chunk = std::min<size_t>(remaining, sizeof(buffer));
-      const int n = source.read(buffer, chunk);
-      if (n <= 0 || outFile.write(buffer, n) != static_cast<size_t>(n)) break;
-      remaining -= static_cast<uint32_t>(n);
-    }
-
-    const bool complete =
-        !remaining && outFile.write(wrapperEnd.c_str(), wrapperEnd.size()) == wrapperEnd.size() && outFile.sync();
+    const auto copySpan = [&](const SectionOffset& span) {
+      if (span.startOffset >= span.endOffset || span.endOffset > source.size() || !source.seek(span.startOffset))
+        return false;
+      uint32_t remaining = span.endOffset - span.startOffset;
+      while (remaining) {
+        const int n = source.read(buffer, std::min<size_t>(remaining, sizeof(buffer)));
+        if (n <= 0 || outFile.write(buffer, n) != static_cast<size_t>(n)) return false;
+        remaining -= static_cast<uint32_t>(n);
+      }
+      return true;
+    };
+    bool complete =
+        prologBytes_ ? copySpan({0, prologBytes_}) : outFile.write(xmlDecl.c_str(), xmlDecl.size()) == xmlDecl.size();
+    complete = complete && outFile.write(wrapperStart.c_str(), wrapperStart.size()) == wrapperStart.size();
+    for (size_t j = firstImage; complete && j < nextImage; ++j) complete = copySpan(leadingImages[j]);
+    complete = complete && copySpan(section) &&
+               outFile.write(wrapperEnd.c_str(), wrapperEnd.size()) == wrapperEnd.size() && outFile.sync();
     if (!outFile.close() || !complete) {
       SdMan.remove(outPath.c_str());
       allOk = false;
@@ -865,16 +897,25 @@ std::string Fb2::findCoverImage(const std::function<bool()>& shouldAbort) const 
 
 namespace {
 bool decodeBinary(FsFile& fb2File, const std::string& outputPath, const std::function<bool()>& shouldAbort,
-                  size_t maxBytes, bool& retry) {
+                  uint32_t prologBytes, const char* encoding, bool inlineImage, bool& retry) {
   FsFile outFile;
   if (!SdMan.openFileForWrite(TAG, outputPath, outFile)) {
     retry = true;
     return false;
   }
-  Base64Decoder decoder;
+  // Parse the internal entity declarations with the fragment. Do not load external resources.
+  const auto offset = fb2File.position();
+  XML_Parser parser = XML_ParserCreate(prologBytes ? encoding : "ISO-8859-1");
+  if (!parser || (prologBytes && !fb2File.seek(0))) retry = true;
   size_t written = 0;
   const Base64Decoder::WriteCallback write = [&](const uint8_t* data, size_t size) {
-    if (size > maxBytes - written) return false;
+    if (inlineImage && size > 512 * 1024 - written) return false;
+    // pngle allocates its 32 KiB dictionary and inflater in one block.
+    if (inlineImage && !written && size == 3 && !memcmp(data, "\x89PN", 3) &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 43 * 1024) {
+      retry = true;
+      return false;
+    }
     if (outFile.write(data, size) != size) {
       retry = true;
       return false;
@@ -882,19 +923,42 @@ bool decodeBinary(FsFile& fb2File, const std::string& outputPath, const std::fun
     written += size;
     return true;
   };
+  struct Payload {
+    Base64Decoder decoder;
+    const Base64Decoder::WriteCallback& write;
+    XML_Parser parser;
+  } payload{{}, write, parser};
+  if (parser) {
+    XML_SetUserData(parser, &payload);
+    XML_SetUnknownEncodingHandler(parser, expatUnknownEncodingHandler, nullptr);
+    XML_SetCharacterDataHandler(parser, [](void* user, const XML_Char* data, int n) {
+      auto& p = *static_cast<Payload*>(user);
+      p.decoder.feed(data, n, p.write);
+    });
+    XML_SetEndElementHandler(
+        parser, [](void* user, const XML_Char*) { XML_StopParser(static_cast<Payload*>(user)->parser, XML_TRUE); });
+  }
   bool success = false;
-  while (!CoverHelpers::isAbortRequested(shouldAbort)) {
+  while (!retry && !CoverHelpers::isAbortRequested(shouldAbort)) {
     uint8_t buf[256];
-    const int n = fb2File.read(buf, sizeof(buf));
+    const int n = fb2File.read(buf, prologBytes ? std::min<size_t>(prologBytes, sizeof(buf)) : sizeof(buf));
     if (n <= 0) {
       if (n < 0 || fb2File.available()) retry = true;
       break;
     }
-    const auto* end = static_cast<const uint8_t*>(memchr(buf, '<', n));
-    decoder.feed(reinterpret_cast<const char*>(buf), end ? static_cast<int>(end - buf) : n, write);
-    if (decoder.failed()) break;
-    if (end) {
-      success = decoder.finish(write) && written > 0;
+    const auto status = XML_Parse(parser, reinterpret_cast<const char*>(buf), n, XML_FALSE);
+    if (status == XML_STATUS_ERROR) {
+      if (XML_GetErrorCode(parser) == XML_ERROR_NO_MEMORY) retry = true;
+      break;
+    }
+    if (prologBytes) {
+      prologBytes -= static_cast<uint32_t>(n);
+      if (!prologBytes && !fb2File.seek(offset)) retry = true;
+      continue;
+    }
+    if (payload.decoder.failed()) break;
+    if (status == XML_STATUS_SUSPENDED) {
+      success = payload.decoder.finish(write) && written > 0;
       if (success && !outFile.sync()) {
         retry = true;
         success = false;
@@ -902,6 +966,7 @@ bool decodeBinary(FsFile& fb2File, const std::string& outputPath, const std::fun
       break;
     }
   }
+  if (parser) XML_ParserFree(parser);
   if (!outFile.close()) {
     retry = true;
     success = false;
@@ -911,39 +976,65 @@ bool decodeBinary(FsFile& fb2File, const std::string& outputPath, const std::fun
 }
 }  // namespace
 
-uint32_t Fb2::imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool& retry) const {
+uint32_t Fb2::imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool repair,
+                          bool& retry) const {
+  const auto path = cachePath + kImageIndex;
   FsFile index;
-  uint32_t saved;
-  if (!SdMan.openFileForRead(TAG, cachePath + kImageIndex, index) || !readImageIndexHeader(index, saved) ||
-      saved != sourceFingerprint_) {
-    index.close();
+  if (!SdMan.openFileForRead(TAG, path, index) && repair && SdMan.isMissing(path.c_str())) {
+    const auto pending = path + ".tmp";
+    bool indexed = false;
+    if (scanBook(nullptr, indexed, shouldAbort) && indexed && SdMan.commitFile(pending.c_str(), path.c_str())) {
+      SdMan.openFileForRead(TAG, path, index);
+    } else {
+      SdMan.remove(pending.c_str());
+    }
+  }
+  bool corrupt = false;
+  const auto lookup = [&]() -> uint32_t {
+    const size_t bucket = imageBucket(id);
+    uint32_t saved, pos;
     retry = true;
-    return 0;
-  }
-  uint32_t result = 0;
-  while (index.available() && !CoverHelpers::isAbortRequested(shouldAbort)) {
-    uint32_t offset;
-    uint8_t length;
-    char name[UINT8_MAX];
-    if (!serialization::readPodChecked(index, offset) || !serialization::readPodChecked(index, length) || !length ||
-        !offset || offset >= fileSize || index.read(name, length) != length) {
-      index.close();
-      SdMan.remove((cachePath + kImageIndex).c_str());
-      retry = true;
+    if (!readImageIndexHeader(index, saved) || saved != sourceFingerprint_ ||
+        !index.seek((2 + bucket) * sizeof(uint32_t)) || !serialization::readPodChecked(index, pos))
       return 0;
+    while (pos && !CoverHelpers::isAbortRequested(shouldAbort)) {
+      uint32_t previous, offset;
+      uint8_t length;
+      char name[UINT8_MAX];
+      if (pos < kImageHeaderSize || pos >= index.size() || index.size() - pos < 2 * sizeof(uint32_t) + 1) {
+        corrupt = true;
+        return 0;
+      }
+      if (!index.seek(pos) || !serialization::readPodChecked(index, previous) ||
+          !serialization::readPodChecked(index, offset) || !serialization::readPodChecked(index, length))
+        return 0;
+      if (previous >= pos || !length || !offset || offset >= fileSize || length > index.size() - index.position()) {
+        corrupt = true;
+        return 0;
+      }
+      if (index.read(name, length) != length) return 0;
+      if (imageBucket({name, length}) != bucket) {
+        corrupt = true;
+        return 0;
+      }
+      if (length == id.size() && memcmp(name, id.data(), length) == 0) {
+        retry = false;
+        return offset;
+      }
+      pos = previous;
     }
-    if (length == id.size() && memcmp(name, id.data(), length) == 0) {
-      result = offset;
-      break;
-    }
-  }
+    retry = false;
+    return 0;
+  };
+  const uint32_t offset = lookup();
   index.close();
-  return result;
+  if (corrupt) SdMan.remove(path.c_str());
+  return offset;
 }
 
 std::shared_ptr<ImageBlock> Fb2::loadImage(const std::string& id, const RenderConfig& config,
-                                           const std::function<bool()>& shouldAbort, bool& retry) const {
-  const uint32_t offset = imageOffset(id, shouldAbort, retry);
+                                           const std::function<bool()>& shouldAbort, bool repair, bool& retry) const {
+  const uint32_t offset = imageOffset(id, shouldAbort, repair, retry);
   if (!offset) return nullptr;
   const auto dir = cachePath + "/images";
   const auto path = dir + "/" + std::to_string(sourceFingerprint_) + "_" + std::to_string(offset) + "_" +
@@ -957,7 +1048,7 @@ std::shared_ptr<ImageBlock> Fb2::loadImage(const std::string& id, const RenderCo
       return nullptr;
     }
     const auto temp = dir + "/source.tmp";
-    const bool decoded = decodeBinary(source, temp, shouldAbort, 512 * 1024, retry);
+    const bool decoded = decodeBinary(source, temp, shouldAbort, prologBytes_, explicitEncoding_, true, retry);
     source.close();
     if (!decoded) return nullptr;
     bool transient = false;
@@ -1006,40 +1097,8 @@ bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::functio
     return false;
   }
 
-  // Scan forward past '>' that closes the <binary ...> start tag.
-  // FB2 <binary> attributes are only id and content-type (simple filenames/MIME types),
-  // so '>' will not appear inside attribute values in well-formed FB2 files.
-  constexpr size_t kBufSize = 256;
-  uint8_t buf[kBufSize];
-  bool foundTagEnd = false;
-  int scanLimit = 512;
-
-  while (!foundTagEnd && scanLimit > 0 && fb2File.available() > 0) {
-    if (CoverHelpers::isAbortRequested(shouldAbort)) {
-      fb2File.close();
-      return false;
-    }
-    size_t toRead = static_cast<size_t>(scanLimit) < kBufSize ? static_cast<size_t>(scanLimit) : kBufSize;
-    const int n = fb2File.read(buf, toRead);
-    if (n <= 0) break;
-    scanLimit -= n;
-
-    for (int i = 0; i < n; i++) {
-      if (buf[i] == '>') {
-        // Seek back to just after '>'
-        foundTagEnd = fb2File.seek(fb2File.position() - (n - i - 1));
-        break;
-      }
-    }
-  }
-
-  if (!foundTagEnd) {
-    fb2File.close();
-    return false;
-  }
-
   bool retry = false;
-  const bool success = decodeBinary(fb2File, outputPath, shouldAbort, fileSize, retry);
+  const bool success = decodeBinary(fb2File, outputPath, shouldAbort, prologBytes_, explicitEncoding_, false, retry);
   fb2File.close();
   return success;
 }
@@ -1143,14 +1202,15 @@ bool Fb2::loadMetaCache() {
   fileSize = cachedFileSize;
 
   uint16_t sectionCount;
-  if (!serialization::readPodChecked(file, sectionCount)) {
+  if (!serialization::readPodChecked(file, sectionCount) || sectionCount > kMaxSections) {
     file.close();
     return false;
   }
   sectionCounter_ = sectionCount;
 
   uint16_t tocItemCount;
-  if (!serialization::readPodChecked(file, tocItemCount)) {
+  if (!serialization::readPodChecked(file, tocItemCount) || tocItemCount > kMaxSections ||
+      heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < tocItemCount * sizeof(uint32_t)) {
     file.close();
     return false;
   }
@@ -1171,27 +1231,38 @@ bool Fb2::loadMetaCache() {
     }
   }
 
-  // Load section offsets (v5+)
+  sectionOffsets_.clear();
   uint16_t sectionOffsetCount;
-  if (serialization::readPodChecked(file, sectionOffsetCount)) {
-    sectionOffsets_.clear();
+  if (serialization::readPodChecked(file, sectionOffsetCount) && sectionOffsetCount <= sectionCount &&
+      heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= sectionOffsetCount * sizeof(SectionOffset)) {
     sectionOffsets_.reserve(sectionOffsetCount);
     for (uint16_t i = 0; i < sectionOffsetCount; i++) {
       SectionOffset off;
       if (!serialization::readPodChecked(file, off.startOffset) ||
           !serialization::readPodChecked(file, off.endOffset)) {
         sectionOffsets_.clear();
-        break;
+        file.close();
+        return false;
       }
       sectionOffsets_.push_back(off);
     }
+  } else {
+    file.close();
+    return false;
   }
+  uint8_t forceUtf8;
+  if (!serialization::readPodChecked(file, prologBytes_) || prologBytes_ > fileSize ||
+      !serialization::readPodChecked(file, forceUtf8) || forceUtf8 > 1) {
+    file.close();
+    return false;
+  }
+  explicitEncoding_ = forceUtf8 ? "UTF-8" : nullptr;
 
   file.close();
   return true;
 }
 
-bool Fb2::saveMetaCache() const {
+bool Fb2::saveMetaCache() {
   setupCacheDir();
 
   FsFile file;
@@ -1200,39 +1271,38 @@ bool Fb2::saveMetaCache() const {
     return false;
   }
 
-  serialization::writePod(file, kMetaCacheVersion);
-  serialization::writeString(file, title);
-  serialization::writeString(file, author);
-  serialization::writeString(file, coverRef);
-  serialization::writeString(file, language);
-  serialization::writeString(file, coverContentType);
-  serialization::writePod(file, coverBinaryOffset_);
-
-  const uint32_t size32 = static_cast<uint32_t>(fileSize);
-  serialization::writePod(file, size32);
-
-  const uint16_t sectionCount = static_cast<uint16_t>(sectionCounter_);
-  serialization::writePod(file, sectionCount);
-
   const uint16_t tocItemCount = static_cast<uint16_t>(tocItems_.size());
-  serialization::writePod(file, tocItemCount);
+  bool ok = serialization::writePodChecked(file, kMetaCacheVersion) && serialization::writeStringChecked(file, title) &&
+            serialization::writeStringChecked(file, author) && serialization::writeStringChecked(file, coverRef) &&
+            serialization::writeStringChecked(file, language) &&
+            serialization::writeStringChecked(file, coverContentType) &&
+            serialization::writePodChecked(file, coverBinaryOffset_) &&
+            serialization::writePodChecked(file, static_cast<uint32_t>(fileSize)) &&
+            serialization::writePodChecked(file, static_cast<uint16_t>(sectionCounter_)) &&
+            serialization::writePodChecked(file, tocItemCount);
+  tocLut_.clear();
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < tocItemCount * sizeof(uint32_t)) ok = false;
+  if (ok) tocLut_.reserve(tocItemCount);
 
   for (const auto& item : tocItems_) {
-    serialization::writeString(file, item.title);
-    const int16_t idx = static_cast<int16_t>(item.sectionIndex);
-    serialization::writePod(file, idx);
+    if (!ok) break;
+    tocLut_.push_back(static_cast<uint32_t>(file.position()));
+    ok = serialization::writeStringChecked(file, item.title) &&
+         serialization::writePodChecked(file, static_cast<int16_t>(item.sectionIndex));
   }
 
   // Save section offsets (v5+)
   const uint16_t sectionOffsetCount = static_cast<uint16_t>(sectionOffsets_.size());
-  serialization::writePod(file, sectionOffsetCount);
+  ok = ok && serialization::writePodChecked(file, sectionOffsetCount);
   for (const auto& off : sectionOffsets_) {
-    serialization::writePod(file, off.startOffset);
-    serialization::writePod(file, off.endOffset);
+    if (!ok) break;
+    ok = serialization::writePodChecked(file, off.startOffset) && serialization::writePodChecked(file, off.endOffset);
   }
 
-  file.sync();
-  file.close();
+  ok = ok && serialization::writePodChecked(file, prologBytes_) &&
+       serialization::writePodChecked(file, static_cast<uint8_t>(explicitEncoding_ != nullptr)) && file.sync();
+  if (!file.close() || !ok) return false;
+  tocItemCount_ = tocItemCount;
   LOG_INF(TAG, "Saved meta cache (%u TOC items, %u sections)", tocItemCount, sectionOffsetCount);
   return true;
 }
@@ -1240,6 +1310,7 @@ bool Fb2::saveMetaCache() const {
 Fb2::TocItem Fb2::getTocItem(uint16_t index) const {
   TocItem item;
   if (index >= tocItemCount_) return item;
+  if (index < tocItems_.size()) return tocItems_[index];
 
   FsFile file;
   if (!SdMan.openFileForRead("FB2", metaCachePath(), file)) return item;

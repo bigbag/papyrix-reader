@@ -10,6 +10,7 @@
 #include <HomeThumbnail.h>
 #include <expat.h>
 
+#include <bitset>
 #include <climits>
 #include <cstdint>
 #include <functional>
@@ -54,6 +55,7 @@ class Fb2 {
   // XML parsing state
   XML_Parser xmlParser_ = nullptr;
   size_t bomSkip_ = 0;
+  uint32_t prologBytes_ = 0;
   const char* explicitEncoding_ = nullptr;
   int depth = 0;
   int skipUntilDepth = INT_MAX;  // Skip content inside binary tags
@@ -79,6 +81,9 @@ class Fb2 {
   std::vector<uint32_t> tocLut_;
   uint16_t tocItemCount_ = 0;
   int sectionCounter_ = 0;
+  static constexpr int kMaxSections = 500;
+  std::bitset<kMaxSections> parentSections_;
+  int lastSectionDepth_ = 0;
   bool inSectionTitle_ = false;
   int sectionTitleDepth_ = 0;
   std::string currentSectionTitle_;
@@ -92,13 +97,17 @@ class Fb2 {
   bool metadataOnly_ = false;
 
   bool parseXmlStream();
-  bool scanSectionOffsets(bool& indexed);
+  struct SectionScan {
+    std::vector<SectionOffset>& offsets;
+    std::vector<SectionOffset> leadingImages;
+  };
+  bool scanBook(SectionScan* sections, bool& indexed, const std::function<bool()>& shouldAbort = {}) const;
   void filterNestedSections();
-  bool generateSectionFiles(bool reuse);
-  uint32_t imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool& retry) const;
+  bool generateSectionFiles(bool reuse, const std::vector<SectionOffset>& leadingImages);
+  uint32_t imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool repair, bool& retry) const;
   void postProcessMetadata();
   bool loadMetaCache();
-  bool saveMetaCache() const;
+  bool saveMetaCache();
   std::string metaCachePath() const;
   std::string sectionFilePath(int sectionIndex) const;
   home_thumbnail::Result prepareCoverSource(std::string& sourcePath, bool& temporary,
@@ -136,8 +145,9 @@ class Fb2 {
   const std::string& getCachePath() const { return cachePath; }
   const std::string& getPath() const { return filepath; }
   uint32_t sourceFingerprint() const { return sourceFingerprint_; }
+  const char* xmlEncoding() const { return explicitEncoding_; }
   std::shared_ptr<ImageBlock> loadImage(const std::string& id, const RenderConfig& config,
-                                        const std::function<bool()>& shouldAbort, bool& retry) const;
+                                        const std::function<bool()>& shouldAbort, bool repair, bool& retry) const;
 
   // Metadata
   const std::string& getTitle() const { return title; }

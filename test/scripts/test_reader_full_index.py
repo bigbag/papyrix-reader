@@ -38,24 +38,33 @@ std::unique_ptr<ImageBlock> ImageBlock::deserialize(FsFile&) { return nullptr; }
 
 unsigned parsedPages = 0;
 bool stopsAfterPrefix = false;
+bool imageFailure = false;
+uint32_t chapterPages = 3;
+bool pressDuringParse = false;
+struct {
+  bool back = false;
+  void update() { back = pressDuringParse && parsedPages > 0; }
+} inputManager;
 class Parser : public ContentParser {
  public:
   template<class... Args> explicit Parser(Args&&...) {}
   bool parsePages(const std::function<void(std::unique_ptr<Page>)>& emit, uint32_t maxPages,
                   const AbortCallback& abort) override {
     uint32_t made = 0;
-    while (emitted < 3 && (maxPages == 0 || made < maxPages)) {
+    while (emitted < chapterPages && (maxPages == 0 || made < maxPages)) {
       if (abort && abort()) return false;
       emit(std::make_unique<Page>());
       ++emitted;
       ++made;
       ++parsedPages;
+      if (pressDuringParse) testManualMillisValue += 50;
       if (stopsAfterPrefix && emitted == 2) return true;
     }
     return true;
   }
-  bool hasMoreContent() const override { return emitted < 3; }
+  bool hasMoreContent() const override { return emitted < chapterPages; }
   bool canResume() const override { return !stopsAfterPrefix && emitted > 0; }
+  bool requiresImageRebuild() const override { return imageFailure && emitted == chapterPages; }
   void reset() override { emitted = 0; }
   uint32_t emitted = 0;
 };
@@ -138,12 +147,20 @@ struct Content {
 struct Core {
   Content content;
   Events events;
-  struct Input { void resetIdleTimer() {} } input;
+  struct Input {
+    Events& events;
+    void resetIdleTimer() {}
+    void poll() { if (inputManager.back) events.back = true; }
+  } input{events};
   struct Cpu { void unthrottle() {} } cpu;
   struct Settings { int statusBar = 1; bool showImages = false; } settings;
 };
 int getReaderViewport(bool) { return 0; }
-RenderConfig makeRenderConfig(const Core&, const Theme&, int) { return {}; }
+RenderConfig makeRenderConfig(const Core& core, const Theme&, int) {
+  RenderConfig config;
+  config.showImages = core.settings.showImages;
+  return config;
+}
 struct {
   int savedPercent = -1;
   bool recordSession(const std::string&, uint32_t, bool hasProgress, uint8_t percent) {
@@ -287,6 +304,51 @@ int main() {
     finish(backup, core);
     check(parsedPages == 6 && PageCache::probe(path, config).valid,
           "a valid backup is not hidden by exclusive creation");
+
+    if (type == ContentType::Fb2) {
+      SdMan.reset();
+      core.settings.showImages = true;
+      const auto imageConfig = makeRenderConfig(core, THEME_MANAGER.current(), 0);
+      imageFailure = true;
+      chapterPages = 55;
+      ReaderState marked;
+      marked.startFullBookIndexing(core);
+      finish(marked, core);
+      check(!marked.isFullyIndexed(core), "placeholder counts cannot finish indexing");
+      ReaderState unreadable;
+      unreadable.startFullBookIndexing(core);
+      SdMan.setReadLimit(36);  // The commit record fits. Both payload header reads fail.
+      unreadable.processIndexingChunk(core);
+      SdMan.setReadLimit(SIZE_MAX);
+      PageCache original(path);
+      check(original.load(imageConfig) && original.requiresImageRebuild() && !original.isPartial() &&
+            original.pageCount() == 55 && original.loadPage(54),
+            "two short header reads do not replace a committed retry with the first batch");
+      ReaderState persistent;
+      persistent.startFullBookIndexing(core);
+      persistent.processIndexingChunk(core);
+      PageCache retained(path);
+      check(retained.load(imageConfig) && retained.requiresImageRebuild() && !retained.isPartial() &&
+            retained.pageCount() == 55 && retained.loadPage(54),
+            "a failure after the first batch preserves the complete committed layout");
+      imageFailure = false;
+      ReaderState retry;
+      retry.startFullBookIndexing(core);
+      finish(retry, core);
+      PageCache repaired(path);
+      check(repaired.load(imageConfig) && !repaired.requiresImageRebuild() && retry.isFullyIndexed(core),
+            "the next indexing run retries images before publishing exact counts");
+      chapterPages = 3;
+      core.settings.showImages = false;
+      SdMan.reset();
+      parsedPages = 0;
+      pressDuringParse = true;
+      ReaderState during;
+      during.startFullBookIndexing(core);
+      during.processIndexingChunk(core);
+      pressDuringParse = false;
+      check(during.indexingCancelled_ && parsedPages == 1, "Back cancels indexing while the main loop is blocked");
+    }
 
     SdMan.reset();
     ReaderState cancelled;

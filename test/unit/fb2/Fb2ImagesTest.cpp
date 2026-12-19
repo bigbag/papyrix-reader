@@ -13,6 +13,12 @@ namespace {
 constexpr char path[] = "/books/images.fb2";
 constexpr char png[] = "iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAAAAABxv6TAAAAAFklEQVR4nGNgGAWjYBSMglEwChgwAAAGIAABwDxRqQAAAABJRU5ErkJggg==";
 constexpr char tiny[] = "iVBORw0KGgoAAAANSUhEUgAAABMAAAAgCAAAAADV1RwTAAAAEElEQVR4nGNgGAWjgGHAAAACgAABpAXqZgAAAABJRU5ErkJggg==";
+constexpr char jpeg[] =
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8f"
+    "ExciJCIeJBweHx7/wAALCAAUABQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9"
+    "AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZn"
+    "aGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP0"
+    "9fb3+Pn6/9oACAEBAAA/APjKiiiiiiiiv//Z";
 
 std::string bookXml(const std::string& body, const std::string& data = png) {
   return "\xEF\xBB\xBF<?xml version='1.0' encoding='UTF-8'?><FictionBook xmlns:x='http://www.w3.org/1999/xlink'>"
@@ -91,19 +97,59 @@ int main() {
     full.clear();
     runner.expectTrue(restored.parsePages([&](auto page) { full += contents(*page); }) && full == result,
                       "rebuild a truncated index even when its fingerprint is intact");
+    auto damaged = SdMan.getWrittenData(index);
+    if (damaged.empty()) return 1;
+    damaged.at(0) ^= 1;
+    SdMan.registerFile(dir + "/metrics.bin", "old counts");
+    SdMan.registerFile(index, damaged);
+    Fb2 recovered(path, "/cache");
+    runner.expectTrue(recovered.load() && SdMan.exists(firstImage), "a damaged fingerprint keeps current bitmaps");
+    runner.expectTrue(!SdMan.exists(dir + "/metrics.bin"), "invalidating layout also invalidates page counts");
+    Fb2Parser interrupted(recovered, 0, renderer, config);
+    SdMan.setReadObserver([&](const char* name) {
+      if (name == index) SdMan.setFailBufferReadAfter(gMockBufferReadCalls + 3);
+    });
+    runner.expectTrue(interrupted.parsePages([](auto) {}) && interrupted.requiresImageRebuild() && SdMan.exists(index),
+                      "a short lookup read must not delete a valid image index");
+    SdMan.setReadObserver({});
+    SdMan.setFailBufferReadAfter(SIZE_MAX);
+    interrupted.reset();
+    full.clear();
+    runner.expectTrue(interrupted.parsePages([&](auto page) { full += contents(*page); }) && full == result,
+                      "the next layout can read the same index");
+    damaged = SdMan.getWrittenData(index);
+    const uint32_t invalidOffset = 1;
+    const size_t bucket = std::hash<std::string_view>{}("art") % 64;
+    if (damaged.size() < (bucket + 3) * sizeof(uint32_t)) return 1;
+    memcpy(damaged.data() + (bucket + 2) * sizeof(uint32_t), &invalidOffset, sizeof(invalidOffset));
+    SdMan.registerFile(index, damaged);
+    interrupted.reset();
+    runner.expectTrue(interrupted.parsePages([](auto) {}) && interrupted.requiresImageRebuild(),
+                      "reject an impossible bucket offset even with a valid index header");
+    interrupted.reset();
+    full.clear();
+    runner.expectTrue(interrupted.parsePages([&](auto page) { full += contents(*page); }) && full == result,
+                      "retry rebuilds an invalid bucket without reopening the book");
   }
   {
     SdMan.registerFile(path, bookXml("<image href='#art'/><image href='#bad'/><image href='#tiny'/>"
                                      "<image href='#missing'/><image href='other.fb2#art'/><p>end</p>"));
+    const auto partial = dir + "/images/" + std::to_string(config.sourceFingerprint) + "_1_80x40.bmp.part";
+    SdMan.registerFile(partial, "partial");
+    SdMan.registerFile(dir + "/images/source.tmp", "interrupted");
     Fb2 replacement(path, "/cache");
     runner.expectTrue(replacement.load() && replacement.sourceFingerprint() != config.sourceFingerprint,
                       "replacing the source refreshes the sections and image offsets");
+    runner.expectTrue(!SdMan.exists(partial) && !SdMan.exists(dir + "/images/source.tmp"),
+                      "replacing a book removes interrupted image files");
     config.sourceFingerprint = replacement.sourceFingerprint();
     Fb2Parser parser(replacement, 0, renderer, config);
+    SdMan.registerFile(dir + "/metrics.bin", "exact counts");
     SdMan.setOpenFileForWriteFailCount(1);
     std::string text;
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "?end" &&
                           parser.requiresImageRebuild(), "SD failure retains text and requests another build");
+    runner.expectTrue(!SdMan.exists(dir + "/metrics.bin"), "invalidate counts before publishing a placeholder");
     parser.reset();
     text.clear();
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "#end" &&
@@ -162,9 +208,10 @@ int main() {
     Fb2 nested(path, "/cache");
     runner.expectTrue(nested.load() && nested.getSectionCount() == 2, "scan adjacent sections after a UTF-8 BOM");
     auto metadata = SdMan.getWrittenData(dir + "/meta.bin");
-    if (metadata.size() < sizeof(uint32_t) || nested.getSectionCount() != 2) return 1;
+    const size_t suffix = sizeof(uint32_t) + sizeof(uint8_t);
+    if (metadata.size() < sizeof(uint32_t) + suffix || nested.getSectionCount() != 2) return 1;
     const uint32_t shortened = nested.getSectionOffsets().back().endOffset - 1;
-    memcpy(&metadata[metadata.size() - sizeof(shortened)], &shortened, sizeof(shortened));
+    memcpy(&metadata[metadata.size() - suffix - sizeof(shortened)], &shortened, sizeof(shortened));
     SdMan.registerFile(dir + "/meta.bin", metadata);
     SdMan.remove(nested.getSectionPath(1).c_str());
     Fb2 reopened(path, "/cache");
@@ -182,16 +229,118 @@ int main() {
     SdMan.setReadObserver({});
   }
   {
-    const auto xml = "<?xml version='1.0' encoding='windows-1251'?><FictionBook>" + std::string(1500, ' ') +
-                     "<body><section><p>\xCF\xF0\xE8\xE2\xE5\xF2</p><image href='#art'/></section></body>"
+    const auto xml = "<?xml version='1.0' encoding='windows-1251'?><!DOCTYPE FictionBook [<!ENTITY ref 'art'>]>"
+                     "<FictionBook><description><title-info><book-title>\xCA\xED\xE8\xE3\xE0</book-title></title-info>"
+                     "</description><body><section>" + std::string(4200, ' ') +
+                     "<p>\xCF\xF0\xE8\xE2\xE5\xF2</p><image href='#&ref;'/></section></body>"
                      "<binary id='art'>" + png + "</binary></FictionBook>";
     SdMan.registerFile(path, xml);
-    Fb2 legacy(path, "/cache");
-    runner.expectTrue(legacy.load(), "scan a legacy book after long ASCII metadata");
-    Fb2Parser parser(legacy, 0, renderer, config);
+    for (int i = 0; i < 2; ++i) {
+      Fb2 legacy(path, "/cache");
+      runner.expectTrue(legacy.load(), "open a Windows-1251 book");
+      Fb2Parser parser(legacy, 0, renderer, config);
+      std::string text;
+      runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "Привет#",
+                        "cold and warm layouts use the book encoding after a long ASCII prefix");
+    }
+  }
+  {
+    SdMan.registerFile(path, bookXml("<title><p>Chapter</p></title><poem><title><p>Poem</p></title></poem>"
+                                     "<image href='#art'/>"));
+    Fb2 initial(path, "/cache"), home(path, "/cache"), reader(path, "/cache");
+    runner.expectTrue(initial.load() && initial.tocCount() == 1, "only a section title creates a TOC entry");
+    auto metadata = SdMan.getWrittenData(dir + "/meta.bin");
+    if (metadata.empty()) return 1;
+    metadata.pop_back();
+    SdMan.registerFile(dir + "/meta.bin", metadata);
+    runner.expectTrue(home.loadMetadataOnly() && home.getTitle() == "Pictures" && reader.load() &&
+                          reader.tocCount() == 1 && reader.getTocItem(0).title == "Chapter",
+                      "Home cannot publish partially read offsets without their TOC");
+  }
+  {
+    const std::string data = jpeg;
+    auto xml = bookXml("<title><p><image href='#&ref;'/></p></title><image href='#art'/><image href='#art'/>"
+                       "<section><p>Child</p></section><section><p>End</p></section>",
+                       "&start;<![CDATA[" + data.substr(4, 101) + "]]><!-- split -->" + data.substr(105));
+    xml.insert(xml.find("<body>") + 6, "&pair;");
+    xml.insert(xml.find("<FictionBook"), "<!DOCTYPE FictionBook [<!ENTITY mime 'image/jpeg'><!ENTITY ref 'art'>"
+                                         "<!ENTITY pair \"<image href='#art'/><image href='#art'/>\">"
+                                         "<!ENTITY start '/9j/'>]>");
+    xml.replace(xml.find("image/png"), 9, "&mime;");
+    SdMan.registerFile(path, xml);
+    Fb2 illustrated(path, "/cache");
+    runner.expectTrue(illustrated.load() && illustrated.getSectionCount() == 2 &&
+                          illustrated.extractEmbeddedCover("/cover.jpg") && SdMan.getWrittenData("/cover.jpg").size() == 339,
+                      "decode JPEG character data through CDATA and comments");
     std::string text;
-    runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "Привет#",
-                      "both scans use the same Windows-1251 encoding");
+    for (int i = 0; i < 2; ++i) {
+      Fb2Parser parser(illustrated, i, renderer, config);
+      runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }), "read an illustrated parent");
+    }
+    runner.expectEqual("#####ChildEnd", text, "body, title and parent images precede only the first leaf");
+  }
+  {
+    SdMan.registerFile(path, bookXml("<p>A</p><p>B</p><subtitle>One two three four five six</subtitle>"
+                                     "<p>Body</p><image href='#art'/>"));
+    SdMan.setPathWriteLimit(dir + "/images.idx.tmp", 2);
+    Fb2 retryBook(path, "/cache");
+    runner.expectTrue(retryBook.load(), "text remains available after an index write failure");
+    SdMan.clearPathWriteLimit(dir + "/images.idx.tmp");
+    Fb2Parser parser(retryBook, 0, renderer, config);
+    std::string text;
+    bool bodyAligned = false;
+    std::string pages;
+    const auto capture = [&](auto page) {
+      text += contents(*page);
+      pages += contents(*page) + "|";
+      for (const auto& element : page->elements) {
+        if (element->getTag() != TAG_PageLine) continue;
+        const auto& block = static_cast<const PageLine&>(*element).getTextBlock();
+        if (!block.getWords().empty() && block.getWords()[0].word == "Body")
+          bodyAligned = block.getStyle() == config.paragraphAlignment;
+      }
+    };
+    bool ok = parser.parsePages(capture, 1);
+    for (int i = 0; ok && parser.hasMoreContent() && i < 5; ++i) ok = parser.parsePages(capture, 1);
+    runner.expectTrue(ok && bodyAligned && text == "ABOnetwothreefourfivesixBody#" && !parser.requiresImageRebuild(),
+                      "resume restores paragraph alignment and repairs the missing index without a reopen");
+    const auto batched = pages;
+    pages.clear();
+    parser.reset();
+    runner.expectTrue(parser.parsePages(capture) && pages == batched, "subtitle spacing is independent of batch size");
+    SdMan.removeDir((dir + "/images").c_str());
+    testSetLargestFreeBlock(32 * 1024);
+    parser.reset();
+    text.clear();
+    runner.expectTrue(parser.parsePages(capture) && text == "ABOnetwothreefourfivesixBody?" && parser.requiresImageRebuild(),
+                      "defer PNG conversion without losing text when the decoder cannot fit");
+    testResetLargestFreeBlock();
+  }
+  {
+    auto xml = bookXml("<image href='#рис'/>");
+    xml.replace(xml.find("UTF-8"), 5, "windows-1251");
+    xml.replace(xml.find("id='art'"), 8, "id='рис'");
+    SdMan.registerFile(path, xml.substr(3));
+    Fb2 first(path, "/cache"), warm(path, "/cache");
+    runner.expectTrue(first.load() && warm.load(), "open a UTF-8 source with a legacy declaration twice");
+    SdMan.remove((dir + "/images.idx").c_str());
+    Fb2Parser parser(warm, 0, renderer, config);
+    std::string text;
+    runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "#",
+                      "repair uses the detected source encoding for non-ASCII identifiers");
+  }
+  {
+    SdMan.registerFile(path, bookXml("<section><image href='#art'/></section><section><p>Last</p></section>"));
+    SdMan.setPathWriteLimit(dir + "/meta.bin", 3);
+    Fb2 incomplete(path, "/cache");
+    runner.expectTrue(incomplete.load() && incomplete.getSectionCount() == 2, "a failed metadata write retains both sections");
+    SdMan.clearPathWriteLimit(dir + "/meta.bin");
+    Fb2Parser parser(incomplete, 0, renderer, config);
+    std::string text;
+    runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "#",
+                      "a failed metadata write does not block images");
+    Fb2 reopened(path, "/cache");
+    runner.expectTrue(reopened.load() && reopened.getSectionCount() == 2, "an image repair cannot publish stale metadata");
   }
   {
     SdMan.registerFile(path, bookXml("<image href='#art'/><p>safe</p>", std::string(700000, 'A')));

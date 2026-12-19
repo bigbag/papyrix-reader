@@ -14,6 +14,7 @@
 #include <HomeThumbnail.h>
 #include <HtmlParser.h>
 #include <I18n.h>
+#include <InputManager.h>
 #include <Logging.h>
 #include <MarkdownParser.h>
 #include <Page.h>
@@ -48,6 +49,8 @@
 #include "ThemeManager.h"
 
 #define TAG "READER"
+
+extern InputManager inputManager;
 
 namespace papyrix {
 
@@ -353,7 +356,13 @@ bool ReaderState::applyLivePageCounts(int firstEmpty, int emptyCount) {
   if (pageCache_ && currentSpineIndex_ >= 0 &&
       currentSpineIndex_ < static_cast<int>(globalSectionPageMetrics_.size())) {
     auto& metric = globalSectionPageMetrics_[static_cast<size_t>(currentSpineIndex_)];
-    const auto cacheUpdate = page_metrics::applyCache(metric, pageCache_->pageCount(), pageCache_->isPartial());
+    const bool retry = pageCache_->requiresImageRebuild();
+    if (retry && metric.exact) {
+      metric.exact = false;
+      changed = true;
+    }
+    const auto cacheUpdate =
+        page_metrics::applyCache(metric, pageCache_->pageCount(), pageCache_->isPartial() || retry);
     if (cacheUpdate.changed && (metric.exact || !globalSectionPageMetricsInitialized_)) changed = true;
   }
   return changed;
@@ -457,7 +466,7 @@ void ReaderState::initializeGlobalPageMetrics(Core& core, int firstEmpty, int em
       // Accept pageCount==0: complete empty sections are exact (not missing).
       if (probe.valid) {
         auto& metric = globalSectionPageMetrics_[static_cast<size_t>(idx)];
-        page_metrics::applyCache(metric, probe.pageCount, probe.partial);
+        page_metrics::applyCache(metric, probe.pageCount, probe.partial || probe.imageRetry);
       }
     }
     dir.close();
@@ -526,7 +535,7 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
     if (globalSectionPageMetricsInitialized_ && !globalSectionPageMetrics_.empty()) {
       const int textStart = type == ContentType::Epub ? textStartIndex_ : 0;
       metrics = page_metrics::resolve(globalSectionPageMetrics_, currentSpineIndex_, currentSectionPage_, textStart);
-      if (!pageCache_ || pageCache_->isPartial()) metrics.atEnd = false;
+      if (!pageCache_ || pageCache_->isPartial() || pageCache_->requiresImageRebuild()) metrics.atEnd = false;
       return metrics;
     }
   }
@@ -534,7 +543,7 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
   // Fallback: single-section formats (TXT, Markdown, HTML) or uninitialized metrics
   if (pageCache_) {
     metrics.currentPage = currentSectionPage_ + 1;
-    if (pageCache_->isPartial()) {
+    if (pageCache_->isPartial() || pageCache_->requiresImageRebuild()) {
       const uint32_t est = pageCache_->estimatedTotalPages();
       metrics.totalPages = est > 0 ? static_cast<int>(est) : static_cast<int>(pageCache_->pageCount());
       metrics.totalIsExact = false;
@@ -1037,8 +1046,8 @@ void ReaderState::refreshReadingProgress(Core& core) {
     return;
   }
   if (currentSectionPage_ != lastRenderedSectionPage_) return;
-  lastRenderedAtSectionEnd_ =
-      !pageCache_->isPartial() && static_cast<uint32_t>(lastRenderedSectionPage_) + 1 == pageCache_->pageCount();
+  lastRenderedAtSectionEnd_ = !pageCache_->isPartial() && !pageCache_->requiresImageRebuild() &&
+                              static_cast<uint32_t>(lastRenderedSectionPage_) + 1 == pageCache_->pageCount();
   if (lastRenderedAtSectionEnd_) updateReadingProgress(resolveGlobalPageMetrics(core));
 }
 
@@ -2406,6 +2415,7 @@ void ReaderState::processIndexingChunk(Core& core) {
   const auto config = makeRenderConfig(core, theme, vp);
 
   auto noteCurrentExact = [this](uint32_t pages) {
+    if (indexingCache_ && indexingCache_->requiresImageRebuild()) return;
     if (indexingSpine_ < 0 || indexingSpine_ >= static_cast<int>(globalSectionPageMetrics_.size())) return;
     page_metrics::applyCache(globalSectionPageMetrics_[static_cast<size_t>(indexingSpine_)], pages, false);
   };
@@ -2437,9 +2447,16 @@ void ReaderState::processIndexingChunk(Core& core) {
     }
   };
 
-  auto shouldAbort = [this, &core]() -> bool {
+  uint32_t lastInputPoll = millis() - 20;
+  auto shouldAbort = [this, &core, &lastInputPoll]() -> bool {
     if (indexingCancelled_) return true;
     if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 4 * 1024) return true;
+    const uint32_t now = millis();
+    if (now - lastInputPoll >= 20) {
+      lastInputPoll = now;
+      inputManager.update();
+      core.input.poll();
+    }
     Event ae;
     while (core.events.pop(ae)) {
       if (ae.type == EventType::ButtonPress && ae.button == Button::Back) {
@@ -2549,6 +2566,7 @@ void ReaderState::processIndexingChunk(Core& core) {
 
   // Skip already-complete spines
   bool loadExistingCache = true;
+  bool probedRetry = false;
   while (indexingSpine_ < indexingTotalSpines_) {
     std::string probePath;
     if (type == ContentType::Epub) {
@@ -2573,7 +2591,8 @@ void ReaderState::processIndexingChunk(Core& core) {
     }
     const auto probe = PageCache::probe(probePath, config, shouldAbort);
     if (stopIfAborted()) return;
-    if (!probe.valid || probe.partial) break;
+    probedRetry = probe.imageRetry;
+    if (!probe.valid || probe.partial || probedRetry) break;
     noteCurrentExact(probe.pageCount);
     indexingSpine_++;
   }
@@ -2679,7 +2698,13 @@ void ReaderState::processIndexingChunk(Core& core) {
 
   const bool cacheLoaded = loadExistingCache && indexingCache_->load(config, shouldAbort);
   if (stopIfAborted()) return;
-  const auto cacheAction = page_cache::fullIndexCacheAction(cacheLoaded, cacheLoaded && indexingCache_->isPartial());
+  if (probedRetry && !cacheLoaded) {
+    skipCurrentSpine();
+    needsRender_ = true;
+    return;
+  }
+  const bool retryImages = cacheLoaded && indexingCache_->requiresImageRebuild();
+  const auto cacheAction = page_cache::fullIndexCacheAction(cacheLoaded && !retryImages, indexingCache_->isPartial());
   if (cacheAction == page_cache::FullIndexCacheAction::Skip) {
     noteCurrentExact(indexingCache_->pageCount());
     indexingCache_.reset();
@@ -2710,7 +2735,7 @@ void ReaderState::processIndexingChunk(Core& core) {
         size_t fileSize = file.size();
         file.close();
         indexingItemBytes = fileSize;
-        if (page_metrics::estimatePagesForBytes(fileSize) < 30) {
+        if (!config.showImages && page_metrics::estimatePagesForBytes(fileSize) < 30) {
           maxPages = 0;
         }
       }
@@ -2734,13 +2759,17 @@ void ReaderState::processIndexingChunk(Core& core) {
       indexingSpine_ < static_cast<int>(globalSectionPageMetrics_.size())) {
     globalSectionPageMetrics_[static_cast<size_t>(indexingSpine_)].byteSize = static_cast<uint32_t>(indexingItemBytes);
   }
+  // A retry must reach the failed image before it replaces the committed layout.
+  if (retryImages) maxPages = 0;
   indexingParser_->reset();
-  if (!indexingCache_->create(*indexingParser_, config, maxPages, 0, shouldAbort)) {
+  if (!indexingCache_->create(*indexingParser_, config, maxPages, 0, shouldAbort, retryImages)) {
     if (indexingCancelled_) {
       indexingInProgress_ = false;
       indexingCache_.reset();
       indexingParser_.reset();
       LOG_INF(TAG, "Indexing cancelled by user at spine %d", indexingSpine_);
+    } else if (retryImages) {
+      skipCurrentSpine();
     } else {
       stopIndexing();
     }

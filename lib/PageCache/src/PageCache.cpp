@@ -1062,8 +1062,9 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
   FsFile file;
   std::string selected;
   LogRecord committed{};
-  if (!resolveCachePath(cachePath, selected, committed, shouldAbort) || selected.empty() ||
-      !SdMan.openFileForRead("PROBE", selected, file)) {
+  if (!resolveCachePath(cachePath, selected, committed, shouldAbort) || selected.empty()) return result;
+  if (!SdMan.openFileForRead("PROBE", selected, file)) {
+    result.imageRetry = (committed.flags & 2) && !SdMan.isMissing(selected.c_str());
     return result;
   }
 
@@ -1077,12 +1078,14 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
   const bool read = readCacheHeader(file, header);
   applyRecord(committed, header);
   if (!read || header.version != CACHE_FILE_VERSION || config != header.config || !hasValidLutSpan(header, fileSize)) {
+    if (!read && file.position() < kHeaderSize) result.imageRetry = header.imageRetry != 0;
     file.close();
     return result;
   }
 
   result.pageCount = header.pageCount;
   result.partial = header.partial != 0;
+  result.imageRetry = header.imageRetry != 0;
 
   file.close();
   result.valid = true;

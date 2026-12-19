@@ -128,6 +128,7 @@ class PageCache {
     bool valid = false;
     bool partial = false;
     uint32_t pageCount = 0;
+    bool imageRetry = false;
   };
   static ProbeResult probe(const std::string& cachePath, const RenderConfig& config,
                            const AbortCallback& shouldAbort = nullptr);

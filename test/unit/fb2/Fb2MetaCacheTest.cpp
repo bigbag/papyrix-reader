@@ -19,7 +19,7 @@
 #include "Serialization.h"
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 6;
+constexpr uint8_t kMetaCacheVersion = 7;
 }
 
 struct SectionOffset {
@@ -63,6 +63,8 @@ static void writeMetaCache(FsFile& file, const std::string& title, const std::st
     serialization::writePod(file, off.startOffset);
     serialization::writePod(file, off.endOffset);
   }
+  serialization::writePod(file, uint32_t{0});
+  serialization::writePod(file, uint8_t{0});
 }
 
 // Read meta cache in the same format as Fb2::loadMetaCache()
@@ -77,6 +79,8 @@ struct MetaCacheData {
   uint16_t sectionCount = 0;
   std::vector<TocItem> tocItems;
   std::vector<SectionOffset> sectionOffsets;
+  uint32_t prologBytes = 0;
+  uint8_t forceUtf8 = 0;
 };
 
 static bool readMetaCache(FsFile& file, MetaCacheData& data) {
@@ -123,7 +127,7 @@ static bool readMetaCache(FsFile& file, MetaCacheData& data) {
     data.tocItems.push_back(std::move(item));
   }
 
-  // Load section offsets (v5+) — graceful: missing is OK
+  // Reject a truncated section table before using the XML context.
   uint16_t sectionOffsetCount;
   if (serialization::readPodChecked(file, sectionOffsetCount)) {
     data.sectionOffsets.clear();
@@ -139,7 +143,7 @@ static bool readMetaCache(FsFile& file, MetaCacheData& data) {
     }
   }
 
-  return true;
+  return serialization::readPodChecked(file, data.prologBytes) && serialization::readPodChecked(file, data.forceUtf8);
 }
 
 // Build a compact LUT of file offsets (mirrors Fb2::loadMetaCache LUT logic)
@@ -653,7 +657,7 @@ int main() {
     file2.seek(0);
     MetaCacheData data;
     bool ok = readMetaCache(file2, data);
-    runner.expectTrue(ok, "section_offsets_truncated: still returns true (graceful)");
+    runner.expectFalse(ok, "section_offsets_truncated: reject incomplete XML context");
     runner.expectEq(static_cast<size_t>(0), data.sectionOffsets.size(), "section_offsets_truncated: offsets cleared");
   }
 

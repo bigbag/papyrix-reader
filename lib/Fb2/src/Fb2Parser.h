@@ -91,11 +91,8 @@ class Fb2Parser : public ContentParser {
 
   // File reading — kept open between resume calls
   FsFile resumeFile_;
-  size_t bomSkip_ = 0;
   size_t fileSize_ = 0;
-  // Snapshot of expat's cumulative byte index (+ BOM skip) at end of last
-  // parsePages() call. Used by PageCache to extrapolate the total page count
-  // while the cache is partial.
+  // PageCache uses the XML byte offset to estimate the number of pages.
   uint32_t bytesConsumed_ = 0;
 
   // XML callbacks
