@@ -400,11 +400,14 @@ bool earlyInit() {
   papyrix::board::preparePanelProbe(papyrix::board::HardwareIdentity::instance().profile());
   papyrix::board::selectPanel(identity);
 
-  if (!SdMan.begin()) {
-    const char* message = papyrix::sd::startupMessage(SdMan.startupError());
-    setupDisplayAndFonts();
-    showErrorScreen(message);
-    return false;
+  const bool mountedAtBoot = SdMan.begin();
+  if (!mountedAtBoot) {
+    initializeDisplayWithRecovery();
+    if (!SdMan.ready()) {
+      setupDisplayAndFonts(false, false);
+      showErrorScreen(papyrix::sd::startupMessage(SdMan.startupError()));
+      return false;
+    }
   }
 
   // Emergency firmware flash from SD card (force_update.bin) — blocking, runs before any UI init
@@ -430,7 +433,8 @@ bool earlyInit() {
   i18n::loadLocaleFromSD();
   rtcPowerButtonDurationMs = papyrix::core.settings.getPowerButtonDuration();
 
-  if (wakeup.isPowerButton) {
+  // Display recovery already waits for a new Power press before it remounts the card.
+  if (wakeup.isPowerButton && mountedAtBoot) {
     verifyWakeupLongPress(wakeup.resetReason);
   }
 
@@ -462,7 +466,8 @@ bool earlyInit() {
 
 // Initialize UI mode - full state registration, all resources
 void initUIMode(const papyrix::clock_app::ResumeRecord* clockResume = nullptr,
-                papyrix::clock_app::StandbyResult wakeResult = papyrix::clock_app::StandbyResult::Interactive) {
+                papyrix::clock_app::StandbyResult wakeResult = papyrix::clock_app::StandbyResult::Interactive,
+                papyrix::sd::StartupError startupError = papyrix::sd::StartupError::None) {
   currentBootMode = papyrix::BootMode::UI;
   papyrix::core.bootMode = currentBootMode;
   LOG_INF(TAG, "Initializing UI mode");
@@ -504,12 +509,12 @@ void initUIMode(const papyrix::clock_app::ResumeRecord* clockResume = nullptr,
   stateMachine.registerState(&errorState);
 
   // Initialize core
-  const auto startupError = SdMan.startupError();
+  if (startupError == papyrix::sd::StartupError::None) startupError = SdMan.startupError();
   auto result = papyrix::core.init();
   if (!result.ok()) {
     LOG_ERR(TAG, "Init failed: %s", papyrix::errorToString(result.err));
     if (!clockResume) {
-      showErrorScreen("Core init failed");
+      showErrorScreen(papyrix::sd::startupMessage(SdMan.startupError(), "Core init failed"));
       return;
     }
     if (wakeResult != papyrix::clock_app::StandbyResult::DisplayError)
@@ -531,12 +536,10 @@ void initUIMode(const papyrix::clock_app::ResumeRecord* clockResume = nullptr,
       papyrix::core.pendingAppId = papyrix::APP_CLOCK;
       stateMachine.init(papyrix::core, papyrix::StateId::Network);
     } else {
-      const auto sdError = startupError != papyrix::sd::StartupError::None ? startupError : SdMan.startupError();
-      const bool mountFailed =
-          wakeResult == papyrix::clock_app::StandbyResult::StorageError && sdError != papyrix::sd::StartupError::None;
-      snprintf(
-          papyrix::core.buf.text, sizeof(papyrix::core.buf.text), "%s",
-          mountFailed ? papyrix::sd::startupMessage(sdError) : papyrix::clock_app::standbyErrorMessage(wakeResult));
+      const char* message = papyrix::clock_app::standbyErrorMessage(wakeResult);
+      if (wakeResult == papyrix::clock_app::StandbyResult::StorageError)
+        message = papyrix::sd::startupMessage(startupError, message);
+      snprintf(papyrix::core.buf.text, sizeof(papyrix::core.buf.text), "%s", message);
       stateMachine.init(papyrix::core, papyrix::StateId::Error);
     }
     stateMachine.update(papyrix::core);
@@ -619,7 +622,7 @@ void initReaderMode() {
   auto result = papyrix::core.init();
   if (!result.ok()) {
     LOG_ERR(TAG, "Init failed: %s", papyrix::errorToString(result.err));
-    showErrorScreen("Core init failed");
+    showErrorScreen(papyrix::sd::startupMessage(SdMan.startupError(), "Core init failed"));
     return;
   }
 
@@ -656,6 +659,7 @@ bool tryClockBoot() {
   board::releaseDeepSleepHolds();
   auto result = clock_app::StandbyResult::Interactive;
   if (route == clock_app::WakeRoute::Timer) result = clock_app::runTimerWake(core, record);
+  const auto startupError = SdMan.startupError();
   clock_app::clearResume();
 
   board::earlyInit(identity.profile(), board::BootPurpose::Interactive);
@@ -676,7 +680,7 @@ bool tryClockBoot() {
     result = clock_app::StandbyResult::StorageError;
   currentBootMode = BootMode::UI;
   core.bootMode = currentBootMode;
-  initUIMode(&record, result);
+  initUIMode(&record, result, startupError);
   return true;
 }
 

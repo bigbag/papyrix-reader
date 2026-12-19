@@ -26,10 +26,13 @@ HARNESS = r'''
 int mounts, settingsReads, fileWrites, coreStarts, timerCycles, uiStarts, readerStarts;
 int serialStarts, delayMs, normalStarts, panelBegins, panelRetries, splashes;
 bool storageOk = true, flashOk = true, boardOk = true, panelOk = true, timerSleeps = true;
+using papyrix::sd::StartupError;
+StartupError timerMountError = StartupError::None;
 struct {
-  papyrix::sd::StartupError startupError() const {
-    return storageOk ? papyrix::sd::StartupError::None : papyrix::sd::StartupError::Communication;
-  }
+  StartupError error = StartupError::None;
+  StartupError startupError() const { return error; }
+  bool ready() const { return error == StartupError::None; }
+  bool begin() const { return ready(); }
 } SdMan;
 struct Sleeping {};
 struct { uint8_t app_elf_sha256[32]{}; } descriptor;
@@ -76,7 +79,13 @@ struct Core {
     void suppressPowerUntilRelease() { suppressed = true; }
     void init(int&) { ready = true; }
   } input;
-  struct Storage { Result init() { ++mounts; return {storageOk ? 0 : 1}; } } storage;
+  struct Storage {
+    Result init() {
+      ++mounts;
+      SdMan.error = storageOk ? StartupError::None : StartupError::Communication;
+      return {storageOk ? 0 : 1};
+    }
+  } storage;
   hal::Display display;
   struct { char text[256]{}; } buf;
   int events = 0, pendingAppId = -1;
@@ -122,6 +131,7 @@ StandbyResult timerResult = StandbyResult::Interactive;
 StandbyResult runTimerWake(Core&, ResumeRecord&) {
   ++timerCycles;
   if (timerSleeps) throw Sleeping{};
+  SdMan.error = timerMountError;
   return timerResult;
 }
 }
@@ -173,8 +183,19 @@ struct {
 } stateMachine;
 void setupDisplayAndFonts(bool = true, bool initialize = true) { if (initialize) papyrix::core.display.begin(); }
 void applyThemeFonts() {}
-void showErrorScreen(const char*) {}
-bool earlyInit() { ++normalStarts; return true; }
+const char* bootError = nullptr;
+void showErrorScreen(const char* message) { bootError = message; }
+StartupError afterRecovery = StartupError::None;
+int wakeChecks = 0;
+void initializeDisplayWithRecovery() { SdMan.error = afterRecovery; }
+void verifyWakeupLongPress(int) { ++wakeChecks; }
+bool earlyInit() {
+  ++normalStarts;
+  struct { bool isPowerButton; int resetReason; } wakeup{true, testResetReason};
+  @MOUNT@
+  @VERIFY_WAKE@
+  return true;
+}
 void initReaderMode() { ++readerStarts; }
 bool waitForPowerRelease() { return false; }
 @UI_MODE@
@@ -188,6 +209,8 @@ void prepare() {
   serialStarts = delayMs = normalStarts = panelBegins = panelRetries = splashes = 0;
   appLauncherState.resumes = 0;
   storageOk = flashOk = boardOk = panelOk = timerSleeps = true;
+  timerMountError = SdMan.error = StartupError::None;
+  bootError = nullptr;
   timerResult = StandbyResult::Interactive;
   core = Core{};
   transition = Transition{};
@@ -234,6 +257,20 @@ int main() {
       assert(panelBegins == 0 && panelRetries == 0);
     }
   }
+  prepare(); timerSleeps = false; timerResult = StandbyResult::StorageError;
+  timerMountError = StartupError::NoResponse; setup();
+  assert(SdMan.ready() && stateMachine.current == StateId::Error);
+  assert(!std::strcmp(core.buf.text, "SD card not responding"));
+  prepare(); storageOk = false; SdMan.error = StartupError::Filesystem;
+  assert(!std::strcmp(standbyErrorMessage(StandbyResult::StorageError), "Cannot mount FAT/exFAT"));
+  initUIMode();
+  assert(bootError && !std::strcmp(bootError, "Cannot mount FAT/exFAT"));
+  assert(std::strstr(standbyErrorMessage(StandbyResult::DisplayError), "display"));
+  prepare(); SdMan.error = StartupError::NoResponse; afterRecovery = StartupError::Filesystem;
+  assert(!earlyInit() && bootError && !std::strcmp(bootError, "Cannot mount FAT/exFAT"));
+  prepare(); SdMan.error = StartupError::NoResponse; afterRecovery = StartupError::None;
+  assert(earlyInit() && !bootError && SdMan.ready() && wakeChecks == 0);
+  assert(earlyInit() && wakeChecks == 1);
   prepare(); testWakeCause = ESP_SLEEP_WAKEUP_GPIO; storageOk = false; setup();
   assert(stateMachine.current == StateId::Error && !std::strcmp(core.buf.text, "SD card I/O error"));
   prepare(); testWakeCause = ESP_SLEEP_WAKEUP_GPIO; flashOk = false; setup();
@@ -271,7 +308,11 @@ int main() {
 def main():
     source = (ROOT / "src/main.cpp").read_text()
     standby = (ROOT / "src/apps/ClockStandby.cpp").read_text()
+    early = block(source, "bool earlyInit()")
     replacements = {
+        "MOUNT": early.split("selectPanel(identity);", 1)[1].split("if (SdMan.exists(", 1)[0],
+        "VERIFY_WAKE": early.split("rtcPowerButtonDurationMs = papyrix::core.settings.getPowerButtonDuration();", 1)[1]
+                        .split("LOG_INF(", 1)[0],
         "UI_MODE": block(source, "void initUIMode("),
         "CLOCK_BOOT": block(source, "bool tryClockBoot("),
         "SETUP": block(source, "void setup()"),

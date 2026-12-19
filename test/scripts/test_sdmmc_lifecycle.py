@@ -20,7 +20,7 @@ MOCK = r'''
 using esp_err_t = int;
 using gpio_num_t = int;
 using Sector_t = uint32_t;
-constexpr int ESP_OK=0, ESP_ERR_TIMEOUT=0x107, GPIO_NUM_NC=-1, SDMMC_FREQ_DEFAULT=20000;
+constexpr int ESP_OK=0, ESP_ERR_NO_MEM=0x101, ESP_ERR_TIMEOUT=0x107, GPIO_NUM_NC=-1, SDMMC_FREQ_DEFAULT=20000;
 constexpr int SDMMC_SLOT_FLAG_INTERNAL_PULLUP=1, MALLOC_CAP_DMA=1, MALLOC_CAP_8BIT=2;
 constexpr int HIGH=1, LOW=0, OUTPUT=1, GPIO_FLOATING=0;
 inline bool hostUp=false, railOn=false, failAllocation=false, failHost=false, failSlot=false, failIo=false;
@@ -28,6 +28,7 @@ inline bool driven[64]{}, pulled[64]{};
 inline unsigned elapsed=0, poweredAt=0;
 inline int allocations=0, hostStarts=0, failures=0;
 inline int initError=ESP_ERR_TIMEOUT;
+inline int readError=ESP_OK;
 inline size_t largestBlock=65536, allocationCalls=0;
 inline std::array<int,6> signals{-1,-1,-1,-1,-1,-1};
 inline std::array<uint8_t,128*512> disk{};
@@ -79,6 +80,7 @@ inline int sdmmc_card_init(const sdmmc_host_t*,sdmmc_card_t* c) {
 }
 inline int sdmmc_read_sectors(sdmmc_card_t*,void* p,Sector_t sector,size_t n) {
   assert(hostUp && railOn);assert(n<=8);
+  if(readError!=ESP_OK) return readError;
   if(failIo || sector>=128 || n>128-sector) return -1;
   std::memcpy(p,disk.data()+sector*512,n*512);return 0;
 }
@@ -124,6 +126,14 @@ int main() {
   for(size_t i=0;i<written.size();++i) written[i]=uint8_t(i*37+i/512);
   assert(card.writeSectors(7,written.data(),9));
   assert(card.readSectors(7,readback.data(),9) && readback==written);
+  assert(card.readSector(127,readback.data()));
+  assert(!card.readSector(128,readback.data()));
+  assert(!card.readSectors(127,readback.data(),2));
+  assert(!card.readSector(UINT32_MAX,readback.data()));
+  assert(card.error()==StartupError::None);
+  readError=ESP_ERR_NO_MEM;
+  assert(!card.readSector(0,readback.data()) && card.error()==StartupError::Controller);
+  readError=ESP_OK;
   failIo=true;
   assert(!card.readSectors(7,readback.data(),9) && !card.writeSectors(7,written.data(),9));
   failIo=false;
@@ -131,9 +141,10 @@ int main() {
   assert(card.error()==StartupError::Communication);
   card.end();assert(!hostUp && !railOn && allocations==0);
   card.end();assert(allocations==0);
-  for(int failure=0;failure<7;++failure) {
-    failures=(failure==0 || failure==6)?4:0;
-    initError=failure==6?-1:ESP_ERR_TIMEOUT;
+  for(int failure=0;failure<9;++failure) {
+    failures=(failure==0 || failure==6 || failure==7)?4:0;
+    initError=failure==7?ESP_ERR_NO_MEM:(failure==6?-1:ESP_ERR_TIMEOUT);
+    readError=failure==8?ESP_ERR_NO_MEM:ESP_OK;
     failAllocation=failure==1;
     failHost=failure==2;
     failSlot=failure==3;
@@ -147,6 +158,7 @@ int main() {
     assert(!hostUp && !railOn && allocations==0);
     if(failure==5) assert(allocationCalls==before);
     failAllocation=failHost=failSlot=failIo=false;largestBlock=65536;
+    readError=ESP_OK;
     assert(card.begin(config));
     assert(card.error()==StartupError::None);
     card.end();assert(!hostUp && !railOn && allocations==0);

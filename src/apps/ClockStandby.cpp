@@ -5,6 +5,7 @@
 #include <GfxRenderer.h>
 #include <HardwareIdentity.h>
 #include <PowerPolicy.h>
+#include <SDCardManager.h>
 #include <TouchBackend.h>
 #include <esp_app_desc.h>
 #include <esp_attr.h>
@@ -149,7 +150,7 @@ const char* standbyErrorMessage(StandbyResult result) {
     case StandbyResult::TimeRequired:
       return "Clock time is not valid. Set time with Sync Now.";
     case StandbyResult::StorageError:
-      return "Clock settings or SD access failed.";
+      return sd::startupMessage(SdMan.startupError(), "Clock settings or SD access failed.");
     case StandbyResult::DisplayError:
       return "Clock display update failed.";
     case StandbyResult::PowerError:

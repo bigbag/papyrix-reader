@@ -6,7 +6,7 @@ namespace papyrix::sd {
 
 enum class StartupError : uint8_t { None, Controller, NoResponse, Communication, Filesystem };
 
-inline const char* startupMessage(StartupError error) {
+inline const char* startupMessage(StartupError error, const char* fallback = "") {
   switch (error) {
     case StartupError::NoResponse:
       return "SD card not responding";
@@ -17,7 +17,7 @@ inline const char* startupMessage(StartupError error) {
     case StartupError::Controller:
       return "SD controller error";
     case StartupError::None:
-      return "";
+      return fallback;
   }
   return "SD card error";
 }

@@ -76,15 +76,17 @@ bool SdmmcBlockDevice::begin(const board::StorageConfig& config) {
     }
     card_ = {};
     const esp_err_t initResult = sdmmc_card_init(&host, &card_);
+    if (initResult == ESP_ERR_NO_MEM) continue;
     if (initResult != ESP_OK && card_.csd.capacity == 0) {
       error_ = initResult == ESP_ERR_TIMEOUT ? StartupError::NoResponse : StartupError::Communication;
       continue;
     }
-    if (sdmmc_read_sectors(&card_, dmaBuffer_, 0, 1) == ESP_OK) {
+    const esp_err_t probe = sdmmc_read_sectors(&card_, dmaBuffer_, 0, 1);
+    if (probe == ESP_OK) {
       error_ = StartupError::None;
       return true;
     }
-    error_ = StartupError::Communication;
+    if (probe != ESP_ERR_NO_MEM) error_ = StartupError::Communication;
   }
 
   end();
@@ -120,11 +122,13 @@ void SdmmcBlockDevice::end() {
 
 bool SdmmcBlockDevice::readSectors(Sector_t sector, uint8_t* dst, size_t count) {
   if (!hostReady_ || !dmaBuffer_ || !dst || count == 0) return false;
+  if (sector >= card_.csd.capacity || count > card_.csd.capacity - sector) return false;
   while (count > 0) {
     const size_t transferCount = count > kMaxTransferSectors ? kMaxTransferSectors : count;
     const size_t bytes = transferCount * kSectorSize;
-    if (sdmmc_read_sectors(&card_, dmaBuffer_, sector, transferCount) != ESP_OK) {
-      error_ = StartupError::Communication;
+    const esp_err_t result = sdmmc_read_sectors(&card_, dmaBuffer_, sector, transferCount);
+    if (result != ESP_OK) {
+      error_ = result == ESP_ERR_NO_MEM ? StartupError::Controller : StartupError::Communication;
       return false;
     }
     memcpy(dst, dmaBuffer_, bytes);

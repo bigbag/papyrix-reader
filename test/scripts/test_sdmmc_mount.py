@@ -124,6 +124,7 @@ class Disk : public FsBlockDeviceInterface {
     boot[510] = 0x55; boot[511] = 0xAA;
   }
   StartupError failure = StartupError::None;
+  bool invalidPartition = false;
   bool begin(int) { failure = StartupError::None; return true; }
   StartupError error() const { return failure; }
   bool isBusy() override { return false; }
@@ -154,6 +155,7 @@ class Disk : public FsBlockDeviceInterface {
     }
     if (partitioned && sector == 0) {
       dst[446 + 4] = 0x06; dst[446 + 8] = 1;
+      if (invalidPartition) dst[446 + 9] = 64;
       dst[446 + 13] = 64;
       dst[510] = 0x55; dst[511] = 0xAA;
     }
@@ -215,6 +217,9 @@ int main() {
   sdmmc.blockedSector = 1;
   assert(!manager.begin() && manager.startupError_ == StartupError::Communication);
   sdmmc.blockedSector = ~Sector_t{0};
+  sdmmc.invalidPartition = true;
+  assert(!manager.begin() && manager.startupError_ == StartupError::Filesystem);
+  sdmmc.invalidPartition = false;
   sdmmc.formatted = false;
   const auto writes = sdmmc.writes;
   assert(!manager.begin());
