@@ -18,7 +18,6 @@
 #include <new>
 
 #include "../core/Core.h"
-#include "../network/WifiCredentialStore.h"
 #include "../ui/Elements.h"
 #include "MiniApp.h"
 #include "MiniAppInput.h"
@@ -43,10 +42,10 @@ constexpr uint32_t CONNECTION_BUDGET_MS = 120000;
 constexpr uint32_t ANNOUNCE_INTERVAL_MS = 3000;
 constexpr int ANNOUNCE_COUNT = 3;
 
-enum class Screen : uint8_t { Connecting, Receiving, Failed };
+enum class Screen : uint8_t { Receiving, Failed };
 
 struct State {
-  Screen screen = Screen::Connecting;
+  Screen screen = Screen::Failed;
   bool needsRender = true;
   bool serverStarted = false;
   bool wifiLost = false;
@@ -568,38 +567,6 @@ void startServices() {
   LOG_INF(TAG, "LocalSend receiver at %s, free heap: %d", state->ip, static_cast<int>(ESP.getFreeHeap()));
 }
 
-// Clock-app pattern: silently try stored credentials; if none work, hand off
-// to the Network picker (recent / join / hotspot) and relaunch on success.
-void connectAndServe() {
-  WIFI_STORE.loadFromFile();
-  if (WIFI_STORE.getCount() == 0) {
-    s_core->pendingSync = SyncMode::LocalsendSetup;
-    s_core->pendingAppId = APP_LOCALSEND;
-    return;
-  }
-
-  renderer.clearScreen(THEME.backgroundColor);
-  ui::centeredMessage(renderer, THEME, THEME.uiFontId, "Connecting WiFi...");
-  renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH, true);
-
-  const auto& creds = WIFI_STORE.getCredentials();
-  const int count = WIFI_STORE.getCount();
-  for (int i = 0; i < count; i++) {
-    LOG_INF(TAG, "Trying WiFi: %s", creds[i].ssid);
-    if (s_core->wifi.connect(creds[i].ssid, creds[i].password, 15000, nullptr).ok()) {
-      strncpy(state->ssid, creds[i].ssid, sizeof(state->ssid) - 1);
-      state->ssid[sizeof(state->ssid) - 1] = '\0';
-      if (!WIFI_STORE.promoteCredential(state->ssid)) LOG_ERR(TAG, "Could not save WiFi priority");
-      startServices();
-      return;
-    }
-    s_core->wifi.shutdown();
-  }
-
-  s_core->pendingSync = SyncMode::LocalsendSetup;
-  s_core->pendingAppId = APP_LOCALSEND;
-}
-
 }  // namespace
 
 bool enter(Core& core) {
@@ -618,12 +585,8 @@ bool enter(Core& core) {
     return true;
   }
   state->apMode = core.wifi.isAPMode();
-
-  if (core.wifi.isConnected() || core.wifi.isAPMode()) {
-    startServices();
-    return true;
-  }
-  connectAndServe();
+  if (!state->apMode) WiFi.SSID().toCharArray(state->ssid, sizeof(state->ssid));
+  startServices();
   return true;
 }
 
@@ -694,11 +657,6 @@ miniapps::Frame render(Core& core, bool) {
   state->needsRender = false;
   renderer.clearScreen(THEME.backgroundColor);
   const bool ink = THEME.primaryTextBlack;
-  if (state->screen == Screen::Connecting) {
-    renderer.drawCenteredText(THEME.uiFontId, renderer.getScreenHeight() / 2, "Connecting...", ink);
-    renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
-    return {};
-  }
   if (state->screen == Screen::Failed) {
     renderer.drawCenteredText(THEME.uiFontId, renderer.getScreenHeight() / 2,
                               state->wifiLost ? "WiFi connection lost" : "LocalSend start failed", ink);

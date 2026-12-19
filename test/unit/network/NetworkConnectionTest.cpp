@@ -147,6 +147,7 @@ int main(int argc, char** argv) {
 
   auto openPhoneSetup = [&](papyrix::NetworkState& state) {
     state.enter(core);
+    if (core.pendingSync == SyncMode::LocalsendSetup && store.getCount()) press(state, Button::Back);
     if (core.pendingSync == SyncMode::WifiSetup) press(state, Button::Down);
     if (store.getCount()) press(state, Button::Down);
     press(state, Button::Center);
@@ -727,6 +728,64 @@ int main(int argc, char** argv) {
                       "phone setup saves an open network and makes it first");
     state.exit(core);
   }
+  for (bool touch : {false, true}) {
+    prepare(SyncMode::LocalsendSetup);
+    core.pendingAppId = 2;
+    WiFi.connectDelayMs = 60000;
+    papyrix::NetworkState state(renderer);
+    const auto started = millis();
+    state.enter(core);
+    runner.expectTrue(millis() - started < 1000 && WiFi.attemptedSsids == std::vector<std::string>{"First"},
+                      "LocalSend starts one saved network without waiting for the deadline");
+    pushBack(touch);
+    state.update(core);
+    delay(16000);
+    runner.expectTrue(state.update(core).next == StateId::Network && WiFi.getMode() == WIFI_OFF &&
+                          WiFi.attemptedSsids.size() == 1, "Cancel stops LocalSend before the next saved network");
+    runner.expectTrue(press(state, Button::Back).next == StateId::AppLauncher && core.pendingAppId < 0 &&
+                          core.pendingSync == SyncMode::None, "Back leaves the picker without relaunching LocalSend");
+    state.exit(core);
+  }
+  {
+    prepare(SyncMode::LocalsendSetup);
+    core.pendingAppId = 2;
+    WiFi.connectDelayMs = 60000;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    delay(15000);
+    state.update(core);
+    WiFi.connectDelayMs = 0;
+    runner.expectTrue(state.update(core).next == StateId::AppLauncher && core.pendingAppId == 2 &&
+                          WiFi.attemptedSsids == std::vector<std::string>{"First", "Second"} && !serverStarts,
+                      "LocalSend receives the second connection without starting the web server");
+    state.exit(core);
+    runner.expectTrue(core.wifi.isConnected() && std::string(store.getCredentials()[0].ssid) == "Second",
+                      "LocalSend keeps the live station and promotes the working network");
+  }
+  {
+    prepare(SyncMode::LocalsendSetup);
+    core.pendingAppId = 2;
+    WiFi.connectDelayMs = 60000;
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    push(papyrix::Event::buttonLongPress(Button::Power));
+    push(papyrix::Event::buttonPress(Button::Back));
+    runner.expectTrue(state.update(core).next == StateId::Sleep,
+                      "A queued Power hold interrupts LocalSend before the first connection deadline");
+    state.exit(core);
+    runner.expectTrue(core.events.empty(), "Back after Power cannot dismiss a sleep error");
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF && core.pendingAppId < 0 && core.pendingSync == SyncMode::None,
+                      "Sleep during setup cannot relaunch LocalSend offline if sleep fails");
+  }
+  {
+    prepare(SyncMode::LocalsendSetup);
+    store.clearAll();
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    runner.expectTrue(WiFi.attemptedSsids.empty() && press(state, Button::Back).next == StateId::AppLauncher,
+                      "LocalSend opens the picker directly with no saved network");
+    state.exit(core);
+  }
   {
     prepare(SyncMode::WifiSetup);
     WiFi.connectDelayMs = 60000;
@@ -881,8 +940,8 @@ int main(int argc, char** argv) {
     const auto next = state.update(core).next;
     const auto destination = purpose == SyncMode::CalibreWireless ? StateId::CalibreSync : StateId::AppLauncher;
     runner.expectTrue(next == destination, "Done commits the selected WiFi handoff before queued Back");
-    runner.expectTrue(core.events.empty(), "queued input cannot reach the destination state");
     state.exit(core);
+    runner.expectTrue(core.events.empty(), "queued input cannot reach the destination state");
     runner.expectTrue(core.wifi.isConnected() && WiFi.getMode() == WIFI_STA && WiFi.status() == WL_CONNECTED,
                       "the destination inherits a live station after queued Done and Back");
     core.wifi.shutdown();

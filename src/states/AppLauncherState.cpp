@@ -72,6 +72,10 @@ void AppLauncherState::activateMenuItem(Core& core) {
       core.pendingSync = SyncMode::NtpSync;
       core.pendingAppId = APP_CLOCK;
       goNetwork_ = true;
+    } else if (appIdx == APP_LOCALSEND && !core.wifi.isConnected() && !core.wifi.isAPMode()) {
+      core.pendingSync = SyncMode::LocalsendSetup;
+      core.pendingAppId = APP_LOCALSEND;
+      goNetwork_ = true;
     } else {
       launchApp(core, appIdx);
     }
@@ -83,7 +87,7 @@ void AppLauncherState::activateMenuItem(Core& core) {
 
 StateTransition AppLauncherState::update(Core& core) {
   Event e;
-  while (!launchFailed_ && core.events.pop(e)) {
+  while (!launchFailed_ && !goNetwork_ && core.events.pop(e)) {
     if (e.type == EventType::ButtonLongPress && e.button == Button::Power) {
       if (!requestSleep(core)) continue;
       return StateTransition::to(StateId::Sleep);

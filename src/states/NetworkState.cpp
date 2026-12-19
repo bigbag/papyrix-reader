@@ -78,11 +78,14 @@ void NetworkState::enter(Core& core) {
   if (core.pendingSync == SyncMode::NtpSync) {
     startWifiScan(core);
     currentScreen_ = NetworkScreen::WifiList;
+  } else if (core.pendingSync == SyncMode::LocalsendSetup) {
+    tryAutoConnect(core);
   }
 }
 
 void NetworkState::exit(Core& core) {
   LOG_INF(TAG, "Exiting");
+  core.events.clear();
 
   // Stop web server if running
   stopWebServer(core);
@@ -93,6 +96,8 @@ void NetworkState::exit(Core& core) {
 
   // Don't shutdown WiFi if transitioning to CalibreSync or app that needs connection
   if (!goCalibreSync_ && !goApp_) {
+    core.pendingSync = SyncMode::None;
+    core.pendingAppId = -1;
     core.wifi.shutdown();
   }
 }
@@ -282,6 +287,7 @@ StateTransition NetworkState::update(Core& core) {
 
   Event e;
   while (!goBack_ && !goCalibreSync_ && !goApp_ && core.events.pop(e)) {
+    if (e.type == EventType::ButtonLongPress && e.button == Button::Power) return StateTransition::to(StateId::Sleep);
     if (e.type == EventType::Tap) {
       handleTap(core, e);
       continue;
@@ -356,7 +362,6 @@ StateTransition NetworkState::update(Core& core) {
   }
 
   updateConnection(core);
-  if (goBack_ || goCalibreSync_ || goApp_) core.events.clear();
 
   if (goBack_) {
     goBack_ = false;
@@ -1029,7 +1034,7 @@ void NetworkState::connectToNetwork(Core& core, const char* ssid, const char* pa
   connectingView_.setConnecting();
   currentScreen_ = NetworkScreen::Connecting;
   needsRender_ = true;
-  ui::render(renderer_, THEME, connectingView_);
+  render(core);
   connectStartedAt_ = millis();
   connectionStarted_ = core.wifi.startConnect(ssid, password).ok();
 }

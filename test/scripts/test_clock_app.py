@@ -249,6 +249,7 @@ struct WifiRadio {
   int& connects = radioConnects;
   bool& connectFails = radioConnectFails;
   bool isConnected() const { return connected_; }
+  bool isAPMode() const { return apMode_; }
   bool isInitialized() const { return initialized_; }
   Result init() { initialized_ = true; delay(100); return {}; }
   @WIFI_START_CONNECT@
@@ -480,8 +481,9 @@ void buttonBar(Renderer& r, const Theme& t, const ButtonBar& buttons) {
 constexpr int APP_CLOCK = 0;
 constexpr int APP_POMODORO = 1;
 constexpr int APP_2048 = 2;
+constexpr int APP_LOCALSEND = 3;
 namespace ui {
-int appIdForMenuItem(int) { return APP_CLOCK; }
+int appIdForMenuItem(int index) { return index == AppMenuView::EXTRA_COUNT + 1 ? APP_LOCALSEND : APP_CLOCK; }
 }
 namespace clock_faces {
 enum class Face : uint8_t {
@@ -1158,6 +1160,17 @@ int main(int argc, char** argv) {
     clock_app::exit(core);
     assert(writes == 2 && settingsFile.find("utcOffset=2\n") != std::string::npos);
   } else if (scenario == "startup") {
+    AppLauncherState localSend(false);
+    localSend.menuView_.selected = ui::AppMenuView::EXTRA_COUNT + 1;
+    core.events.push(Event::buttonPress(Button::Center));
+    core.events.push(Event::buttonPress(Button::Back));
+    assert(localSend.update(core).next == StateId::Network);
+    Event cancel;
+    assert(core.events.pop(cancel) && cancel.button == Button::Back);
+    assert(!localSend.app_.active() && core.pendingSync == SyncMode::LocalsendSetup &&
+           core.pendingAppId == APP_LOCALSEND && !core.wifi.isInitialized());
+    core.pendingAppId = -1;
+    core.pendingSync = SyncMode::None;
     seedCredential("home", "secret");
     AppLauncherState app(false);
     app.activateMenuItem(core);
