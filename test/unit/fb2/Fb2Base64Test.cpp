@@ -90,25 +90,33 @@ int main() {
     runner.expectEqual("Hello", result, "chunked: byte-by-byte feeding");
   }
 
-  // Large input (test buffer flushing)
+  // The two sector boundaries split different parts of a decoded group.
   {
-    // Create input that's larger than the internal buffer (256 chars)
-    std::string largeInput;
-    for (int i = 0; i < 2000; i++) {
-      largeInput += "QUFB";  // "AAA" repeated
+    std::string input;
+    std::string expected;
+    for (int i = 0; i < 342; ++i) {
+      input += "QUJD\n";
+      expected += "ABC";
     }
+    input += "RA==";
+    expected += 'D';
     Base64Decoder decoder;
     std::string result;
-    decoder.feed(largeInput.c_str(), static_cast<int>(largeInput.size()), [&result](const uint8_t* data, size_t len) {
+    std::vector<size_t> sizes;
+    auto write = [&](const uint8_t* data, size_t len) {
+      sizes.push_back(len);
       result.append(reinterpret_cast<const char*>(data), len);
       return true;
-    });
-    decoder.finish([&result](const uint8_t* data, size_t len) {
-      result.append(reinterpret_cast<const char*>(data), len);
-      return true;
-    });
-    runner.expectEq(static_cast<size_t>(6000), result.size(), "large: 6000 bytes output");
-    runner.expectTrue(result[0] == 'A' && result[5999] == 'A', "large: all A's");
+    };
+    for (char ch : input) decoder.feed(&ch, 1, write);
+    runner.expectTrue(decoder.finish(write) && result == expected, "preserve bytes across sector boundaries");
+    runner.expectTrue(sizes == std::vector<size_t>{512, 512, 3}, "write whole SD sectors before the final tail");
+
+    const std::string sector(680, 'A');
+    const std::string raw(512, '\0');
+    runner.expectTrue(decode(sector + "AAA=") == raw, "padding completes a full sector");
+    runner.expectTrue(decode(sector + "AAAA") == raw + '\0', "preserve a one-byte tail");
+    runner.expectTrue(decode(std::string(8000, 'A')) == std::string(6000, '\0'), "large binary: 6000 bytes");
   }
 
   // Truncated input (not a multiple of 4) should fail
@@ -146,12 +154,11 @@ int main() {
   // Write callback failure
   {
     Base64Decoder decoder;
-    // Use input larger than internal buffer (256) to trigger flush during feed
-    std::string input;
-    for (int i = 0; i < 1500; i++) input += "QUFB";  // 6000 chars > 256 buffer
-    decoder.feed(input.c_str(), static_cast<int>(input.size()), [](const uint8_t*, size_t) {
-      return false;  // Simulate write failure
-    });
+    const std::string input(2048, 'A');
+    int calls = 0;
+    auto fail = [&](const uint8_t*, size_t) { return ++calls < 2; };
+    decoder.feed(input.data(), static_cast<int>(input.size()), fail);
+    runner.expectTrue(!decoder.finish(fail) && calls == 2, "do not retry or append data after a failed sector");
     runner.expectTrue(decoder.failed(), "write_fail: decoder reports failure");
   }
 

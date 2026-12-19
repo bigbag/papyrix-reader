@@ -673,7 +673,7 @@ bool decodeBinary(FsFile& fb2File, uint32_t offset, const std::string& outputPat
   const Base64Decoder::WriteCallback write = [&](const uint8_t* data, size_t size) {
     if (inlineImage && size > 512 * 1024 - written) return false;
     // pngle allocates its 32 KiB dictionary and inflater in one block.
-    if (inlineImage && !written && size == 3 && !memcmp(data, "\x89PN", 3) &&
+    if (inlineImage && !written && size >= 3 && !memcmp(data, "\x89PN", 3) &&
         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 43 * 1024) {
       retry = true;
       return false;
@@ -702,13 +702,18 @@ bool decodeBinary(FsFile& fb2File, uint32_t offset, const std::string& outputPat
   }
   bool success = false;
   while (!retry && !CoverHelpers::isAbortRequested(shouldAbort)) {
-    uint8_t buf[256];
-    const int n = fb2File.read(buf, prologBytes ? std::min<size_t>(prologBytes, sizeof(buf)) : sizeof(buf));
+    const int chunk = prologBytes ? static_cast<int>(std::min<uint32_t>(prologBytes, 256)) : 256;
+    auto* buf = static_cast<uint8_t*>(XML_GetBuffer(parser, chunk));
+    if (!buf) {
+      retry = true;
+      break;
+    }
+    const int n = fb2File.read(buf, chunk);
     if (n <= 0) {
       if (n < 0 || fb2File.available()) retry = true;
       break;
     }
-    const auto status = XML_Parse(parser, reinterpret_cast<const char*>(buf), n, XML_FALSE);
+    const auto status = XML_ParseBuffer(parser, n, XML_FALSE);
     if (status == XML_STATUS_ERROR) {
       if (XML_GetErrorCode(parser) == XML_ERROR_NO_MEMORY) retry = true;
       break;

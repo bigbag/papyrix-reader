@@ -5,8 +5,7 @@
 #include <functional>
 
 // Streaming base64 decoder for FB2 embedded binary extraction.
-// Accumulates input in a small buffer, decodes 4-char groups to 3 bytes,
-// and passes decoded data to a callback. Skips whitespace automatically.
+// Write full SD sectors so that partial writes do not evict the input sector.
 class Base64Decoder {
  public:
   using WriteCallback = std::function<bool(const uint8_t* data, size_t len)>;
@@ -15,30 +14,28 @@ class Base64Decoder {
     for (int i = 0; i < len && !failed_; i++) {
       char c = data[i];
       if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
-      buf_[bufLen_++] = c;
-      if (bufLen_ == kBufSize) {
-        decodeBuffer(write);
+      group_[groupLen_++] = c;
+      if (groupLen_ == sizeof(group_)) {
+        failed_ = !decodeGroup(write);
+        groupLen_ = 0;
       }
     }
   }
 
   bool finish(const WriteCallback& write) {
     if (failed_) return false;
-    if (bufLen_ > 0) {
-      decodeBuffer(write);
-    }
-    if (bufLen_ > 0) {
-      failed_ = true;  // Incomplete base64 group
-    }
+    failed_ = groupLen_ != 0 || (used_ && !write(output_, used_));
+    used_ = 0;
     return !failed_;
   }
 
   bool failed() const { return failed_; }
 
  private:
-  static constexpr size_t kBufSize = 256;
-  char buf_[kBufSize] = {};
-  size_t bufLen_ = 0;
+  uint8_t output_[512];
+  char group_[4];
+  size_t used_ = 0;
+  size_t groupLen_ = 0;
   bool failed_ = false;
 
   static int8_t decodeChar(char c) {
@@ -51,58 +48,22 @@ class Base64Decoder {
     return -1;                // invalid
   }
 
-  void decodeBuffer(const WriteCallback& write) {
-    // Process complete 4-char groups
-    size_t groups = bufLen_ / 4;
-    size_t processed = groups * 4;
-    uint8_t out[3];
+  bool append(uint8_t byte, const WriteCallback& write) {
+    output_[used_++] = byte;
+    if (used_ < sizeof(output_)) return true;
+    used_ = 0;
+    return write(output_, sizeof(output_));
+  }
 
-    for (size_t g = 0; g < groups && !failed_; g++) {
-      size_t base = g * 4;
-      int8_t a = decodeChar(buf_[base]);
-      int8_t b = decodeChar(buf_[base + 1]);
-      int8_t c = decodeChar(buf_[base + 2]);
-      int8_t d = decodeChar(buf_[base + 3]);
-
-      if (a < 0 || b < 0) {
-        failed_ = true;
-        return;
-      }
-
-      out[0] = static_cast<uint8_t>((a << 2) | (b >> 4));
-
-      if (c == -2) {
-        // "xx==" — 1 output byte
-        if (d != -2) {
-          failed_ = true;
-          return;
-        }
-        if (!write(out, 1)) failed_ = true;
-      } else if (c < 0) {
-        failed_ = true;
-        return;
-      } else if (d == -2) {
-        // "xxx=" — 2 output bytes
-        out[1] = static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2));
-        if (!write(out, 2)) failed_ = true;
-      } else if (d < 0) {
-        failed_ = true;
-        return;
-      } else {
-        // "xxxx" — 3 output bytes
-        out[1] = static_cast<uint8_t>(((b & 0x0F) << 4) | (c >> 2));
-        out[2] = static_cast<uint8_t>(((c & 0x03) << 6) | d);
-        if (!write(out, 3)) failed_ = true;
-      }
-    }
-
-    // Shift remaining bytes to start
-    size_t remaining = bufLen_ - processed;
-    if (remaining > 0) {
-      for (size_t i = 0; i < remaining; i++) {
-        buf_[i] = buf_[processed + i];
-      }
-    }
-    bufLen_ = remaining;
+  bool decodeGroup(const WriteCallback& write) {
+    const int a = decodeChar(group_[0]);
+    const int b = decodeChar(group_[1]);
+    const int c = decodeChar(group_[2]);
+    const int d = decodeChar(group_[3]);
+    if (a < 0 || b < 0 || c == -1 || d == -1 || (c == -2 && d != -2)) return false;
+    if (!append(static_cast<uint8_t>((a << 2) | (b >> 4)), write)) return false;
+    if (c == -2) return true;
+    if (!append(static_cast<uint8_t>((b << 4) | (c >> 2)), write)) return false;
+    return d == -2 || append(static_cast<uint8_t>((c << 6) | d), write);
   }
 };

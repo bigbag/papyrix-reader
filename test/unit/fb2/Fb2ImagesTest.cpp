@@ -480,6 +480,10 @@ int main() {
                       "a binary over 512 KiB leaves no partial image");
     runner.expectTrue(large.extractEmbeddedCover("/large.bin") && SdMan.getWrittenData("/large.bin").size() == 525000,
                       "the inline image limit does not change existing cover extraction");
+    SdMan.setPathWriteLimit("/short.bin", 513);
+    runner.expectTrue(!large.extractEmbeddedCover("/short.bin") && !SdMan.exists("/short.bin"),
+                      "remove an incomplete cover after a short sector write");
+    SdMan.clearPathWriteLimit("/short.bin");
   }
   {
     SdMan.registerFile(path, bookXml("<title><p>Part</p></title><section><title><p>First</p></title><p>A</p></section>"
