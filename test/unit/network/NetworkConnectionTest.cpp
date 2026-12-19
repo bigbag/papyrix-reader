@@ -21,6 +21,8 @@
 
 namespace {
 int serverStarts = 0;
+bool sleepDuringTransfer = false;
+bool cancelledDuringTransfer = false;
 bool portalRunning = false;
 int portalNetworks = 0;
 bool failPortal = false;
@@ -52,7 +54,11 @@ void PapyrixWebServer::begin() {
   running_ = true;
 }
 void PapyrixWebServer::stop() { running_ = false; }
-void PapyrixWebServer::handleClient() {}
+bool hal::Input::pollForSleep(uint16_t) { return sleepDuringTransfer; }
+void PapyrixWebServer::handleClient(const std::function<bool()>& shouldAbort) {
+  delay(20);
+  cancelledDuringTransfer = shouldAbort();
+}
 }  // namespace papyrix
 
 int main(int argc, char** argv) {
@@ -71,6 +77,8 @@ int main(int argc, char** argv) {
     core.pendingAppId = -1;
     testSetManualMillis(0);
     serverStarts = 0;
+    sleepDuringTransfer = false;
+    cancelledDuringTransfer = false;
     failPortal = false;
     submitted = false;
     submittedSsid = "First";
@@ -120,6 +128,22 @@ int main(int argc, char** argv) {
     else
       push(papyrix::Event::buttonPress(Button::Back));
   };
+
+  for (int action = 0; action < 3; ++action) {
+    prepare(SyncMode::FileTransfer);
+    papyrix::NetworkState state(renderer);
+    state.enter(core);
+    press(state, Button::Center);
+    if (action == 2)
+      sleepDuringTransfer = true;
+    else
+      pushBack(action == 1);
+    const auto next = state.update(core).next;
+    runner.expectTrue(cancelledDuringTransfer && next == (action == 2 ? StateId::Sleep : StateId::AppLauncher),
+                      "Back, touchscreen Stop and Power interrupt a synchronous transfer");
+    state.exit(core);
+    runner.expectTrue(WiFi.getMode() == WIFI_OFF && core.events.empty(), "transfer exit releases WiFi and input");
+  }
 
   auto openPhoneSetup = [&](papyrix::NetworkState& state) {
     state.enter(core);

@@ -73,6 +73,17 @@ void Input::poll() {
   pollTouch();
 }
 
+bool Input::pollForSleep(uint16_t powerHoldMs) {
+  inputManager.update();
+  poll();
+  return powerSleepRequested(millis(), powerHoldMs);
+}
+
+bool Input::powerSleepRequested(unsigned long now, uint16_t powerHoldMs) {
+  return powerHold_.update(!powerSuppressed_ && inputManager.isPressed(InputManager::BTN_POWER), now, powerHoldMs) ==
+         PowerHeldTracker::Sleep;
+}
+
 void Input::waitForNextPoll(unsigned long ms) {
 #if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
   if (touchBackend_.available()) {

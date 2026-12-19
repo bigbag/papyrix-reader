@@ -2,6 +2,7 @@
 
 #include <WebServer.h>
 
+#include <functional>
 #include <memory>
 
 #include "UploadState.h"
@@ -15,7 +16,7 @@ class PapyrixWebServer {
 
   void begin();
   void stop();
-  void handleClient();
+  void handleClient(const std::function<bool()>& shouldAbort);
 
   bool isRunning() const { return running_; }
   uint16_t getPort() const { return port_; }

@@ -244,7 +244,7 @@ void NetworkState::handleTap(Core& core, const Event& event) {
 
   if (currentScreen_ == NetworkScreen::ServerRunning &&
       serverView_.hitTest({event.touch.x, event.touch.y}, width, height, frontLrbc) == ui::WebServerView::Hit::Stop) {
-    handleServerRunning(core, Button::Back);
+    goBack_ = true;
   }
 }
 
@@ -261,7 +261,22 @@ StateTransition NetworkState::update(Core& core) {
     } else if (!server_->isRunning()) {
       startWebServer(core);
     } else {
-      server_->handleClient();
+      bool sleep = false;
+      uint32_t lastPoll = millis();
+      const auto pollTransfer = [&] {
+        if (goBack_ || sleep) return true;
+        if (millis() - lastPoll < 15) return false;
+        lastPoll = millis();
+        sleep = core.input.pollForSleep(core.settings.getPowerButtonDuration());
+        Event event;
+        while (core.events.pop(event)) {
+          if (event.type == EventType::Tap) handleTap(core, event);
+          if (event.type == EventType::ButtonPress && event.button == Button::Back) goBack_ = true;
+        }
+        return goBack_ || sleep;
+      };
+      server_->handleClient(std::cref(pollTransfer));
+      if (sleep) return StateTransition::to(StateId::Sleep);
     }
   }
 
@@ -317,7 +332,7 @@ StateTransition NetworkState::update(Core& core) {
         handleSavePrompt(core, e.button);
         break;
       case NetworkScreen::ServerRunning:
-        handleServerRunning(core, e.button);
+        if (e.button == Button::Back) goBack_ = true;
         break;
     }
   }
@@ -942,13 +957,6 @@ void NetworkState::handleSavePrompt(Core& core, Button button) {
 
     default:
       break;
-  }
-}
-
-void NetworkState::handleServerRunning(Core& core, Button button) {
-  if (button == Button::Back) {
-    stopWebServer(core);
-    goBack_ = true;
   }
 }
 

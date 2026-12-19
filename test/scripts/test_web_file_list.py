@@ -15,6 +15,10 @@ if not (ARDUINOJSON / "src/ArduinoJson.h").is_file():
 
 HARNESS = r'''
 #include <cstdlib>
+#include <cassert>
+#include <cerrno>
+#include <sys/socket.h>
+#include "WebTransfer.h"
 #include <iostream>
 #include <memory>
 #include <string>
@@ -27,7 +31,20 @@ HARNESS = r'''
 #undef LOG_ERR
 #define LOG_ERR(...) ((void)0)
 constexpr size_t CONTENT_LENGTH_UNKNOWN = static_cast<size_t>(-1);
-MockSerial Serial;
+constexpr size_t CONTENT_LENGTH_NOT_SET = UINT32_MAX - 1;
+static std::string received;
+static unsigned long blockedUntil = 0;
+static bool cancelled = false;
+bool papyrix::web::transferCancelled() { return cancelled; }
+static int send(int, const uint8_t* data, int count, int) {
+  if (millis() < blockedUntil) {
+    errno = EAGAIN;
+    return -1;
+  }
+  const int sent = std::min(17, count);
+  received.append(reinterpret_cast<const char*>(data), sent);
+  return sent;
+}
 
 class FailingAllocator : public ArduinoJson::Allocator {
  public:
@@ -49,7 +66,12 @@ class TestJsonDocument : public ArduinoJson::JsonDocument {
 
 class WebServer {
  public:
-  struct Client { void setNoDelay(bool) {} void stop() {} } socket;
+  struct Client {
+    bool stopped = false;
+    void setNoDelay(bool) {}
+    void stop() { stopped = true; }
+    int fd() const { return 3; }
+  } socket;
   int status = 0;
   std::string path;
   bool hasPath = false;
@@ -58,6 +80,7 @@ class WebServer {
   String arg(const char*) const { return String(path); }
   Client& client() { return socket; }
   void setContentLength(size_t) {}
+  void sendHeader(const char*, const String&) {}
   void send(int code, const char*, const char* value) {
     if (!status) { status = code; body = value; }
   }
@@ -69,6 +92,7 @@ class PapyrixWebServer {
  public:
   explicit PapyrixWebServer(WebServer* server) : server_(server) {}
   void handleFileListData();
+  void handleDownload();
  private:
   WebServer* server_;
 };
@@ -79,10 +103,33 @@ namespace web = papyrix::web;
 #define JsonDocument TestJsonDocument
 @HANDLER@
 #undef JsonDocument
+@DOWNLOAD@
 
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
   allocator.failAt = std::atoi(argv[1]);
+  if (std::string(argv[2]) == "download") {
+    const std::string data = std::string(1080, 'x') + "end";
+    SdMan.registerFile("/Book.txt", data);
+    WebServer server;
+    server.hasPath = true;
+    server.path = "/Book.txt";
+    PapyrixWebServer app(&server);
+    testSetManualMillis(0);
+    blockedUntil = 11000;
+    app.handleDownload();
+    assert(server.status == 200 && received == data && !server.socket.stopped);
+    received.clear();
+    cancelled = true;
+    app.handleDownload();
+    assert(received.empty() && server.socket.stopped);
+    cancelled = false;
+    server.socket.stopped = false;
+    blockedUntil = millis() + 25000;
+    app.handleDownload();
+    assert(received.empty() && server.socket.stopped && millis() < blockedUntil);
+    return 0;
+  }
   const std::string longName = std::string(250, 'a') + ".epub";
   const std::string escaped = std::string(240, '\\') + ".txt";
   const std::string quotes(255, '"');
@@ -116,7 +163,8 @@ validation = (ROOT / "src/network/WebFileNameValidation.cpp").read_text()
 program = (HARNESS.replace("@PATH_VALIDATION@", "namespace papyrix::web {\n" +
                            block(validation, "bool isSafeWebPath(") + "\n}")
            .replace("@PREPARE_PATH@", block(source, "bool prepareWebPath("))
-           .replace("@HANDLER@", handler))
+           .replace("@HANDLER@", handler)
+           .replace("@DOWNLOAD@", block(source, "void PapyrixWebServer::handleDownload(")))
 
 expected = [
     {"name": "Books", "isDirectory": True, "size": 0, "isEpub": False},
@@ -137,7 +185,8 @@ with tempfile.TemporaryDirectory(prefix="papyrix-web-list-") as directory:
                     "-I", str(ROOT / "test/mocks"), "-I", str(ROOT / "lib/FsHelpers/src"),
                     "-I", str(ROOT / "src/network"), "-I", str(ARDUINOJSON / "src"),
                     str(cpp), str(ROOT / "lib/FsHelpers/src/FsHelpers.cpp"),
-                    "-o", str(binary)], check=True)
+                    str(ROOT / "test/mocks/platform_stubs.cpp"), "-o", str(binary)], check=True)
+    subprocess.run([str(binary), "0", "download"], check=True)
 
     for fail_at, scenario in [(1, "root"), (2, "root"), (-1, "root"), (0, "root"),
                               (0, "bad"), (0, "missing")]:

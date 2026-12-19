@@ -9,6 +9,7 @@
 #include "../core/EventQueue.h"
 #include "../core/Result.h"
 #include "../core/Types.h"
+#include "PowerHeldTracker.h"
 
 class InputManager;
 
@@ -31,6 +32,8 @@ class Input {
 
   // Call each frame to check buttons and push events
   void poll();
+  bool pollForSleep(uint16_t powerHoldMs);
+  bool powerSleepRequested(unsigned long now, uint16_t powerHoldMs);
   void waitForNextPoll(unsigned long ms);
   void setPageButtonsBlocked(bool blocked);
   void cancelTouchGesture();
@@ -67,6 +70,7 @@ class Input {
   bool homeDown_ = false;
   bool touchDown_ = false;
   bool powerSuppressed_ = false;
+  PowerHeldTracker powerHold_;
   bool homeReady_ = false;
   uint8_t fastTouchPolls_ = 0;
   static constexpr uint32_t TOUCH_POLL_INTERVAL_MS = 10;

@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HARNESS = r'''
 #include <core/StateMachine.h>
 #include <hal/Cpu.h>
+#include <hal/PowerHeldTracker.h>
 #include <cassert>
 #include <cstdio>
 #include <Logging.h>
@@ -20,7 +21,11 @@ struct Core {
   struct Input {
     unsigned idle = 60000;
     bool suppressed = false;
-    bool powerSuppressed() const { return suppressed; }
+    bool pressed = false;
+    hal::PowerHeldTracker hold;
+    bool powerSleepRequested(unsigned long now, uint16_t duration) {
+      return hold.update(pressed && !suppressed, now, duration) == hal::PowerHeldTracker::Sleep;
+    }
     unsigned idleTimeMs() const { return idle; }
     void resetIdleTimer() { idle = 0; }
   } input;
@@ -83,11 +88,6 @@ void poll() {
   @AUTO_SLEEP@
   stateMachine.update(papyrix::core);
 }
-struct InputManager {
-  static constexpr int BTN_POWER = 0;
-  bool pressed = false;
-  bool isPressed(int) const { return pressed; }
-} inputManager;
 void pollPower() {
   static unsigned long now = 1000;
   const unsigned long loopStartTime = now;
@@ -124,7 +124,7 @@ int main() {
   stateMachine.init(papyrix::core, papyrix::StateId::AppLauncher);
   papyrix::core.input.suppressed = false;
   appLauncherState.allowSleep = false;
-  inputManager.pressed = true;
+  papyrix::core.input.pressed = true;
   const unsigned requests = appLauncherState.requests;
   const unsigned renders = appLauncherState.renders;
   for (int i = 0; i < 20; ++i) pollPower();
@@ -133,10 +133,10 @@ int main() {
   appLauncherState.allowSleep = true;
   for (int i = 0; i < 20; ++i) pollPower();
   assert(appLauncherState.requests == requests + 1 && sleep.entries == 3);
-  inputManager.pressed = false;
+  papyrix::core.input.pressed = false;
   papyrix::core.input.suppressed = false;
   pollPower();
-  inputManager.pressed = true;
+  papyrix::core.input.pressed = true;
   for (int i = 0; i < 20 && !stateMachine.isInState(papyrix::StateId::Sleep); ++i) pollPower();
   assert(stateMachine.isInState(papyrix::StateId::Sleep) && sleep.entries == 4);
 }
@@ -152,7 +152,7 @@ def main():
     loop = (ROOT / "src/main.cpp").read_text()
     start = loop.index("  if (autoSleepTimeout > 0")
     auto_sleep = loop[start:loop.index("\n\n", start)]
-    start = loop.index("  // Power button sleep check:")
+    start = loop.index("  if (papyrix::core.input.powerSleepRequested(")
     power_sleep = loop[start:loop.index("\n  }\n", start) + 5]
     harness = (HARNESS.replace("@FAILURE@", failure)
                .replace("@UPDATE@", update).replace("@AUTO_SLEEP@", auto_sleep)

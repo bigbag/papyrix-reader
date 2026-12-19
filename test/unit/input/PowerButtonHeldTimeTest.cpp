@@ -1,33 +1,8 @@
 #include "test_utils.h"
 
-#include <cstdint>
+#include "../../../src/hal/PowerHeldTracker.h"
 
-// Extract the power button held-time tracking logic from main.cpp loop()
-// into a testable struct. The real code uses static locals; this replicates
-// the same state machine.
-struct PowerHeldTracker {
-  unsigned long heldSinceMs = 0;
-  unsigned long prevCheckMs = 0;
-
-  enum Result { None, Sleep };
-
-  Result update(bool pressed, unsigned long now, uint16_t requiredDuration) {
-    const unsigned long loopGap = now - prevCheckMs;
-    prevCheckMs = now;
-
-    if (pressed) {
-      if (heldSinceMs == 0 || loopGap > 100) {
-        heldSinceMs = now;
-      }
-      if (now - heldSinceMs > requiredDuration) {
-        return Sleep;
-      }
-    } else {
-      heldSinceMs = 0;
-    }
-    return None;
-  }
-};
+using papyrix::hal::PowerHeldTracker;
 
 int main() {
   TestUtils::TestRunner runner("PowerButtonHeldTimeTest");

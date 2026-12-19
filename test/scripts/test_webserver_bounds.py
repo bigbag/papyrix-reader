@@ -44,17 +44,22 @@ static unsigned long clock_ms = 1;
 static unsigned long millis() { return clock_ms; }
 static void yield() { ++clock_ms; }
 static void delay(unsigned long ms) { clock_ms += ms; }
+#include "network/WebTransfer.h"
+static unsigned long cancel_at = 0;
+bool papyrix::web::transferCancelled() { return cancel_at && clock_ms >= cancel_at; }
 
 class NetworkClient {
  public:
   std::string bytes;
   size_t pos = 0;
   unsigned long byte_delay = 0;
+  size_t pause_at = std::string::npos;
+  unsigned long resume_at = 0;
   explicit NetworkClient(std::string input, unsigned long delay = 0)
       : bytes(std::move(input)), byte_delay(delay) {}
   unsigned long getTimeout() const { return 30000; }
   int read() {
-    if (pos == bytes.size()) return -1;
+    if (!available()) return -1;
     clock_ms += byte_delay;
     return static_cast<unsigned char>(bytes[pos++]);
   }
@@ -62,7 +67,10 @@ class NetworkClient {
     return pos == bytes.size() ? -1 : static_cast<unsigned char>(bytes[pos]);
   }
   bool connected() const { return pos < bytes.size(); }
-  int available() const { return static_cast<int>(bytes.size() - pos); }
+  int available() const {
+    if (pos == pause_at && clock_ms < resume_at) return 0;
+    return static_cast<int>(bytes.size() - pos);
+  }
 };
 
 static bool fail_next_array = false;
@@ -262,6 +270,12 @@ int main() {
       metadata_unbounded = true;
     }
     assert(form._postArgsLen == 0 && form._postArgs == nullptr);
+    clock_ms = 1;
+    cancel_at = 1000;
+    NetworkClient interrupted(multipart, 10);
+    assert(!form._parseForm(interrupted, "B", multipart.size()));
+    assert(clock_ms >= cancel_at && clock_ms <= cancel_at + 10);
+    cancel_at = 0;
   }
   assert(!metadata_unbounded);
 
@@ -275,6 +289,23 @@ int main() {
   assert(clock_ms > 10000);
   assert(slow_form._currentUpload->totalSize == 2048);
   assert(slow_form.arg("after") == "ok");
+
+  for (unsigned long pause : {6000UL, 25000UL, 0UL, 12000UL}) {
+    clock_ms = 1;
+    cancel_at = pause == 12000 ? 100 : (pause == 0 ? 400 : 0);
+    WebServer form;
+    RequestHandler handler;
+    form._currentHandler = &handler;
+    NetworkClient client(slow_file, pause ? 0 : 1);
+    client.pause_at = slow_file.find("xxx") + 30;
+    client.resume_at = pause;
+    const bool ok = form._parseForm(client, "B", slow_file.size());
+    assert(ok == (pause == 6000));
+    assert(handler.aborts == (ok ? 0 : 1));
+    if (ok) assert(form._currentUpload->totalSize == 2048 && form.arg("after") == "ok");
+    if (cancel_at) assert(clock_ms < 1600);
+    if (pause == 25000) assert(clock_ms < pause);
+  }
 }
 '''
 
@@ -348,7 +379,7 @@ def main():
         (path / "bounds.cpp").write_text(harness)
         executable = path / "bounds"
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", str(path / "bounds.cpp"),
-                        "-o", str(executable)], check=True)
+                        "-I", str(ROOT / "src"), "-o", str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
     print("PASS: WebServer line and argument bounds")
 

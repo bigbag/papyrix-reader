@@ -7,7 +7,10 @@
 #include <SDCardManager.h>
 #include <Utf8Nfc.h>
 #include <WiFi.h>
+#include <sys/socket.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -18,12 +21,15 @@
 #include "../ui/ImageFileView.h"
 #include "RequestWebServer.h"
 #include "WebFileNameValidation.h"
+#include "WebTransfer.h"
 #include "html/AppPageHtml.generated.h"
 
 #define TAG "WEBSERVER"
 
 namespace papyrix {
 namespace {
+// The SDK parses each request synchronously on the UI thread.
+const std::function<bool()>* transferAbort = nullptr;
 
 web::FileNameError prepareWebFileName(String& name) {
   if (name.isEmpty()) return web::FileNameError::Empty;
@@ -161,11 +167,15 @@ void PapyrixWebServer::stop() {
   LOG_INF(TAG, "Server stopped (free heap: %d)", ESP.getFreeHeap());
 }
 
-void PapyrixWebServer::handleClient() {
+bool web::transferCancelled() { return transferAbort && (*transferAbort)(); }
+
+void PapyrixWebServer::handleClient(const std::function<bool()>& shouldAbort) {
   if (!running_ || !server_) {
     return;
   }
+  transferAbort = &shouldAbort;
   server_->handleClient();
+  transferAbort = nullptr;
 }
 
 void PapyrixWebServer::handleRoot() {
@@ -450,24 +460,45 @@ void PapyrixWebServer::handleDownload() {
     return;
   }
 
-  size_t fileSize = file.size();
+  const auto fileSize = file.size();
+  if (fileSize >= CONTENT_LENGTH_NOT_SET) {
+    file.close();
+    server_->send(413, "text/plain", "File too large");
+    return;
+  }
 
   server_->sendHeader("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
   server_->setContentLength(fileSize);
   server_->send(200, "application/octet-stream", "");
 
-  uint8_t buf[512];
-  while (file.available()) {
-    size_t bytesRead = file.read(buf, sizeof(buf));
-    if (bytesRead == 0) break;
-    const size_t bytesWritten = server_->client().write(buf, bytesRead);
-    if (bytesWritten != bytesRead) {
-      LOG_ERR(TAG, "Download of %s aborted: wrote %zu of %zu bytes", filePath.c_str(), bytesWritten, bytesRead);
-      server_->client().stop();
-      break;
+  auto& client = server_->client();
+  client.setNoDelay(false);
+  uint8_t buf[1024];
+  size_t remaining = fileSize;
+  while (remaining) {
+    const int count = file.read(buf, std::min(remaining, sizeof(buf)));
+    if (count <= 0) break;
+    int offset = 0;
+    auto lastProgress = millis();
+    while (offset < count && !web::transferCancelled()) {
+      const int sent = send(client.fd(), buf + offset, count - offset, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (sent > 0) {
+        offset += sent;
+        lastProgress = millis();
+      } else {
+        if (!sent || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) ||
+            millis() - lastProgress >= web::TRANSFER_IDLE_MS)
+          break;
+        delay(2);
+      }
     }
+    remaining -= offset;
+    if (offset != count) break;
   }
-
+  if (remaining) {
+    LOG_ERR(TAG, "Download stopped with %zu bytes left", remaining);
+    client.stop();
+  }
   file.close();
 }
 

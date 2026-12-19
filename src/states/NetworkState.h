@@ -90,7 +90,6 @@ class NetworkState : public State {
   void handlePasswordEntry(Core& core, Button button);
   void handleConnecting(Core& core, Button button);
   void handleSavePrompt(Core& core, Button button);
-  void handleServerRunning(Core& core, Button button);
   void handleTap(Core& core, const Event& event);
 
   // Actions

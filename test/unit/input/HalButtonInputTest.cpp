@@ -82,6 +82,16 @@ int main() {
   sample(1395);
   runner.expectTrue(queue.pop(event) && event.type == EventType::ButtonPress && event.button == Button::Power,
                     "power press is delivered");
+  runner.expectFalse(input.powerSleepRequested(1395, 400), "the main loop starts the power hold");
+  testManualMillisValue = 1410;
+  runner.expectFalse(input.pollForSleep(400), "an ordinary power press does not interrupt a transfer");
+  runner.expectTrue(input.pollForSleep(10), "short-press sleep interrupts a transfer");
+  for (unsigned long ms = 1425; ms <= 1825; ms += 50) {
+    testManualMillisValue = ms;
+    runner.expectFalse(input.pollForSleep(400), "the long hold threshold still applies");
+  }
+  testManualMillisValue = 1840;
+  runner.expectTrue(input.pollForSleep(400), "a configured power hold interrupts a transfer");
   pressedPin = -1;
   sample(3330);
   runner.expectFalse(queue.pop(event), "release during refresh cannot become a long press");
@@ -111,6 +121,7 @@ int main() {
   runner.expectTrue(input.powerSuppressed(), "suppression armed while held");
   sample(6250);
   runner.expectTrue(input.powerSuppressed(), "suppression survives the hold");
+  runner.expectFalse(input.pollForSleep(10), "a suppressed press cannot interrupt a transfer");
   runner.expectFalse(queue.pop(event), "suppressed hold emits no long press");
   pressedPin = -1;
   sample(6275);

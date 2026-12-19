@@ -779,30 +779,10 @@ void loop() {
     }
   }
 
-  // Power button sleep check: track held time that excludes long rendering gaps
-  // where button state changes could have been missed by inputManager
-  {
-    static unsigned long powerHeldSinceMs = 0;
-    static unsigned long prevPowerCheckMs = 0;
-    const unsigned long loopGap = loopStartTime - prevPowerCheckMs;
-    prevPowerCheckMs = loopStartTime;
-
-    if (papyrix::core.input.powerSuppressed()) {
-      // hal::Input clears the flag when it observes the release.
-      powerHeldSinceMs = 0;
-    } else if (inputManager.isPressed(InputManager::BTN_POWER)) {
-      if (powerHeldSinceMs == 0 || loopGap > 100) {
-        powerHeldSinceMs = loopStartTime;
-      }
-      if (loopStartTime - powerHeldSinceMs > papyrix::core.settings.getPowerButtonDuration()) {
-        if (!stateMachine.isInState(papyrix::StateId::AppLauncher) || appLauncherState.requestSleep(papyrix::core)) {
-          stateMachine.init(papyrix::core, papyrix::StateId::Sleep);
-          return;
-        }
-        powerHeldSinceMs = 0;
-      }
-    } else {
-      powerHeldSinceMs = 0;
+  if (papyrix::core.input.powerSleepRequested(loopStartTime, papyrix::core.settings.getPowerButtonDuration())) {
+    if (!stateMachine.isInState(papyrix::StateId::AppLauncher) || appLauncherState.requestSleep(papyrix::core)) {
+      stateMachine.init(papyrix::core, papyrix::StateId::Sleep);
+      return;
     }
   }
 
