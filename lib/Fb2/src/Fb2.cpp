@@ -69,12 +69,34 @@ Fb2::Fb2(std::string filepath, const std::string& cacheDir)
   }
 }
 
-Fb2::~Fb2() {
-  if (xmlParser_) {
-    XML_ParserFree(xmlParser_);
-    xmlParser_ = nullptr;
+struct Fb2::Scan {
+  Fb2* book = nullptr;  // Index repair does not change the open book.
+  XML_Parser parser = nullptr;
+  int depth = 0;
+  int binaryDepth = 0;
+  size_t bomSkip = 0;
+  uint32_t imageStart = 0;
+  static constexpr size_t kPendingImages = 16;
+  SectionOffset pending[kPendingImages];
+  size_t pendingCount = 0;
+  bool skippedImages = false;
+  bool rescanParents = false;
+  FsFile index;
+  uint32_t buckets[kImageBuckets] = {};
+  bool metadataOnly = false;
+  bool indexed = false;
+
+  bool addLeadingImage(SectionOffset image) {
+    auto& images = book->leadingImages_;
+    // Images in the same XML entity share one source range.
+    if (!images.empty() && images.back().startOffset == image.startOffset) return true;
+    if (images.size() == images.capacity() && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) <
+                                                  std::max<size_t>(1, images.size() * 2) * sizeof(SectionOffset))
+      return false;
+    images.push_back(image);
+    return true;
   }
-}
+};
 
 bool Fb2::load() {
   LOG_INF(TAG, "Loading FB2: %s", filepath.c_str());
@@ -112,27 +134,11 @@ bool Fb2::load() {
   if (!papyrix::removeCacheFile(indexPath) || !papyrix::removeCacheFile(metaCachePath())) return false;
   setupCacheDir();
 
-  FsFile file;
-  if (!SdMan.openFileForRead("FB2", filepath, file)) {
-    LOG_ERR(TAG, "Failed to open file");
-    return false;
-  }
-
-  fileSize = file.size();
-  file.close();
-
-  // Stream-parse in chunks (file may exceed available RAM)
-  if (!parseXmlStream()) {
-    LOG_ERR(TAG, "Failed to parse XML");
-    return false;
-  }
-
   const auto pending = indexPath + ".tmp";
   bool indexed = false;
-  SectionScan sections{sectionOffsets_, leadingImages_};
-  if (!scanBook(&sections, indexed)) {
+  if (!parseXmlStream(&indexed)) {
     SdMan.remove(pending.c_str());
-    LOG_ERR(TAG, "Failed to scan section offsets");
+    LOG_ERR(TAG, "Failed to parse XML");
     return false;
   }
 
@@ -171,19 +177,7 @@ bool Fb2::loadMetadataOnly() {
     return true;
   }
 
-  FsFile file;
-  if (!SdMan.openFileForRead("FB2", filepath, file)) {
-    LOG_ERR(TAG, "Failed to open file");
-    return false;
-  }
-  fileSize = file.size();
-  file.close();
-
-  metadataOnly_ = true;
-  bool ok = parseXmlStream();
-  metadataOnly_ = false;
-
-  if (!ok) {
+  if (!parseXmlStream()) {
     return false;
   }
 
@@ -192,22 +186,11 @@ bool Fb2::loadMetadataOnly() {
 }
 
 void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
-  auto* self = static_cast<Fb2*>(userData);
-
-  self->depth++;
-  if (self->depth == 1) {
-    self->prologBytes_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(self->xmlParser_)) + self->bomSkip_;
-  }
-
-  // Prevent stack overflow from deeply nested XML
-  if (self->depth >= 100) {
-    return;
-  }
-
-  // Skip content inside <binary> tags (embedded images)
-  if (self->skipUntilDepth < self->depth) {
-    return;
-  }
+  auto& scan = *static_cast<Scan*>(userData);
+  auto* self = scan.book;
+  if (++scan.depth >= 100 || scan.binaryDepth) return;
+  if (self && scan.depth == 1)
+    self->prologBytes_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(scan.parser)) + scan.bomSkip;
 
   // FB2 uses namespaces, strip prefix if present
   const char* tag = strrchr(name, ':');
@@ -219,27 +202,35 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
 
   // Skip binary content (base64-encoded images), but capture cover content-type
   if (strcmp(tag, "binary") == 0) {
-    if (!self->coverRef.empty() && atts) {
-      bool isTargetBinary = false;
-      for (int i = 0; atts[i]; i += 2) {
-        if (strcmp(atts[i], "id") == 0 && atts[i + 1] && self->coverRef == atts[i + 1]) {
-          isTargetBinary = true;
-          break;
-        }
+    scan.binaryDepth = scan.depth;
+    for (int i = 0; atts[i]; i += 2) {
+      if (strcmp(atts[i], "id") != 0) continue;
+      const auto start = XML_GetCurrentByteIndex(scan.parser);
+      const auto length = strlen(atts[i + 1]);
+      if (scan.indexed && start >= 0 && length && length <= UINT8_MAX &&
+          static_cast<uint64_t>(start) + scan.bomSkip <= UINT32_MAX) {
+        auto& head = scan.buckets[imageBucket({atts[i + 1], length})];
+        const uint32_t pos = scan.index.position();
+        scan.indexed = serialization::writePodChecked(scan.index, head) &&
+                       serialization::writePodChecked(scan.index, static_cast<uint32_t>(start + scan.bomSkip)) &&
+                       serialization::writePodChecked(scan.index, static_cast<uint8_t>(length)) &&
+                       scan.index.write(atts[i + 1], length) == length;
+        head = pos;
       }
-      if (isTargetBinary) {
-        self->coverBinaryOffset_ = XML_GetCurrentByteIndex(self->xmlParser_);
-        for (int i = 0; atts[i]; i += 2) {
-          if (strcmp(atts[i], "content-type") == 0 && atts[i + 1]) {
-            self->coverContentType = atts[i + 1];
+      if (self && !self->coverRef.empty() && self->coverRef == atts[i + 1]) {
+        self->coverBinaryOffset_ = start;
+        for (int j = 0; atts[j]; j += 2) {
+          if (strcmp(atts[j], "content-type") == 0) {
+            self->coverContentType = atts[j + 1];
             break;
           }
         }
       }
+      break;
     }
-    self->skipUntilDepth = self->depth - 1;
     return;
   }
+  if (!self) return;
 
   // Track <title-info> to only collect metadata from it (not <document-info>)
   if (strcmp(tag, "title-info") == 0) {
@@ -291,27 +282,54 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
     }
   } else if (strcmp(tag, "body") == 0) {
     self->bodyCount_++;
-    self->inBody = (self->bodyCount_ == 1);
+    self->inBody = !scan.metadataOnly && self->bodyCount_ == 1;
   } else if (strcmp(tag, "section") == 0 && self->inBody) {
-    if (self->sectionCounter_ >= kMaxSections) {
-      XML_StopParser(self->xmlParser_, XML_FALSE);
+    const auto start = XML_GetCurrentByteIndex(scan.parser);
+    if (self->sectionCounter_ >= kMaxSections || start < 0 ||
+        static_cast<uint64_t>(start) + scan.bomSkip > UINT32_MAX) {
+      XML_StopParser(scan.parser, XML_FALSE);
       return;
     }
-    if (self->sectionCounter_ && self->depth > self->lastSectionDepth_)
+    if (self->lastSectionDepth_) {
       self->parentSections_.set(self->sectionCounter_ - 1);
-    self->lastSectionDepth_ = self->depth;
+      if (scan.skippedImages) {
+        scan.rescanParents = true;
+      } else {
+        for (size_t i = 0; i < scan.pendingCount; ++i) {
+          if (!scan.addLeadingImage(scan.pending[i])) {
+            XML_StopParser(scan.parser, XML_FALSE);
+            return;
+          }
+        }
+      }
+    }
+    scan.skippedImages = false;
+    scan.pendingCount = 0;
+    self->lastSectionDepth_ = scan.depth;
     self->sectionCounter_++;
-  } else if (strcmp(tag, "title") == 0 && self->inBody && self->sectionCounter_ > 0 &&
-             self->depth == self->lastSectionDepth_ + 1 &&
+    self->sectionOffsets_.push_back({static_cast<uint32_t>(start + scan.bomSkip), 0});
+  } else if (self->inBody && !scan.skippedImages && strcmp(tag, "image") == 0) {
+    const auto start = XML_GetCurrentByteIndex(scan.parser);
+    if (start < 0 || static_cast<uint64_t>(start) + scan.bomSkip > UINT32_MAX) {
+      XML_StopParser(scan.parser, XML_FALSE);
+      return;
+    }
+    scan.imageStart = static_cast<uint32_t>(start + scan.bomSkip);
+  } else if (strcmp(tag, "title") == 0 && self->inBody && self->lastSectionDepth_ &&
+             scan.depth == self->lastSectionDepth_ + 1 &&
              (self->tocItems_.empty() || self->tocItems_.back().sectionIndex != self->sectionCounter_ - 1)) {
     self->inSectionTitle_ = true;
-    self->sectionTitleDepth_ = self->depth;
+    self->sectionTitleDepth_ = scan.depth;
     self->currentSectionTitle_.clear();
   }
 }
 
 void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
-  auto* self = static_cast<Fb2*>(userData);
+  auto& scan = *static_cast<Scan*>(userData);
+  auto* self = scan.book;
+  const int depth = scan.depth--;
+  if (depth == scan.binaryDepth) scan.binaryDepth = 0;
+  if (!self || depth >= 100 || scan.binaryDepth) return;
 
   // FB2 uses namespaces, strip prefix if present
   const char* tag = strrchr(name, ':');
@@ -320,11 +338,40 @@ void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
   } else {
     tag = name;
   }
+  const bool leaf = self->inBody && depth == self->lastSectionDepth_ && strcmp(tag, "section") == 0;
+  if (leaf || (scan.imageStart && strcmp(tag, "image") == 0)) {
+    const auto end = XML_GetCurrentByteIndex(scan.parser);
+    const int count = XML_GetCurrentByteCount(scan.parser);
+    if (end < 0 || count < 0 || static_cast<uint64_t>(end) + count + scan.bomSkip > UINT32_MAX) {
+      XML_StopParser(scan.parser, XML_FALSE);
+      return;
+    }
+    const auto after = static_cast<uint32_t>(static_cast<uint64_t>(end) + count + scan.bomSkip);
+    if (leaf) {
+      self->sectionOffsets_.back().endOffset = after;
+      self->lastSectionDepth_ = 0;
+      scan.pendingCount = 0;
+      scan.skippedImages = false;
+      return;
+    }
+    const SectionOffset image{scan.imageStart, after};
+    scan.imageStart = 0;
+    // Keep tentative images off the heap until a child confirms a parent section.
+    if (self->lastSectionDepth_ && !self->parentSections_[self->sectionCounter_ - 1]) {
+      if (scan.pendingCount == Scan::kPendingImages)
+        scan.skippedImages = true;
+      else
+        scan.pending[scan.pendingCount++] = image;
+    } else if (!scan.addLeadingImage(image)) {
+      XML_StopParser(scan.parser, XML_FALSE);
+    }
+    return;
+  }
 
   if (strcmp(tag, "title-info") == 0) {
     self->inTitleInfo = false;
-    if (self->metadataOnly_) {
-      XML_StopParser(self->xmlParser_, XML_FALSE);
+    if (scan.metadataOnly) {
+      XML_StopParser(scan.parser, XML_FALSE);
       return;
     }
   }
@@ -360,12 +407,9 @@ void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
     self->inLang = false;
   } else if (strcmp(tag, "coverpage") == 0) {
     self->inCoverPage = false;
-  } else if (strcmp(tag, "binary") == 0) {
-    // Exit binary tag - stop skipping
-    self->skipUntilDepth = INT_MAX;
   } else if (strcmp(tag, "body") == 0) {
     self->inBody = false;
-  } else if (strcmp(tag, "title") == 0 && self->inSectionTitle_ && self->depth == self->sectionTitleDepth_) {
+  } else if (strcmp(tag, "title") == 0 && self->inSectionTitle_ && depth == self->sectionTitleDepth_) {
     self->inSectionTitle_ = false;
 
     // Trim whitespace and replace newlines with spaces
@@ -394,17 +438,12 @@ void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
       self->tocItems_.push_back({t, self->sectionCounter_ - 1});
     }
   }
-
-  self->depth--;
 }
 
 void XMLCALL Fb2::characterData(void* userData, const XML_Char* s, int len) {
-  auto* self = static_cast<Fb2*>(userData);
-
-  // Skip if inside binary tags
-  if (self->skipUntilDepth < self->depth) {
-    return;
-  }
+  auto& scan = *static_cast<Scan*>(userData);
+  if (scan.binaryDepth) return;
+  auto* self = scan.book;
 
   // Collect section title text for TOC
   if (self->inSectionTitle_ && self->currentSectionTitle_.size() <= 256) {
@@ -423,265 +462,95 @@ void XMLCALL Fb2::characterData(void* userData, const XML_Char* s, int len) {
   }
 }
 
-bool Fb2::parseXmlStream() {
+bool Fb2::parseXmlStream(bool* indexed) {
   LOG_INF(TAG, "Starting streaming XML parse");
 
-  // A failed cache read can leave metadata and offsets from different sections.
-  sectionCounter_ = 0;
-  sectionOffsets_.clear();
-  leadingImages_.clear();
   parentSections_.reset();
-  lastSectionDepth_ = 0;
-  tocItems_.clear();
-  tocLut_.clear();
-  tocItemCount_ = 0;
-  depth = 0;
-  bodyCount_ = 0;
-  coverBinaryOffset_ = -1;
-  coverRef.clear();
-  coverContentType.clear();
-  title.clear();
-  author.clear();
-  language.clear();
+  uint8_t buffer[4096];
+  for (int pass = 0; pass < 2; ++pass) {
+    // Discard partial cache data. Keep the parent map for a book with a long illustrated preface.
+    sectionCounter_ = 0;
+    sectionOffsets_.clear();
+    leadingImages_.clear();
+    lastSectionDepth_ = 0;
+    tocItems_.clear();
+    tocLut_.clear();
+    tocItemCount_ = 0;
+    bodyCount_ = 0;
+    coverBinaryOffset_ = -1;
+    coverRef.clear();
+    coverContentType.clear();
+    title.clear();
+    author.clear();
+    language.clear();
 
-  FsFile file;
-  if (!SdMan.openFileForRead("FB2", filepath, file)) {
-    return false;
-  }
-
-  constexpr size_t kChunkSize = 4096;
-  uint8_t buffer[kChunkSize];
-
-  // Peek first chunk for encoding detection. If bytes are actually UTF-8,
-  // force Expat to UTF-8 even when the declaration says CP1251/KOI8-R
-  // (mis-declared files). Genuine single-byte encodings fall through to the
-  // expatUnknownEncodingHandler path below.
-  const int peekBytes = file.read(buffer, kChunkSize);
-  if (peekBytes <= 0) {
-    file.close();
-    return false;
-  }
-  explicitEncoding_ = detectEncoding(buffer, peekBytes, bomSkip_) == Encoding::Utf8 ? "UTF-8" : nullptr;
-  if (!file.seek(bomSkip_)) {
-    file.close();
-    return false;
-  }
-
-  xmlParser_ = XML_ParserCreate(explicitEncoding_);
-  if (!xmlParser_) {
-    LOG_ERR(TAG, "Failed to create XML parser");
-    file.close();
-    return false;
-  }
-
-  XML_SetUserData(xmlParser_, this);
-  prologBytes_ = 0;
-  XML_SetUnknownEncodingHandler(xmlParser_, expatUnknownEncodingHandler, nullptr);
-  XML_SetElementHandler(xmlParser_, startElement, endElement);
-  XML_SetCharacterDataHandler(xmlParser_, characterData);
-
-  bool success = true;
-
-  while (file.available() > 0) {
-    const int bytesRead = file.read(buffer, kChunkSize);
-    if (bytesRead <= 0) {
-      success = false;
-      break;
+    Scan scan;
+    scan.book = this;
+    scan.metadataOnly = !indexed;
+    if (!scanBook(scan, buffer, sizeof(buffer))) return false;
+    if (scan.rescanParents) {
+      if (pass) return false;
+      continue;
     }
-
-    const int done = (file.available() == 0) ? 1 : 0;
-    if (XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done) ==
-        XML_STATUS_ERROR) {
-      if (metadataOnly_ && XML_GetErrorCode(xmlParser_) == XML_ERROR_ABORTED) {
-        break;
-      }
-      LOG_ERR(TAG, "XML parse error: %s", XML_ErrorString(XML_GetErrorCode(xmlParser_)));
-      success = false;
-      break;
-    }
+    if (indexed) *indexed = scan.indexed;
+    break;
   }
-
-  file.close();
-
-  if (success) {
-    if (coverBinaryOffset_ >= 0) coverBinaryOffset_ += static_cast<int64_t>(bomSkip_);
-    postProcessMetadata();
-  }
-
-  XML_ParserFree(xmlParser_);
-  xmlParser_ = nullptr;
-  return success;
+  if (coverBinaryOffset_ >= 0) coverBinaryOffset_ += static_cast<int64_t>(bomSkip_);
+  postProcessMetadata();
+  return true;
 }
 
-bool Fb2::scanBook(SectionScan* sections, bool& indexed, const std::function<bool()>& shouldAbort) const {
-  LOG_INF(TAG, "Scanning section offsets");
-
+bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::function<bool()>& shouldAbort) const {
   FsFile file;
-  if (!SdMan.openFileForRead("FB2", filepath, file)) {
-    return false;
+  if (!SdMan.openFileForRead(TAG, filepath, file)) return false;
+  if (scan.book) {
+    scan.book->fileSize = file.size();
+    const int peekBytes = file.read(buffer, chunkSize);
+    if (peekBytes <= 0) {
+      file.close();
+      return false;
+    }
+    // Some UTF-8 books declare a legacy encoding.
+    scan.book->explicitEncoding_ =
+        detectEncoding(buffer, peekBytes, scan.book->bomSkip_) == Encoding::Utf8 ? "UTF-8" : nullptr;
   }
-
-  constexpr size_t kChunkSize = 1024;
-  uint8_t buffer[kChunkSize];
+  scan.bomSkip = bomSkip_;
   if (!file.seek(bomSkip_)) {
     file.close();
     return false;
   }
-
-  struct SectionScanCtx {
-    SectionScan* sections;
-    const std::bitset<kMaxSections>* parents;
-    uint32_t imageStart = 0;
-    uint32_t buckets[kImageBuckets] = {};
-    FsFile index;
-    bool indexOk = false;
-    size_t bomSkip = 0;
-    int depth = 0;
-    int skipUntilDepth = INT_MAX;
-    bool inBody = false;
-    int bodyCount = 0;
-    XML_Parser parser = nullptr;
-    std::vector<int> sectionStack;  // Tracks open <section> → section index
-  };
-
-  SectionScanCtx ctx;
-  ctx.sections = sections;
-  ctx.parents = &parentSections_;
-
-  XML_Parser parser = XML_ParserCreate(explicitEncoding_);
-  if (!parser) {
-    LOG_ERR(TAG, "Failed to create section scanner parser");
+  scan.parser = XML_ParserCreate(explicitEncoding_);
+  if (!scan.parser) {
     file.close();
     return false;
   }
-  ctx.parser = parser;
-  ctx.bomSkip = bomSkip_;
-  ctx.indexOk =
-      SdMan.openFileForWrite(TAG, cachePath + kImageIndex + ".tmp", ctx.index) &&
-      serialization::writePodChecked(ctx.index, sourceFingerprint_) &&
-      serialization::writePodChecked(ctx.index, uint32_t{0}) &&
-      ctx.index.write(reinterpret_cast<const uint8_t*>(ctx.buckets), sizeof(ctx.buckets)) == sizeof(ctx.buckets);
-
-  auto scanStart = [](void* userData, const XML_Char* name, const XML_Char** atts) {
-    auto* c = static_cast<SectionScanCtx*>(userData);
-    c->depth++;
-    if (c->depth >= 100) return;
-    if (c->skipUntilDepth < c->depth) return;
-
-    const char* tag = strrchr(name, ':');
-    if (tag)
-      tag++;
-    else
-      tag = name;
-
-    if (strcmp(tag, "binary") == 0) {
-      for (int i = 0; c->indexOk && atts[i]; i += 2) {
-        if (strcmp(atts[i], "id") != 0) continue;
-        const size_t length = strlen(atts[i + 1]);
-        const auto start = XML_GetCurrentByteIndex(c->parser);
-        if (start < 0 || !length || length > UINT8_MAX) break;
-        const uint64_t offset = static_cast<uint64_t>(start) + c->bomSkip;
-        if (offset > UINT32_MAX) break;
-        auto& head = c->buckets[imageBucket({atts[i + 1], length})];
-        const uint32_t pos = c->index.position();
-        c->indexOk = serialization::writePodChecked(c->index, head) &&
-                     serialization::writePodChecked(c->index, static_cast<uint32_t>(offset)) &&
-                     serialization::writePodChecked(c->index, static_cast<uint8_t>(length)) &&
-                     c->index.write(atts[i + 1], length) == length;
-        head = pos;
-        break;
-      }
-      c->skipUntilDepth = c->depth - 1;
-      return;
-    }
-    if (!c->sections) return;
-    if (strcmp(tag, "body") == 0) {
-      c->bodyCount++;
-      c->inBody = (c->bodyCount == 1);
-      return;
-    }
-    if (c->inBody && strcmp(tag, "image") == 0 && (c->sectionStack.empty() || (*c->parents)[c->sectionStack.back()])) {
-      const auto start = static_cast<uint32_t>(XML_GetCurrentByteIndex(c->parser)) + c->bomSkip;
-      const auto& images = c->sections->leadingImages;
-      // Each image in one XML entity refers to the same source span.
-      if (images.empty() || images.back().startOffset != start) c->imageStart = start;
-    }
-    if (strcmp(tag, "section") == 0 && c->inBody) {
-      const auto start = XML_GetCurrentByteIndex(c->parser);
-      if (start < 0 || static_cast<uint64_t>(start) + c->bomSkip > UINT32_MAX ||
-          c->sections->offsets.size() >= kMaxSections) {
-        XML_StopParser(c->parser, XML_FALSE);
-        return;
-      }
-      c->sections->offsets.push_back({static_cast<uint32_t>(start) + static_cast<uint32_t>(c->bomSkip), 0});
-      c->sectionStack.push_back(static_cast<int>(c->sections->offsets.size()) - 1);
-    }
-  };
-
-  auto scanEnd = [](void* userData, const XML_Char* name) {
-    auto* c = static_cast<SectionScanCtx*>(userData);
-    if (c->depth >= 100 || c->skipUntilDepth < c->depth - 1) {
-      c->depth--;
-      return;
-    }
-    const char* tag = strrchr(name, ':');
-    if (tag)
-      tag++;
-    else
-      tag = name;
-
-    if (strcmp(tag, "binary") == 0) {
-      c->skipUntilDepth = INT_MAX;
-    }
-    if (strcmp(tag, "body") == 0) {
-      c->inBody = false;
-    }
-    if (c->imageStart && strcmp(tag, "image") == 0) {
-      auto& images = c->sections->leadingImages;
-      const auto end = XML_GetCurrentByteIndex(c->parser);
-      const int count = XML_GetCurrentByteCount(c->parser);
-      if (end < 0 || count < 0 || static_cast<uint64_t>(end) + count + c->bomSkip > UINT32_MAX ||
-          (images.size() == images.capacity() && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) <
-                                                     std::max<size_t>(1, images.size() * 2) * sizeof(SectionOffset))) {
-        XML_StopParser(c->parser, XML_FALSE);
-        return;
-      }
-      images.push_back({c->imageStart, static_cast<uint32_t>(static_cast<uint64_t>(end) + count + c->bomSkip)});
-      c->imageStart = 0;
-    }
-    if (strcmp(tag, "section") == 0 && c->inBody && !c->sectionStack.empty()) {
-      int sectionIdx = c->sectionStack.back();
-      c->sectionStack.pop_back();
-      // Expat reports zero bytes at the end of a self-closing tag.
-      const auto end = XML_GetCurrentByteIndex(c->parser);
-      const int count = XML_GetCurrentByteCount(c->parser);
-      if (end < 0 || count < 0 || static_cast<uint64_t>(end) + count + c->bomSkip > UINT32_MAX) {
-        XML_StopParser(c->parser, XML_FALSE);
-        return;
-      }
-      c->sections->offsets[sectionIdx].endOffset =
-          static_cast<uint32_t>(static_cast<uint64_t>(end) + count + c->bomSkip);
-    }
-    c->depth--;
-  };
-
-  XML_SetUserData(parser, &ctx);
-  XML_SetUnknownEncodingHandler(parser, expatUnknownEncodingHandler, nullptr);
-  XML_SetElementHandler(parser, scanStart, scanEnd);
-
+  if (!scan.metadataOnly) {
+    scan.indexed =
+        SdMan.openFileForWrite(TAG, cachePath + kImageIndex + ".tmp", scan.index) &&
+        serialization::writePodChecked(scan.index, sourceFingerprint_) &&
+        serialization::writePodChecked(scan.index, uint32_t{0}) &&
+        scan.index.write(reinterpret_cast<const uint8_t*>(scan.buckets), sizeof(scan.buckets)) == sizeof(scan.buckets);
+  }
+  XML_SetUserData(scan.parser, &scan);
+  XML_SetUnknownEncodingHandler(scan.parser, expatUnknownEncodingHandler, nullptr);
+  XML_SetElementHandler(scan.parser, startElement, endElement);
+  if (scan.book) XML_SetCharacterDataHandler(scan.parser, characterData);
+  const auto parser = scan.parser;
   bool success = true;
   while (file.available() > 0) {
     if (CoverHelpers::isAbortRequested(shouldAbort)) {
       success = false;
       break;
     }
-    const int bytesRead = file.read(buffer, kChunkSize);
+    const int bytesRead = file.read(buffer, chunkSize);
     if (bytesRead <= 0) {
       success = false;
       break;
     }
     const int done = (file.available() == 0) ? 1 : 0;
     if (XML_Parse(parser, reinterpret_cast<const char*>(buffer), bytesRead, done) == XML_STATUS_ERROR) {
+      if (scan.metadataOnly && XML_GetErrorCode(parser) == XML_ERROR_ABORTED) break;
+      LOG_ERR(TAG, "XML parse error: %s", XML_ErrorString(XML_GetErrorCode(parser)));
       success = false;
       break;
     }
@@ -689,18 +558,14 @@ bool Fb2::scanBook(SectionScan* sections, bool& indexed, const std::function<boo
 
   file.close();
   XML_ParserFree(parser);
-  if (success && ctx.indexOk) {
-    const uint32_t size = ctx.index.position();
-    indexed =
-        ctx.index.seek(sizeof(sourceFingerprint_)) && serialization::writePodChecked(ctx.index, size) &&
-        ctx.index.write(reinterpret_cast<const uint8_t*>(ctx.buckets), sizeof(ctx.buckets)) == sizeof(ctx.buckets) &&
-        ctx.index.sync();
+  if (success && scan.indexed) {
+    const uint32_t size = scan.index.position();
+    scan.indexed = scan.index.seek(sizeof(sourceFingerprint_)) && serialization::writePodChecked(scan.index, size) &&
+                   scan.index.write(reinterpret_cast<const uint8_t*>(scan.buckets), sizeof(scan.buckets)) ==
+                       sizeof(scan.buckets) &&
+                   scan.index.sync();
   }
-  if (!ctx.index.close()) indexed = false;
-
-  if (success) {
-    LOG_INF(TAG, "Scanned %u section offsets", static_cast<unsigned int>(sectionOffsets_.size()));
-  }
+  if (scan.index && !scan.index.close()) scan.indexed = false;
   return success;
 }
 
@@ -879,8 +744,10 @@ uint32_t Fb2::imageOffset(const std::string& id, const std::function<bool()>& sh
   FsFile index;
   if (!SdMan.openFileForRead(TAG, path, index) && repair && SdMan.isMissing(path.c_str())) {
     const auto pending = path + ".tmp";
-    bool indexed = false;
-    if (scanBook(nullptr, indexed, shouldAbort) && indexed && SdMan.commitFile(pending.c_str(), path.c_str())) {
+    Scan scan;
+    uint8_t buffer[1024];
+    if (scanBook(scan, buffer, sizeof(buffer), shouldAbort) && scan.indexed &&
+        SdMan.commitFile(pending.c_str(), path.c_str())) {
       SdMan.openFileForRead(TAG, path, index);
     } else {
       SdMan.remove(pending.c_str());

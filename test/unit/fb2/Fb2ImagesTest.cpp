@@ -312,6 +312,66 @@ int main() {
                       "remove legacy copies even without an image index");
   }
   {
+    auto xml = bookXml("<image href='#art'/><section><p>One</p><image href='#art'/></section>"
+                       "<image href='#art'/><section><image href='#art'/><section><p>Two</p></section></section>");
+    xml.insert(xml.find("</body>"), std::string(128 * 1024, ' '));
+    SdMan.registerFile(path, xml);
+    Fb2 singlePass(path, "/cache");
+    const auto reads = gMockBufferReadCalls;
+    runner.expectTrue(singlePass.load() && singlePass.getSectionCount() == 2 && gMockBufferReadCalls - reads < 64,
+                      "index a large book without a second full SD scan");
+    runner.expectTrue(singlePass.getLeadingImages().size() == 3, "only parent images need separate ranges");
+    std::string text;
+    for (int i = 0; i < 2; ++i) {
+      Fb2Parser parser(singlePass, i, renderer, config);
+      runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }), "read nested image ranges");
+    }
+    runner.expectEqual("#One###Two", text, "keep parent and leaf images in order without duplication");
+  }
+  {
+    std::string pictures;
+    for (int i = 0; i < 4097; ++i) pictures += "<image href='#art'/>";
+    SdMan.registerFile(path, bookXml(pictures));
+    Fb2 album(path, "/cache");
+    testSetLargestFreeBlock(32 * 1024);
+    runner.expectTrue(album.load() && album.getLeadingImages().empty() && album.getLeadingImages().capacity() == 0,
+                      "a leaf with thousands of inline images does not retain a second image list");
+    testResetLargestFreeBlock();
+    SdMan.registerFile(path, bookXml("<image href='#art'/><section>" + pictures + "</section>"));
+    Fb2 withFrontispiece(path, "/cache");
+    runner.expectTrue(withFrontispiece.load() && withFrontispiece.getLeadingImages().size() == 1 &&
+                          withFrontispiece.getLeadingImages().capacity() < 16,
+                      "inline images do not grow the permanent frontispiece list");
+    pictures.clear();
+    for (int i = 0; i < 100; ++i) pictures += "<image href='#art'/>";
+    SdMan.registerFile(path, bookXml(pictures + "<section><p>End</p></section>"));
+    Fb2 parent(path, "/cache"), reopened(path, "/cache");
+    runner.expectTrue(parent.load() && parent.getLeadingImages().size() == 100 && reopened.load() &&
+                          reopened.getLeadingImages().size() == 100, "keep all images before a late child section");
+    Fb2Parser parser(reopened, 0, renderer, config);
+    std::string text;
+    runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == std::string(100, '#') + "End",
+                      "a late child retains every image and the full text");
+  }
+  {
+    SdMan.registerFile(path, "<FictionBook><body><section><section><p>Text</p></section></section></body></FictionBook>");
+    Fb2 home(path, "/cache"), cached(path, "/cache"), reader(path, "/cache");
+    SdMan.remove((dir + "/meta.bin").c_str());
+    runner.expectTrue(home.loadMetadataOnly() && home.getSectionCount() == 0, "Home does not index a book without title-info");
+    int opens = 0;
+    SdMan.setReadObserver([&](const char* name) { if (std::string(name) == path) ++opens; });
+    runner.expectTrue(cached.loadMetadataOnly() && opens == 0, "reuse metadata without reading nested sections again");
+    SdMan.setReadObserver({});
+    runner.expectTrue(reader.load() && reader.getSectionCount() == 1, "the reader indexes the complete book after Home");
+  }
+  {
+    SdMan.registerFile(path, bookXml("<p>Incomplete</p>") + "<extra/>");
+    Fb2 invalid(path, "/cache");
+    runner.expectTrue(!invalid.load() && !SdMan.exists(dir + "/images.idx.tmp") &&
+                          !SdMan.exists(dir + "/images.idx") && !SdMan.exists(dir + "/meta.bin"),
+                      "a late XML error discards the pending image index and metadata");
+  }
+  {
     const std::string data = jpeg;
     auto xml = bookXml("<title><p><image href='#&ref;'/></p></title><image href='#art'/><image href='#art'/>"
                        "<section><p>Child</p></section><section><p>End</p></section>",

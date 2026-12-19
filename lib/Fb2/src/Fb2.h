@@ -54,12 +54,9 @@ class Fb2 {
   std::vector<SectionOffset> leadingImages_;
 
   // XML parsing state
-  XML_Parser xmlParser_ = nullptr;
   size_t bomSkip_ = 0;
   uint32_t prologBytes_ = 0;
   const char* explicitEncoding_ = nullptr;
-  int depth = 0;
-  int skipUntilDepth = INT_MAX;  // Skip content inside binary tags
 
   // Metadata extraction state
   bool inBookTitle = false;
@@ -95,14 +92,9 @@ class Fb2 {
   static void XMLCALL characterData(void* userData, const XML_Char* s, int len);
 
   // Helper methods
-  bool metadataOnly_ = false;
-
-  bool parseXmlStream();
-  struct SectionScan {
-    std::vector<SectionOffset>& offsets;
-    std::vector<SectionOffset>& leadingImages;
-  };
-  bool scanBook(SectionScan* sections, bool& indexed, const std::function<bool()>& shouldAbort = {}) const;
+  struct Scan;
+  bool parseXmlStream(bool* indexed = nullptr);
+  bool scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::function<bool()>& shouldAbort = {}) const;
   void filterNestedSections();
   uint32_t rangeChecksum() const;
   uint32_t imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool repair, bool& retry) const;
@@ -115,7 +107,6 @@ class Fb2 {
 
  public:
   explicit Fb2(std::string filepath, const std::string& cacheDir);
-  ~Fb2();
 
   /**
    * Load FB2 file (verify existence and parse metadata)
