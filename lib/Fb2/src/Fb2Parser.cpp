@@ -168,7 +168,18 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
     return false;
   }
 
-  // RESUME PATH: parser suspended from previous maxPages stop
+  const auto failParse = [this] {
+    // Image cancellation and cache errors do not set an Expat error.
+    if (const auto* error = XML_ErrorString(XML_GetErrorCode(xmlParser_))) {
+      LOG_ERR(TAG, "Parse error at line %lu: %s", XML_GetCurrentLineNumber(xmlParser_), error);
+    }
+    bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));
+    XML_ParserFree(xmlParser_);
+    xmlParser_ = nullptr;
+    resumeFile_.close();
+    return false;
+  };
+
   if (xmlParser_ && resumeFile_) {
     LOG_DBG(TAG, "Resuming parse from previous position");
 
@@ -186,14 +197,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
       if (stopRequested_) return true;
     }
     auto status = processImages(XML_ResumeParser(xmlParser_));
-    if (status == XML_STATUS_ERROR) {
-      LOG_ERR(TAG, "Resume parse error: %s", XML_ErrorString(XML_GetErrorCode(xmlParser_)));
-      bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));
-      XML_ParserFree(xmlParser_);
-      xmlParser_ = nullptr;
-      resumeFile_.close();
-      return false;
-    }
+    if (status == XML_STATUS_ERROR) return failParse();
     if (status == XML_STATUS_SUSPENDED || stopRequested_) {
       bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));
       hasMore_ = true;
@@ -252,15 +256,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
     int done = (resumeFile_.available() == 0) ? 1 : 0;
     auto status =
         processImages(XML_Parse(xmlParser_, reinterpret_cast<const char*>(buffer), static_cast<int>(bytesRead), done));
-    if (status == XML_STATUS_ERROR) {
-      LOG_ERR(TAG, "Parse error at line %lu: %s", XML_GetCurrentLineNumber(xmlParser_),
-              XML_ErrorString(XML_GetErrorCode(xmlParser_)));
-      bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));
-      XML_ParserFree(xmlParser_);
-      xmlParser_ = nullptr;
-      resumeFile_.close();
-      return false;
-    }
+    if (status == XML_STATUS_ERROR) return failParse();
 
     if (status == XML_STATUS_SUSPENDED) {
       bytesConsumed_ = static_cast<uint32_t>(XML_GetCurrentByteIndex(xmlParser_));

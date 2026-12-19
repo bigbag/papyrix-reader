@@ -404,7 +404,8 @@ unsigned long millis();
 #define LOG_LEVEL 2
 #endif
 #define ENABLE_SERIAL_LOG
-#define LOG_ERR(origin, format, ...) ::printf("[ERR] [%s] " format "\n", origin, ##__VA_ARGS__)
+inline thread_local unsigned testLogErrorCount = 0;
+#define LOG_ERR(origin, format, ...) (++testLogErrorCount, ::printf("[ERR] [%s] " format "\n", origin, ##__VA_ARGS__))
 #define LOG_WRN(origin, format, ...) ::printf("[WRN] [%s] " format "\n", origin, ##__VA_ARGS__)
 #define LOG_INF(origin, format, ...) ::printf("[INF] [%s] " format "\n", origin, ##__VA_ARGS__)
 #define LOG_DBG(origin, format, ...) ::printf("[DBG] [%s] " format "\n", origin, ##__VA_ARGS__)

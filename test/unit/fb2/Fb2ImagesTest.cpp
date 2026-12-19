@@ -62,6 +62,22 @@ int main() {
   }
   {
     Fb2Parser parser(book, 0, renderer, config);
+    PageCache cache(dir + "/cancel.bin");
+    runner.expectTrue(cache.create(parser, config, 1) && parser.canResume(), "pause after the first page");
+    bool readingIndex = false;
+    SdMan.setReadObserver([&](const char* name) { if (name == dir + "/images.idx") readingIndex = true; });
+    const unsigned errors = testLogErrorCount;
+    const bool extended = cache.extend(parser, 5, [&] { return readingIndex; });
+    SdMan.setReadObserver({});
+    runner.expectTrue(testLogErrorCount == errors, "cancelling a resumed image is not a parse error");
+    auto page = cache.loadPage(0);
+    runner.expectTrue(readingIndex && !extended && !parser.canResume() && cache.pageCount() == 1 && page &&
+                          contents(*page) == "before", "cancel a resumed image lookup without losing the last page");
+    runner.expectTrue(cache.extend(parser, 5) && cache.pageCount() == 4 && !cache.isPartial(),
+                      "finish the illustrated chapter after cancellation");
+  }
+  {
+    Fb2Parser parser(book, 0, renderer, config);
     PageCache cache(dir + "/pages_0.bin");
     bool ok = cache.create(parser, config, 1);
     for (int i = 0; ok && cache.isPartial() && i < 4; ++i) ok = cache.extend(parser, 1);
@@ -348,8 +364,10 @@ int main() {
     runner.expectTrue(large.load(), "open an oversized binary");
     Fb2Parser parser(large, 0, renderer, config);
     int polls = 0;
+    const unsigned errors = testLogErrorCount;
     runner.expectTrue(!parser.parsePages([](auto) {}, 0, [&] { return ++polls == 10; }) &&
                           !SdMan.exists(dir + "/images/source.tmp"), "latch a one-shot cancellation during extraction");
+    runner.expectTrue(testLogErrorCount == errors, "cancelling the first image is not a parse error");
     parser.reset();
     std::string text;
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "safe" &&
@@ -357,6 +375,12 @@ int main() {
                       "a binary over 512 KiB leaves no partial image");
     runner.expectTrue(large.extractEmbeddedCover("/large.bin") && SdMan.getWrittenData("/large.bin").size() == 525000,
                       "the inline image limit does not change existing cover extraction");
+  }
+  {
+    SdMan.registerFile(dir + "/section_0.fb2", "<FictionBook><body></FictionBook>");
+    Fb2Parser parser(book, 0, renderer, config);
+    const unsigned errors = testLogErrorCount;
+    runner.expectTrue(!parser.parsePages([](auto) {}) && testLogErrorCount > errors, "report malformed section XML");
   }
   return runner.allPassed() ? 0 : 1;
 }
