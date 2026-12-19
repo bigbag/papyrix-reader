@@ -62,7 +62,7 @@ class TapClassifier {
   TapFrame update(const TouchSample& sample, uint32_t nowMs, bool enabled, bool refreshActive,
                   uint8_t orientationRevision);
   void resetAfterWake();
-  bool active() const { return active_; }
+  bool hasRecentContact(uint32_t nowMs) const { return active_ && nowMs - lastGoodAtMs_ < STALE_CONTACT_MS; }
 
  private:
   TapFrame cancelActive(uint32_t nowMs, bool ignoreUntilIdle);

@@ -31,7 +31,7 @@ class Input {
 
   // Call each frame to check buttons and push events
   void poll();
-  void waitForNextPoll(unsigned long ms) const;
+  void waitForNextPoll(unsigned long ms);
   void setPageButtonsBlocked(bool blocked);
   void cancelTouchGesture();
 
@@ -68,6 +68,7 @@ class Input {
   bool touchDown_ = false;
   bool powerSuppressed_ = false;
   bool homeReady_ = false;
+  uint8_t fastTouchPolls_ = 0;
   static constexpr uint32_t TOUCH_POLL_INTERVAL_MS = 10;
   uint32_t nextTouchPollMs_ = 0;
 

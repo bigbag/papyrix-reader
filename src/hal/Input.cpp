@@ -34,6 +34,7 @@ Result<void> Input::init(EventQueue& eventQueue) {
   homeDown_ = false;
   touchDown_ = false;
   homeReady_ = false;
+  fastTouchPolls_ = 0;
   initialized_ = true;
 
   return Ok();
@@ -72,13 +73,23 @@ void Input::poll() {
   pollTouch();
 }
 
-void Input::waitForNextPoll(unsigned long ms) const {
+void Input::waitForNextPoll(unsigned long ms) {
 #if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
   if (touchBackend_.available()) {
+    // The GT911 can signal before the report is ready. Allow two retries per burst.
+    if (fastTouchPolls_ == 3) {
+      delay(ms);
+      fastTouchPolls_ = 0;
+      return;
+    }
     while (ms > 0) {
       const auto slice = ms < TOUCH_POLL_INTERVAL_MS ? ms : TOUCH_POLL_INTERVAL_MS;
       delay(slice);
-      if (board::consumeTouchEdge() || tapClassifier_.active()) break;
+      if (board::consumeTouchEdge() || fastTouchPolls_) {
+        ++fastTouchPolls_;
+        break;
+      }
+      if (tapClassifier_.hasRecentContact(millis())) break;
       ms -= slice;
     }
     return;
@@ -269,10 +280,14 @@ void Input::pollTouch() {
 #if !PAPYRIX_TARGET_MURPHY_M4
   if (static_cast<int32_t>(now - nextTouchPollMs_) < 0) return;
   nextTouchPollMs_ = now + TOUCH_POLL_INTERVAL_MS;
+  if (board::consumeTouchEdge() && !fastTouchPolls_) fastTouchPolls_ = 1;
 #endif
   const uint8_t sampleLimit = PAPYRIX_TARGET_MURPHY_M4 ? 9 : 1;
   for (uint8_t i = 0; i < sampleLimit; ++i) {
     const auto raw = touchBackend_.poll();
+#if PAPYRIX_TARGET_X4PRO || PAPYRIX_TARGET_STICKY
+    if (raw.fresh) fastTouchPolls_ = 0;
+#endif
     if (raw.controllerOk) touchDown_ = raw.contactCount != 0;
     if (raw.controllerOk && profile.touch.hasHomeKey) {
       if (homeReady_ && homeDown_ && !raw.homeDown) {

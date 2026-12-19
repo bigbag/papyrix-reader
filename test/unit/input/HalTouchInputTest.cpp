@@ -56,11 +56,30 @@ int main() {
   runner.expectEq(10UL, waitMs(), "a short interrupt pulse wakes the next poll");
   input.poll();
   runner.expectFalse(queue.pop(event), "an interrupt without a report does not emit a gesture");
+  runner.expectEq(10UL, waitMs(), "GT911 can raise the interrupt before the report is ready");
+  input.poll();
+  runner.expectEq(10UL, waitMs(), "a delayed report gets a second retry");
+  input.poll();
   runner.expectEq(50UL, waitMs(), "one pulse does not keep the reader awake");
+  for (int i = 0; i < 3; ++i) {
+    if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
+    runner.expectEq(10UL, waitMs(), "an empty interrupt burst shares one retry window");
+    input.poll();
+  }
+  if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
+  runner.expectEq(50UL, waitMs(), "continued empty interrupts cannot bypass the idle wait");
+  Wire.setRegister(0x5D, 0x814E, 0x80);
+  input.poll();
+  runner.expectEq(50UL, waitMs(), "a report during the idle wait consumes the pending interrupt");
+  if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
+  Wire.setRegister(0x5D, 0x814E, 0x80);
+  input.poll();
+  runner.expectEq(50UL, waitMs(), "a ready frame consumes an interrupt between the wait and the poll");
   if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
   input.waitForNextPoll(10);
+  Wire.setRegister(0x5D, 0x814E, 0x80);
   input.poll();
-  runner.expectEq(50UL, waitMs(), "an active poll consumes its own interrupt");
+  runner.expectEq(50UL, waitMs(), "a fresh report ends the interrupt retry window");
 #endif
   poll(0x90);
   poll(0);
@@ -84,6 +103,13 @@ int main() {
   runner.expectTrue(input.hasPendingInteraction(), "a held contact prevents Clock standby");
 #if !PAPYRIX_TARGET_MURPHY_M4
   runner.expectEq(10UL, waitMs(), "a pending release keeps active polling");
+  testManualMillisValue += board::TapClassifier::STALE_CONTACT_MS;
+  poll(0);
+  runner.expectEq(50UL, waitMs(), "unchanged reports cannot hold fast polling indefinitely");
+  if (testInterruptHandlers[irq]) testInterruptHandlers[irq]();
+  runner.expectEq(10UL, waitMs(), "an interrupt ends the wait for a late release");
+  input.poll();
+  runner.expectEq(10UL, waitMs(), "a late release can become ready after its interrupt");
 #endif
   poll(0);
   runner.expectFalse(queue.pop(event), "unchanged held contact emits nothing");
