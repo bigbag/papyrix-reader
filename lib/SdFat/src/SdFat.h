@@ -183,13 +183,13 @@ class SdBase : public Vol {
     return rtn;
   }
   //----------------------------------------------------------------------------
-  /** \return the free cluster count. */
-  uint32_t freeClusterCount() {
+  /** Stop after at least stopAfter free clusters. */
+  uint32_t freeClusterCount(Cluster_t stopAfter = UINT32_MAX) {
     bool switchSpi = hasDedicatedSpi() && !isDedicatedSpi();
     if (switchSpi && !setDedicatedSpi(true)) {
       return 0;
     }
-    uint32_t rtn = Vol::freeClusterCount();
+    uint32_t rtn = Vol::freeClusterCount(stopAfter);
     if (switchSpi && !setDedicatedSpi(false)) {
       return 0;
     }

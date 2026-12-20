@@ -155,10 +155,10 @@ class FsVolume {
     return m_fVol ? m_fVol->fatType() : m_xVol ? m_xVol->fatType() : 0;
   }
   //----------------------------------------------------------------------------
-  /** \return free cluster count or -1 if an error occurs. */
-  int32_t freeClusterCount() const {
-    return m_fVol   ? m_fVol->freeClusterCount()
-           : m_xVol ? m_xVol->freeClusterCount()
+  /** Stop after at least stopAfter free clusters. Return -1 on error. */
+  int32_t freeClusterCount(Cluster_t stopAfter = UINT32_MAX) const {
+    return m_fVol   ? m_fVol->freeClusterCount(stopAfter)
+           : m_xVol ? m_xVol->freeClusterCount(stopAfter)
                     : -1;
   }
   //----------------------------------------------------------------------------

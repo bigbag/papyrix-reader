@@ -99,8 +99,8 @@ class FatPartition {
   Sector_t fatStartSector() const { return m_fatStartSector; }
   /** \return The FAT type of the volume. Values are 12, 16 or 32. */
   uint8_t fatType() const { return m_fatType; }
-  /** \return free cluster count or -1 if an error occurs. */
-  int32_t freeClusterCount();
+  /** Stop after at least stopAfter free clusters. Return -1 on error. */
+  int32_t freeClusterCount(Cluster_t stopAfter = UINT32_MAX);
   /** Initialize a FAT partition.
    *
    * \param[in] dev FsBlockDevice for this partition.

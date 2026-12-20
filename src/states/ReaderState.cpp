@@ -793,7 +793,7 @@ void ReaderState::enter(Core& core) {
   // Hard gate: refuse the book when free space drops below the open
   // threshold. The update loop routes loadFailed_ with a message to
   // ErrorState, so the book never opens and the warning stays visible.
-  if (!openBookAllowed(SdMan.freeBytes())) {
+  if (!openBookAllowed(SdMan.freeBytes(kMinOpenBookFreeBytes))) {
     LOG_ERR(TAG, "Refuse book open: low SD space");
     snprintf(core.buf.text, sizeof(core.buf.text), "%s", tr(LOW_SPACE_WARNING));
     loadFailed_ = true;

@@ -94,8 +94,8 @@ class ExFatPartition {
   Sector_t fatStartSector() const { return m_fatStartSector; }
   /** \return Type FAT_TYPE_EXFAT for exFAT partition or zero for error. */
   uint8_t fatType() const { return m_fatType; }
-  /** \return free cluster count or -1 if an error occurs. */
-  Cluster_t freeClusterCount();
+  /** Stop after at least stopAfter free clusters. Return -1 on error. */
+  Cluster_t freeClusterCount(Cluster_t stopAfter = UINT32_MAX);
   /** Initialize a exFAT partition.
    * \param[in] dev The blockDevice for the partition.
    * \param[in] part The partition to be used.  Legal values for \a part are

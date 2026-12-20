@@ -326,16 +326,14 @@ fail:
   return false;
 }
 //------------------------------------------------------------------------------
-int32_t FatPartition::freeClusterCount() {
+int32_t FatPartition::freeClusterCount(Cluster_t stopAfter) {
 #if MAINTAIN_FREE_CLUSTER_COUNT
   if (m_freeClusterCount >= 0) {
     return m_freeClusterCount;
   }
 #endif  // MAINTAIN_FREE_CLUSTER_COUNT
   uint32_t free = 0;
-  Sector_t sector;
   uint32_t todo = m_lastCluster + 1;
-  uint16_t n;
 
   if (FAT12_SUPPORT && fatType() == 12) {
     for (unsigned i = 2; i < todo; i++) {
@@ -346,37 +344,40 @@ int32_t FatPartition::freeClusterCount() {
         goto fail;
       }
       if (fg && c == 0) {
-        free++;
+        if (++free >= stopAfter) return free;
       }
     }
   } else if (fatType() == 16 || fatType() == 32) {
-    sector = m_fatStartSector;
-    while (todo) {
-      uint8_t* pc = fatCachePrepare(sector++, FsCache::CACHE_FOR_READ);
+    const uint16_t perSector = m_bytesPerSector / (fatType() == 16 ? 2 : 4);
+    const uint32_t sectors = 1 + m_lastCluster / perSector;
+    if (sectors > m_sectorsPerFat) return -1;
+    // Check the tail first. Allocations normally start at the front.
+    uint32_t offset = stopAfter && stopAfter < todo ? (todo - stopAfter) / perSector : 0;
+    for (uint32_t left = sectors; left; --left) {
+      uint8_t* pc = fatCachePrepare(m_fatStartSector + offset, FsCache::CACHE_FOR_READ);
       if (!pc) {
         DBG_FAIL_MACRO;
         goto fail;
       }
-      n = fatType() == 16 ? m_bytesPerSector / 2 : m_bytesPerSector / 4;
-      if (todo < n) {
-        n = todo;
-      }
+      const uint16_t first = offset == 0 ? 2 : 0;
+      const uint16_t n = offset == sectors - 1 ? 1 + m_lastCluster % perSector : perSector;
       if (fatType() == 16) {
         const uint16_t* p16 = reinterpret_cast<uint16_t*>(pc);
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint16_t i = first; i < n; i++) {
           if (p16[i] == 0) {
             free++;
           }
         }
       } else {
         const uint32_t* p32 = reinterpret_cast<uint32_t*>(pc);
-        for (uint16_t i = 0; i < n; i++) {
+        for (uint16_t i = first; i < n; i++) {
           if (p32[i] == 0) {
             free++;
           }
         }
       }
-      todo -= n;
+      if (free >= stopAfter) return free;
+      if (++offset == sectors) offset = 0;
     }
   } else {
     // invalid FAT type

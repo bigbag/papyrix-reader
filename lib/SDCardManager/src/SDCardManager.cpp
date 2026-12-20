@@ -321,9 +321,14 @@ bool SDCardManager::isMissing(const char* path) {
   return false;
 }
 
-uint64_t SDCardManager::freeBytes() {
+uint64_t SDCardManager::freeBytes(uint64_t stopAfterBytes) {
   if (!initialized) return 0;
-  return papyrix::sd::freeBytesFromClusters(sd.freeClusterCount(), sd.sectorsPerCluster());
+  const auto sectors = sd.sectorsPerCluster();
+  const uint64_t clusterBytes = papyrix::sd::freeBytesFromClusters(1, sectors);
+  if (!clusterBytes) return 0;
+  const uint64_t needed = stopAfterBytes ? 1 + (stopAfterBytes - 1) / clusterBytes : UINT32_MAX;
+  const uint32_t limit = needed < UINT32_MAX ? static_cast<uint32_t>(needed) : UINT32_MAX;
+  return papyrix::sd::freeBytesFromClusters(sd.freeClusterCount(limit), sectors);
 }
 
 bool SDCardManager::openByDirScan(const char* path, oflag_t oflag, FsFile& file) {

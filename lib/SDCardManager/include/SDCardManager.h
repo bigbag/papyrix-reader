@@ -37,9 +37,8 @@ class SDCardManager {
   bool exists(const char* path);
   // Return true only if a directory lookup confirms that the path is absent.
   bool isMissing(const char* path);
-  // Free space in bytes. Returns 0 when the card is not initialized or the
-  // query fails. Read-only: safe to call before any write.
-  uint64_t freeBytes();
+  // Stop at a lower bound if requested. Return zero on error.
+  uint64_t freeBytes(uint64_t stopAfterBytes = 0);
   bool remove(const char* path) { return sd.remove(path); }
   bool rmdir(const char* path) { return sd.rmdir(path); }
   bool rename(const char* path, const char* newPath) { return sd.rename(path, newPath); }

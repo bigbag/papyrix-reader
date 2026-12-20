@@ -74,6 +74,8 @@ int main() {
 
 HARNESS = r'''
 #include <SDStartupError.h>
+#include <SdFreeSpace.h>
+#include <core/StorageLimits.h>
 using papyrix::sd::StartupError;
 #include <FsLib/FsVolume.h>
 #include <FsLib/FsFile.h>
@@ -105,6 +107,7 @@ class Disk : public FsBlockDeviceInterface {
   bool formatted = true;
   bool generated = false;
   size_t writes = 0;
+  size_t reads = 0;
   Sector_t blockedSector = ~Sector_t{0};
   unsigned allowedReads = 0;
   Sector_t lastRead = 0;
@@ -131,6 +134,7 @@ class Disk : public FsBlockDeviceInterface {
   bool syncDevice() override { return true; }
   Sector_t sectorCount() override { return generated ? 0x800000 : 16385; }
   bool readSector(Sector_t sector, uint8_t* dst) override {
+    ++reads;
     lastRead = sector;
     if (sector == blockedSector) {
       if (!allowedReads) { failure = StartupError::Communication; return false; }
@@ -189,6 +193,7 @@ class SDCardManager {
   bool begin();
   void end();
   bool isMissing(const char* path);
+  uint64_t freeBytes(uint64_t stopAfterBytes = 0);
   FsFile open(const char* path) { return sd.open(path); }
   using RemoveDirProgress = std::function<void(int)>;
   bool removeDir(const char* path, RemoveDirProgress progress = nullptr);
@@ -207,9 +212,51 @@ struct Core {
   } storage;
 };
 @SETTINGS_READER@
+
+void checkSpaceBoundary(SDCardManager& manager, bool exfat) {
+  constexpr uint64_t minimum = papyrix::kMinOpenBookFreeBytes;
+  const auto base = exfat ? manager.sd.dataStartSector() : manager.sd.fatStartSector();
+  const auto count = manager.sd.clusterCount();
+  const auto clusterBytes = uint64_t{512} * manager.sd.sectorsPerCluster();
+  const auto needed = minimum / clusterBytes;
+  manager.end();
+  assert(!manager.freeBytes(minimum));
+  const unsigned perSector = exfat ? 4096 : 128;
+  for (unsigned i = 0; i < (count + (exfat ? 0 : 2) + perSector - 1) / perSector; ++i)
+    sdmmc.image[base + i].fill(0xff);
+  const auto release = [&](uint32_t index) {
+    if (exfat) {
+      sdmmc.image[base + index / 4096][index % 4096 / 8] &= ~(1u << (index % 8));
+    } else {
+      const auto entry = index + 2;
+      setLe32(sdmmc.image[base + entry / 128].data() + 4 * (entry % 128), 0);
+    }
+  };
+  // Leave one cluster less than required. Split the space across both ends.
+  release(64);
+  for (unsigned i = 0; i < needed - 2; ++i) release(count - 1 - i);
+  assert(manager.begin());
+  assert(manager.freeBytes(minimum) == minimum - clusterBytes);
+  manager.end();
+  release(65);
+  assert(manager.begin());
+  assert(manager.freeBytes(minimum) == minimum);
+  assert(manager.freeBytes() == minimum);
+  manager.end();
+  sdmmc.blockedSector = base + 1;
+  assert(manager.begin());
+  assert(manager.freeBytes(minimum + 1) == 0);
+  sdmmc.blockedSector = ~Sector_t{0};
+  assert(manager.freeBytes(minimum + 1) == minimum);
+  manager.end();
+}
+
 int main() {
   SDCardManager manager;
   assert(manager.begin());
+  assert(manager.sd.fatType() == 16);
+  assert(manager.freeBytes(512) >= 512);
+  assert(manager.freeBytes(papyrix::kMinOpenBookFreeBytes) == uint64_t{8143} * 1024);
   manager.end();
   sdmmc.partitioned = true;
   assert(manager.begin());
@@ -236,6 +283,14 @@ int main() {
     else assert(FatFormatter{}.format(&sdmmc, scratch.data()));
     assert(manager.begin());
     assert(manager.sd.fatType() == (exfat ? 64 : 32));
+    const auto readsBefore = sdmmc.reads;
+    sdmmc.blockedSector = (exfat ? manager.sd.dataStartSector() : manager.sd.fatStartSector()) + 1;
+    const auto writesBefore = sdmmc.writes;
+    assert(papyrix::openBookAllowed(manager.freeBytes(papyrix::kMinOpenBookFreeBytes)));
+    assert(sdmmc.writes == writesBefore);
+    assert(sdmmc.reads - readsBefore <= 12);
+    sdmmc.blockedSector = ~Sector_t{0};
+    assert(manager.freeBytes() > papyrix::kMinOpenBookFreeBytes);
     Core core{{manager.sd}};
     const char* settingsPath = "/.papyrix/apps/image-viewer.0";
     uint8_t settings[13] = {};
@@ -331,7 +386,7 @@ int main() {
     assert(file.read(readback.data(), readback.size()) == int(readback.size()));
     assert(readback == written && file.read() == -1);
     assert(file.close());
-    manager.end();
+    checkSpaceBoundary(manager, exfat);
   }
 }
 '''
@@ -348,7 +403,7 @@ def main():
     source = (ROOT / "lib/SDCardManager/src/SDCardManager.cpp").read_text()
     start = source.index("bool SDCardManager::begin()")
     mount = source[start:source.index("bool SDCardManager::ready()", start)]
-    missing = source[source.index("static bool lookupExactName("):source.index("uint64_t SDCardManager::freeBytes(")]
+    missing = source[source.index("static bool lookupExactName("):source.index("bool SDCardManager::openByDirScan(")]
     cleanup = source[source.index("bool SDCardManager::removeMatchingFiles("):]
     image = (ROOT / "src/apps/ImageViewerApp.cpp").read_text()
     settings_reader = image[image.index("enum class SettingsRead"):image.index("static uint32_t settingsChecksum")]
@@ -375,6 +430,7 @@ def main():
             "-DUSE_BLOCK_DEVICE_INTERFACE=1", "-DSPI_DRIVER_SELECT=3", "-DUSE_UTF8_LONG_NAMES=1",
             "-DDESTRUCTOR_CLOSES_FILE=1", "-O1", f"-I{ROOT / 'test/mocks'}",
             f"-I{ROOT / 'lib/SDCardManager/include'}",
+            f"-I{ROOT / 'src'}",
             "-include", str(path / "host.h"), f"-I{sdfat}", str(path / "mount.cpp"),
         ]
         command += [str(sdfat / folder / (name + ".cpp"))

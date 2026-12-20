@@ -236,33 +236,29 @@ fail:
   return false;
 }
 //------------------------------------------------------------------------------
-Cluster_t ExFatPartition::freeClusterCount() {
-  Cluster_t nc = 0;
+Cluster_t ExFatPartition::freeClusterCount(Cluster_t stopAfter) {
+  Cluster_t remaining = m_clusterCount;
   Sector_t sector = m_clusterHeapStartSector;
-  Cluster_t usedCount = 0;
-  const uint8_t* cache;
-
-  while (true) {
-    cache = dataCachePrepare(sector++, FsCache::CACHE_FOR_READ);
+  Cluster_t free = 0;
+  while (remaining) {
+    const uint8_t* cache = bitmapCachePrepare(sector++, FsCache::CACHE_FOR_READ);
     if (!cache) {
       return -1;
     }
-    for (size_t i = 0; i < m_bytesPerSector; i++) {
-      if (cache[i] == 0XFF) {
-        usedCount += 8;
-      } else if (cache[i]) {
-        for (uint8_t mask = 1; mask; mask <<= 1) {
-          if ((mask & cache[i])) {
-            usedCount++;
-          }
+    for (size_t i = 0; i < m_bytesPerSector && remaining; i++) {
+      const uint8_t bits = remaining < 8 ? remaining : 8;
+      if (cache[i] == 0) {
+        free += bits;
+      } else if (cache[i] != 0XFF) {
+        for (uint8_t bit = 0; bit < bits; bit++) {
+          if (!(cache[i] & (1U << bit))) free++;
         }
       }
-      nc += 8;
-      if (nc >= m_clusterCount) {
-        return m_clusterCount - usedCount;
-      }
+      remaining -= bits;
+      if (free >= stopAfter) return free;
     }
   }
+  return free;
 }
 //------------------------------------------------------------------------------
 bool ExFatPartition::init(FsBlockDevice* dev, uint8_t part,
