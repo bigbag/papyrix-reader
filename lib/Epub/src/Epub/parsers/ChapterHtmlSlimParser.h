@@ -7,6 +7,7 @@
 #include <blocks/TextBlock.h>
 #include <expat.h>
 
+#include <bitset>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -69,11 +70,12 @@ class ChapterHtmlSlimParser {
   bool stopRequested_ = false;
   bool pendingEmergencySplit_ = false;
   bool pendingNewTextBlock_ = false;
+  bool pendingBlockRtl_ = false;
   TextBlock::BLOCK_STYLE pendingBlockStyle_ = TextBlock::LEFT_ALIGN;
   BlockStyle pendingBlockStyleFull_;
   int16_t pendingSpacing_ = 0;
   bool pendingRtl_ = false;
-  int rtlUntilDepth_ = INT_MAX;
+  std::bitset<MAX_XML_DEPTH> parentRtl_;
   int16_t currentLeftInset_ = 0;
   BlockStyle currentBlockStyle_;
   // Skip spacingLevel after mid-block flushes (<br>, pre newlines)

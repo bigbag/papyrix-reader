@@ -185,6 +185,7 @@ void ChapterHtmlSlimParser::startNewTextBlock(const TextBlock::BLOCK_STYLE style
     if (stopRequested_) {
       pendingNewTextBlock_ = true;
       pendingBlockStyle_ = style;
+      pendingBlockRtl_ = pendingRtl_;
       pendingBlockStyleFull_ = BlockStyle{};
       return;
     }
@@ -205,6 +206,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   // (images, skipped subtrees) then read fresh values, not stale ones.
   self->boldAtDepth_[self->depth + 1] = self->boldAtDepth_[self->depth];
   self->italicAtDepth_[self->depth + 1] = self->italicAtDepth_[self->depth];
+  self->parentRtl_[self->depth] = self->pendingRtl_;
 
   // Middle of skip
   if (self->skipUntilDepth < self->depth) {
@@ -465,7 +467,6 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   // Track direction for next text block creation
   if (cssStyle.hasDirection()) {
     self->pendingRtl_ = (cssStyle.direction == TextDirection::Rtl);
-    self->rtlUntilDepth_ = min(self->rtlUntilDepth_, self->depth);
   }
 
   // Capture whether the current text block is empty BEFORE startNewTextBlock may flush it.
@@ -722,10 +723,7 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
     self->preformattedUntilDepth = INT_MAX;
     self->preWsPending = 0;
   }
-  if (self->rtlUntilDepth_ == self->depth) {
-    self->rtlUntilDepth_ = INT_MAX;
-    self->pendingRtl_ = false;
-  }
+  self->pendingRtl_ = self->parentRtl_[self->depth];
   if (headerOrBlockTag && strcmp(name, "br") != 0) {
     if (self->blockStyleStack_.size() > 1) {
       self->currentBlockStyle_ = self->currentBlockStyle_.addBottom(self->blockStyleStack_.back());
@@ -814,6 +812,7 @@ bool ChapterHtmlSlimParser::initParser() {
   blockStyleStack_.clear();
   blockStyleStack_.reserve(8);
   memset(boldAtDepth_, 0, sizeof(boldAtDepth_));
+  pendingRtl_ = false;
   memset(italicAtDepth_, 0, sizeof(italicAtDepth_));
   BlockStyle rootBlockStyle;
   rootBlockStyle.alignment = static_cast<TextBlock::BLOCK_STYLE>(config.paragraphAlignment);
@@ -1093,7 +1092,7 @@ bool ChapterHtmlSlimParser::resumeParsing() {
     pendingNewTextBlock_ = false;
     currentBlockStyle_ = pendingBlockStyleFull_;
     currentTextBlock.reset(
-        new ParsedText(pendingBlockStyle_, config.indentLevel, config.hyphenation, true, pendingRtl_));
+        new ParsedText(pendingBlockStyle_, config.indentLevel, config.hyphenation, true, pendingBlockRtl_));
     if (pendingListMarker_[0] != '\0') {
       addWord(pendingListMarker_, EpdFontFamily::REGULAR);
       pendingListMarker_[0] = '\0';

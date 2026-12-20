@@ -176,6 +176,29 @@ int main() {
   const RenderConfig config(1, 1.0f, 0, 1, 0, false, true, 300, 120);
   cacheImage("tall.png", 90);
   cacheImage("small.png", 40);
+  for (unsigned batch : {0u, 1u}) {
+    const std::string body = "<div dir='rtl'><p>one two</p><section style='direction:ltr'>" + filler(6) +
+                             "<p>three four</p></section><p>five six</p></div><p>seven eight</p>";
+    Pages pages;
+    runner.expectTrue(parse(renderer, config, body, batch, pages), "Read nested direction changes");
+    std::vector<bool> rtl;
+    for (const auto& page : pages) {
+      for (const auto& element : page->elements) {
+        const auto& words = static_cast<const PageLine&>(*element).getTextBlock().getWords();
+        if (words.size() == 2 && words.front().word.size() > 2) rtl.push_back(words.front().xPos > words.back().xPos);
+      }
+    }
+    runner.expectTrue(rtl == std::vector<bool>({true, false, true, false}),
+                      "Restore parent direction after a nested override and at the document level");
+  }
+  {
+    const RenderConfig oneLine(1, 1.0f, 0, 1, 0, false, true, 300, 14);
+    const std::string body = "<ol dir='rtl'><li>A</li><li>B</li><li dir='ltr'/></ol>";
+    Pages reference, batched;
+    runner.expectTrue(parse(renderer, oneLine, body, 0, reference) && reference.size() == 3 &&
+                          parse(renderer, oneLine, body, 1, batched) && snapshot(batched) == snapshot(reference),
+                      "An empty list item keeps its own marker direction across suspension");
+  }
   {
     CssParser css;
     SdMan.registerFile("/book/style.css", ".omit { display: none; }");
