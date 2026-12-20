@@ -19,7 +19,7 @@
 #include "Serialization.h"
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 9;
+constexpr uint8_t kMetaCacheVersion = 10;
 }
 
 struct SectionOffset {

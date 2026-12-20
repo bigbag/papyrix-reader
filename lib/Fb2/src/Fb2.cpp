@@ -20,6 +20,8 @@
 #include <blocks/ImageBlock.h>
 #include <esp_heap_caps.h>
 
+#include <algorithm>
+
 #include "Base64Decoder.h"
 
 #define TAG "FB2"
@@ -30,7 +32,7 @@
 #include <string_view>
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 9;
+constexpr uint8_t kMetaCacheVersion = 10;
 constexpr char kMetaCacheFile[] = "/meta.bin";
 constexpr char kImageIndex[] = "/images.idx";
 constexpr size_t kImageBuckets = 64;
@@ -80,29 +82,13 @@ struct Fb2::Scan {
   int depth = 0;
   int binaryDepth = 0;
   size_t bomSkip = 0;
-  uint32_t imageStart = 0;
-  static constexpr size_t kPendingImages = 16;
-  SectionOffset pending[kPendingImages];
-  size_t pendingCount = 0;
-  bool skippedImages = false;
-  bool rescanParents = false;
+  uint32_t introStart = 0;
   bool legacyDeclaration = false;
   bool useDeclaration = false;
   FsFile index;
   uint32_t buckets[kImageBuckets] = {};
   bool metadataOnly = false;
   bool indexed = false;
-
-  bool addLeadingImage(SectionOffset image) {
-    auto& images = book->leadingImages_;
-    // Images in the same XML entity share one source range.
-    if (!images.empty() && images.back().startOffset == image.startOffset) return true;
-    if (images.size() == images.capacity() && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) <
-                                                  std::max<size_t>(1, images.size() * 2) * sizeof(SectionOffset))
-      return false;
-    images.push_back(image);
-    return true;
-  }
 };
 
 bool Fb2::load() {
@@ -233,6 +219,15 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
   }
   if (!self) return;
 
+  if (self->inBody && !scan.introStart && strcmp(tag, "section") != 0) {
+    const auto start = XML_GetCurrentByteIndex(scan.parser);
+    if (start < 0 || static_cast<uint64_t>(start) + scan.bomSkip > UINT32_MAX) {
+      XML_StopParser(scan.parser, XML_FALSE);
+      return;
+    }
+    scan.introStart = static_cast<uint32_t>(start + scan.bomSkip);
+  }
+
   // Track <title-info> to only collect metadata from it (not <document-info>)
   if (strcmp(tag, "title-info") == 0) {
     self->inTitleInfo = true;
@@ -291,31 +286,22 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
       XML_StopParser(scan.parser, XML_FALSE);
       return;
     }
-    if (self->lastSectionDepth_) {
-      self->parentSections_.set(self->sectionCounter_ - 1);
-      if (scan.skippedImages) {
-        scan.rescanParents = true;
-      } else {
-        for (size_t i = 0; i < scan.pendingCount; ++i) {
-          if (!scan.addLeadingImage(scan.pending[i])) {
-            XML_StopParser(scan.parser, XML_FALSE);
-            return;
-          }
-        }
+    const auto offset = static_cast<uint32_t>(start + scan.bomSkip);
+    if (self->lastSectionDepth_) self->parentSections_.set(self->sectionCounter_ - 1);
+    // Only a child section needs a separate range for the preceding text and images.
+    if (scan.introStart && scan.introStart < offset) {
+      auto& ranges = self->introductions_;
+      if (ranges.size() == ranges.capacity() && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) <
+                                                    std::max<size_t>(1, ranges.size() * 2) * sizeof(SectionOffset)) {
+        XML_StopParser(scan.parser, XML_FALSE);
+        return;
       }
+      ranges.push_back({scan.introStart, offset});
     }
-    scan.skippedImages = false;
-    scan.pendingCount = 0;
+    scan.introStart = 0;
     self->lastSectionDepth_ = scan.depth;
     self->sectionCounter_++;
-    self->sectionOffsets_.push_back({static_cast<uint32_t>(start + scan.bomSkip), 0});
-  } else if (self->inBody && !scan.skippedImages && strcmp(tag, "image") == 0) {
-    const auto start = XML_GetCurrentByteIndex(scan.parser);
-    if (start < 0 || static_cast<uint64_t>(start) + scan.bomSkip > UINT32_MAX) {
-      XML_StopParser(scan.parser, XML_FALSE);
-      return;
-    }
-    scan.imageStart = static_cast<uint32_t>(start + scan.bomSkip);
+    self->sectionOffsets_.push_back({offset, 0});
   } else if (strcmp(tag, "title") == 0 && self->inBody && self->lastSectionDepth_ &&
              scan.depth == self->lastSectionDepth_ + 1 &&
              (self->tocItems_.empty() || self->tocItems_.back().sectionIndex != self->sectionCounter_ - 1)) {
@@ -339,33 +325,17 @@ void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
   } else {
     tag = name;
   }
-  const bool leaf = self->inBody && depth == self->lastSectionDepth_ && strcmp(tag, "section") == 0;
-  if (leaf || (scan.imageStart && strcmp(tag, "image") == 0)) {
+  if (self->inBody && strcmp(tag, "section") == 0) {
+    scan.introStart = 0;
+    if (depth != self->lastSectionDepth_) return;
     const auto end = XML_GetCurrentByteIndex(scan.parser);
     const int count = XML_GetCurrentByteCount(scan.parser);
     if (end < 0 || count < 0 || static_cast<uint64_t>(end) + count + scan.bomSkip > UINT32_MAX) {
       XML_StopParser(scan.parser, XML_FALSE);
       return;
     }
-    const auto after = static_cast<uint32_t>(static_cast<uint64_t>(end) + count + scan.bomSkip);
-    if (leaf) {
-      self->sectionOffsets_.back().endOffset = after;
-      self->lastSectionDepth_ = 0;
-      scan.pendingCount = 0;
-      scan.skippedImages = false;
-      return;
-    }
-    const SectionOffset image{scan.imageStart, after};
-    scan.imageStart = 0;
-    // Keep tentative images off the heap until a child confirms a parent section.
-    if (self->lastSectionDepth_ && !self->parentSections_[self->sectionCounter_ - 1]) {
-      if (scan.pendingCount == Scan::kPendingImages)
-        scan.skippedImages = true;
-      else
-        scan.pending[scan.pendingCount++] = image;
-    } else if (!scan.addLeadingImage(image)) {
-      XML_StopParser(scan.parser, XML_FALSE);
-    }
+    self->sectionOffsets_.back().endOffset = static_cast<uint32_t>(static_cast<uint64_t>(end) + count + scan.bomSkip);
+    self->lastSectionDepth_ = 0;
     return;
   }
 
@@ -469,12 +439,10 @@ bool Fb2::parseXmlStream(bool* indexed) {
   parentSections_.reset();
   uint8_t buffer[4096];
   bool useDeclaration = false;
-  bool haveParentMap = false;
   for (;;) {
-    // Discard partial cache data. Keep the parent map for a book with a long illustrated preface.
     sectionCounter_ = 0;
     sectionOffsets_.clear();
-    leadingImages_.clear();
+    introductions_.clear();
     lastSectionDepth_ = 0;
     tocItems_.clear();
     tocLut_.clear();
@@ -503,11 +471,6 @@ bool Fb2::parseXmlStream(bool* indexed) {
       if (useDeclaration || !scan.useDeclaration) return false;
       useDeclaration = true;
       parentSections_.reset();
-      continue;
-    }
-    if (scan.rescanParents) {
-      if (haveParentMap) return false;
-      haveParentMap = true;
       continue;
     }
     if (indexed) *indexed = scan.indexed;
@@ -611,6 +574,18 @@ void Fb2::filterNestedSections() {
     if (!parentSections_[i]) sectionOffsets_[leaf++] = sectionOffsets_[i];
   }
   sectionOffsets_.resize(leaf);
+}
+
+size_t Fb2::sectionBytes(size_t section, size_t* firstIntro) const {
+  const auto& leaf = sectionOffsets_[section];
+  const auto previousEnd = section ? sectionOffsets_[section - 1].endOffset : 0;
+  auto it = std::upper_bound(introductions_.begin(), introductions_.end(), previousEnd,
+                             [](uint32_t end, const SectionOffset& range) { return end < range.endOffset; });
+  if (firstIntro) *firstIntro = static_cast<size_t>(it - introductions_.begin());
+  size_t bytes = leaf.endOffset - leaf.startOffset;
+  for (; it != introductions_.end() && it->endOffset <= leaf.startOffset; ++it)
+    bytes += it->endOffset - it->startOffset;
+  return bytes;
 }
 
 int Fb2::getSectionForTocEntry(int tocIndex) const {
@@ -950,7 +925,7 @@ uint32_t Fb2::rangeChecksum() const {
   uint32_t hash = updateFnv1aValue(kFnvBasis, prologBytes_);
   hash = updateFnv1aValue(hash, static_cast<uint32_t>(sectionOffsets_.size()));
   for (const auto& range : sectionOffsets_) hash = updateFnv1aValue(hash, range);
-  for (const auto& range : leadingImages_) hash = updateFnv1aValue(hash, range);
+  for (const auto& range : introductions_) hash = updateFnv1aValue(hash, range);
   return hash;
 }
 
@@ -1053,7 +1028,7 @@ bool Fb2::loadMetaCache(bool metadataOnly, bool& sameSource) {
   if (!serialization::readPodChecked(file, sectionOffsetCount) || sectionOffsetCount > sectionCount ||
       !readRanges(sectionOffsets_, sectionOffsetCount) || !serialization::readPodChecked(file, prologBytes_) ||
       prologBytes_ > fileSize || !serialization::readPodChecked(file, forceUtf8) || forceUtf8 > 1 ||
-      !serialization::readPodChecked(file, leadingCount) || !readRanges(leadingImages_, leadingCount) ||
+      !serialization::readPodChecked(file, leadingCount) || !readRanges(introductions_, leadingCount) ||
       !serialization::readPodChecked(file, checksum) || checksum != rangeChecksum()) {
     file.close();
     return false;
@@ -1100,8 +1075,8 @@ bool Fb2::saveMetaCache() {
   for (const auto& off : sectionOffsets_) ok = ok && serialization::writePodChecked(file, off);
   ok = ok && serialization::writePodChecked(file, prologBytes_) &&
        serialization::writePodChecked(file, static_cast<uint8_t>(explicitEncoding_ != nullptr)) &&
-       serialization::writePodChecked(file, static_cast<uint32_t>(leadingImages_.size()));
-  for (const auto& off : leadingImages_) ok = ok && serialization::writePodChecked(file, off);
+       serialization::writePodChecked(file, static_cast<uint32_t>(introductions_.size()));
+  for (const auto& off : introductions_) ok = ok && serialization::writePodChecked(file, off);
   ok = ok && serialization::writePodChecked(file, rangeChecksum()) && file.sync();
   if (!file.close() || !ok) return false;
   tocItemCount_ = tocItemCount;

@@ -348,6 +348,28 @@ int main() {
                       "remove legacy copies even without an image index");
   }
   {
+    auto xml = bookXml("<title><p>Part</p></title><epigraph><p>Quote</p></epigraph>"
+                       "<annotation><p>Intro<image href='#art'/>More</p></annotation>"
+                       "<section><title><p>First</p></title><p>A</p></section>"
+                       "<section><title><p>Second</p></title><section><p>B</p></section></section>");
+    xml.insert(xml.find("<body>") + 6, "<title><p>Book</p></title><epigraph><p>Start</p></epigraph>");
+    SdMan.registerFile(path, xml);
+    for (unsigned batch : {0u, 1u}) {
+      Fb2 nested(path, "/cache");
+      runner.expectTrue(nested.load() && nested.getSectionCount() == 2 && nested.getSectionForTocEntry(2) == 1,
+                        "Keep nested chapter numbers across a cache reopen");
+      for (int i = 0; i < 2; ++i) {
+        Fb2Parser parser(nested, i, renderer, config);
+        std::string text;
+        for (int page = 0; page < 24 && parser.hasMoreContent(); ++page) {
+          if (!parser.parsePages([&](auto p) { text += contents(*p); }, batch)) break;
+        }
+        runner.expectTrue(!parser.hasMoreContent() && text == (i ? "SecondB" : "BookStartPartQuoteIntro#MoreFirstA"),
+                          "Read each parent introduction before its first child only");
+      }
+    }
+  }
+  {
     auto xml = bookXml("<image href='#art'/><section><p>One</p><image href='#art'/></section>"
                        "<image href='#art'/><section><image href='#art'/><section><p>Two</p></section></section>");
     xml.insert(xml.find("</body>"), std::string(128 * 1024, ' '));
@@ -358,7 +380,6 @@ int main() {
     runner.expectTrue(singlePass.load() && singlePass.getSectionCount() == 2 && gMockBufferReadCalls - reads < 64,
                       "index a large book without rereading the encoding sample");
     SdMan.setReadLimit(SIZE_MAX);
-    runner.expectTrue(singlePass.getLeadingImages().size() == 3, "only parent images need separate ranges");
     std::string text;
     for (int i = 0; i < 2; ++i) {
       Fb2Parser parser(singlePass, i, renderer, config);
@@ -372,20 +393,27 @@ int main() {
     SdMan.registerFile(path, bookXml(pictures));
     Fb2 album(path, "/cache");
     testSetLargestFreeBlock(32 * 1024);
-    runner.expectTrue(album.load() && album.getLeadingImages().empty() && album.getLeadingImages().capacity() == 0,
+    runner.expectTrue(album.load() && album.getIntroductions().capacity() == 0,
                       "a leaf with thousands of inline images does not retain a second image list");
     testResetLargestFreeBlock();
     SdMan.registerFile(path, bookXml("<image href='#art'/><section>" + pictures + "</section>"));
     Fb2 withFrontispiece(path, "/cache");
-    runner.expectTrue(withFrontispiece.load() && withFrontispiece.getLeadingImages().size() == 1 &&
-                          withFrontispiece.getLeadingImages().capacity() < 16,
+    runner.expectTrue(withFrontispiece.load() && withFrontispiece.getIntroductions().size() == 1 &&
+                          withFrontispiece.getIntroductions().capacity() < 16,
                       "inline images do not grow the permanent frontispiece list");
     pictures.clear();
     for (int i = 0; i < 100; ++i) pictures += "<image href='#art'/>";
-    SdMan.registerFile(path, bookXml(pictures + "<section><p>End</p></section>"));
+    const auto xml = bookXml(pictures + "<section><p>End</p></section>");
+    SdMan.registerFile(path, xml);
     Fb2 parent(path, "/cache"), reopened(path, "/cache");
-    runner.expectTrue(parent.load() && parent.getLeadingImages().size() == 100 && reopened.load() &&
-                          reopened.getLeadingImages().size() == 100, "keep all images before a late child section");
+    int opens = 0;
+    SdMan.setReadObserver([&](const char* name) { if (std::string(name) == path) ++opens; });
+    runner.expectTrue(parent.load() && opens == 2 && parent.getIntroductions().size() == 1,
+                      "Index a long preface in one pass");
+    opens = 0;
+    runner.expectTrue(reopened.load() && opens == 1 && reopened.sectionBytes(0) == pictures.size() +
+                          strlen("<section><p>End</p></section>"), "Include the cached introduction in page estimates");
+    SdMan.setReadObserver({});
     Fb2Parser parser(reopened, 0, renderer, config);
     std::string text;
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == std::string(100, '#') + "End",

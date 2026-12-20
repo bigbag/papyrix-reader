@@ -51,7 +51,7 @@ class Fb2 {
   uint32_t sourceFingerprint_ = 0;
   bool loaded;
   std::vector<SectionOffset> sectionOffsets_;
-  std::vector<SectionOffset> leadingImages_;
+  std::vector<SectionOffset> introductions_;
 
   // XML parsing state
   size_t bomSkip_ = 0;
@@ -184,6 +184,7 @@ class Fb2 {
   uint16_t getSectionCount() const { return static_cast<uint16_t>(sectionOffsets_.size()); }
   int getSectionForTocEntry(int tocIndex) const;
   const std::vector<SectionOffset>& getSectionOffsets() const { return sectionOffsets_; }
-  const std::vector<SectionOffset>& getLeadingImages() const { return leadingImages_; }
+  const std::vector<SectionOffset>& getIntroductions() const { return introductions_; }
+  size_t sectionBytes(size_t section, size_t* firstIntro = nullptr) const;
   uint32_t prologBytes() const { return prologBytes_; }
 };

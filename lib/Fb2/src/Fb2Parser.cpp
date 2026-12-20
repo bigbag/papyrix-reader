@@ -202,7 +202,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
   const auto& sections = book_.getSectionOffsets();
   if (section_ < 0 || static_cast<size_t>(section_) >= sections.size()) return false;
   const auto& section = sections[section_];
-  const auto& images = book_.getLeadingImages();
+  const auto& intros = book_.getIntroductions();
   constexpr char start[] = "<FictionBook><body>";
   constexpr char end[] = "</body></FictionBook>";
   if (xmlParser_ && resumeFile_) {
@@ -239,14 +239,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
       return false;
     }
 
-    fileSize_ = section.endOffset - section.startOffset + book_.prologBytes() + sizeof(start) + sizeof(end) - 2;
-    nextImage_ = 0;
-    if (section_ > 0) {
-      while (nextImage_ < images.size() && images[nextImage_].endOffset <= sections[section_ - 1].endOffset)
-        ++nextImage_;
-    }
-    for (size_t i = nextImage_; i < images.size() && images[i].endOffset <= section.startOffset; ++i)
-      fileSize_ += images[i].endOffset - images[i].startOffset;
+    fileSize_ = book_.sectionBytes(section_, &nextIntro_) + book_.prologBytes() + sizeof(start) + sizeof(end) - 2;
     readingSection_ = false;
     remaining_ = 0;
     xmlParser_ = XML_ParserCreate(book_.xmlEncoding());
@@ -295,8 +288,8 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
     }
 
     if (!remaining_) {
-      readingSection_ = nextImage_ >= images.size() || images[nextImage_].endOffset > section.startOffset;
-      const auto& range = readingSection_ ? section : images[nextImage_++];
+      readingSection_ = nextIntro_ >= intros.size() || intros[nextIntro_].endOffset > section.startOffset;
+      const auto& range = readingSection_ ? section : intros[nextIntro_++];
       if (range.endOffset > resumeFile_.size() || range.startOffset >= range.endOffset ||
           !resumeFile_.seek(range.startOffset))
         return failParse();

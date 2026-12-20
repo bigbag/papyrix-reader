@@ -413,27 +413,7 @@ void ReaderState::initializeGlobalPageMetrics(Core& core, int firstEmpty, int em
     core.content.asEpub()->getEpub()->getSpineItemSizes(itemSizes);
   } else {
     const auto* fb2 = core.content.asFb2()->getFb2();
-    const auto& offsets = fb2->getSectionOffsets();
-    for (int i = 0; i < spineCount; ++i) {
-      const auto& off = offsets[static_cast<size_t>(i)];
-      if (off.endOffset > off.startOffset) {
-        itemSizes[static_cast<size_t>(i)] = off.endOffset - off.startOffset;
-      }
-    }
-    // Last section may have endOffset=0; estimate from median of preceding sections
-    if (spineCount > 1 && itemSizes[static_cast<size_t>(spineCount - 1)] == 0) {
-      std::vector<size_t> nonZeroSizes;
-      nonZeroSizes.reserve(static_cast<size_t>(spineCount));
-      for (int i = 0; i < spineCount - 1; ++i) {
-        if (itemSizes[static_cast<size_t>(i)] > 0) {
-          nonZeroSizes.push_back(itemSizes[static_cast<size_t>(i)]);
-        }
-      }
-      if (!nonZeroSizes.empty()) {
-        std::sort(nonZeroSizes.begin(), nonZeroSizes.end());
-        itemSizes[static_cast<size_t>(spineCount - 1)] = nonZeroSizes[nonZeroSizes.size() / 2];
-      }
-    }
+    for (size_t i = 0; i < itemSizes.size(); ++i) itemSizes[i] = fb2->sectionBytes(i);
   }
 
   for (int i = 0; i < spineCount; ++i) {
@@ -2701,9 +2681,7 @@ void ReaderState::processIndexingChunk(Core& core) {
   if (type == ContentType::Fb2) {
     const auto* fb2Provider = core.content.asFb2();
     if (fb2Provider && fb2Provider->getFb2()) {
-      const auto& offsets = fb2Provider->getFb2()->getSectionOffsets();
-      const auto& section = offsets[indexingSpine_];
-      indexingItemBytes = section.endOffset - section.startOffset;
+      indexingItemBytes = fb2Provider->getFb2()->sectionBytes(indexingSpine_);
       if (!config.showImages && page_metrics::estimatePagesForBytes(indexingItemBytes) < 30) maxPages = 0;
     }
   }

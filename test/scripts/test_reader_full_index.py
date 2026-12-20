@@ -117,8 +117,7 @@ struct Book {
   std::string getLanguage() const { return "en"; }
   int getSpineItemsCount() const { return 3; }
   void getSpineItemSizes(std::vector<size_t>& sizes) const { sizes.assign(3, 100); }
-  struct SectionOffset { size_t startOffset = 0; size_t endOffset = 0; };
-  std::vector<SectionOffset> getSectionOffsets() const { return {{0, 100}, {100, 200}, {200, 300}}; }
+  size_t sectionBytes(size_t) const { return 100; }
 };
 struct Provider {
   std::shared_ptr<Book> book = std::make_shared<Book>();

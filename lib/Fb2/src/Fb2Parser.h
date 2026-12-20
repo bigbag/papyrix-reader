@@ -100,7 +100,7 @@ class Fb2Parser : public ContentParser {
   // File reading — kept open between resume calls
   FsFile resumeFile_;
   size_t fileSize_ = 0;
-  size_t nextImage_ = 0;
+  size_t nextIntro_ = 0;
   uint32_t remaining_ = 0;
   bool readingSection_ = false;
   // PageCache uses the XML byte offset to estimate the number of pages.
