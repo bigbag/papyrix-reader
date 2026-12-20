@@ -127,9 +127,11 @@ class ReaderState : public State {
 
   // Rendering
   void renderCurrentPage(Core& core);
-  void renderCachedPage(Core& core);
+  void renderCachedPage(Core& core, bool fromCover);
   void renderXtcPage(Core& core);
   bool renderCoverPage(Core& core);
+  bool canShowCover(Core& core) const;
+  bool tryRenderCover(Core& core);
   void onPageRendered(Core& core);
 
   // Helpers
@@ -184,9 +186,6 @@ class ReaderState : public State {
   };
   Viewport getReaderViewport(bool showStatusBar) const;
   RenderConfig makeRenderConfig(Core& core, const Theme& theme, const Viewport& viewport) const;
-
-  // Get first content spine index (skips cover document when appropriate)
-  static int calcFirstContentSpine(bool hasCover, int textStartIndex, size_t spineCount);
 
   // Anchor-to-page persistence for intra-spine TOC navigation
   static void saveAnchorMap(const ContentParser& parser, const PageCache& cache,

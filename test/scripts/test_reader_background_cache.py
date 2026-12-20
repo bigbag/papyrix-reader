@@ -156,7 +156,7 @@ class ReaderState {
   struct TocView { struct Chapter { int pageNum = 0; } chapters[1]; int chapterCount = 1; } tocView_;
   int lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
   int parserSpineIndex_ = 0, textStartIndex_ = 0;
-  bool hasCover_ = false, coverDone_ = true, thumbnailDone_ = true;
+  bool coverDone_ = true, thumbnailDone_ = true;
   char contentPath_[1] = {};
   Core* coreForCacheTask_ = nullptr;
   Renderer renderer_;
@@ -166,7 +166,6 @@ class ReaderState {
   bool stopBackgroundCaching() { return true; }
   int getReaderViewport(bool) { return 0; }
   RenderConfig makeRenderConfig(Core&, const Theme&, int) { return {}; }
-  static int calcFirstContentSpine(bool, int, size_t);
   static bool anchorMapCurrent(const PageCache&, const AbortCallback& = nullptr);
   static int loadAnchorPage(const std::string&, const std::string&, const RenderConfig&);
   static std::vector<std::pair<std::string, uint32_t>> loadAnchorMap(const std::string&, const RenderConfig&);
@@ -618,6 +617,7 @@ int main() {
   };
   for (const auto& test : {
            SnapshotCase{1, 0, -1, 0, -1, 0, false},
+           SnapshotCase{2, 0, -1, 0, -1, 0, false},
            SnapshotCase{2, 0, -1, 0, -1, 1, false},
            SnapshotCase{2, 0, -1, 0, 2, 1, false},
            SnapshotCase{2, 0, -1, 1, 2, 1, true},
@@ -629,7 +629,7 @@ int main() {
     core.content.provider.epub.count = test.spineCount;
     const std::string target = epubSectionCachePath("/cache", test.target);
     ReaderState state;
-    state.hasCover_ = true;
+    state.textStartIndex_ = test.sectionPage == -1 ? test.target : 0;
     state.hasRenderedPage_ = true;
     state.currentSpineIndex_ = test.currentSpine;
     state.currentSectionPage_ = test.sectionPage;
@@ -779,7 +779,7 @@ def main():
     functions = "\n".join(block(reader, signature) for signature in (
         "static bool anchorMapValid(", "bool ReaderState::anchorMapCurrent(", "void ReaderState::saveAnchorMap(", "int ReaderState::loadAnchorPage(",
         "std::vector<std::pair<std::string, uint32_t>> ReaderState::loadAnchorMap(",
-        "int ReaderState::calcFirstContentSpine(", "void ReaderState::createOrExtendCacheImpl(",
+        "void ReaderState::createOrExtendCacheImpl(",
         "bool ReaderState::ensurePageCached(", "void ReaderState::backgroundCacheImpl(",
         "void ReaderState::jumpToTocEntry(",
         "void ReaderState::startBackgroundCaching("))

@@ -573,13 +573,6 @@ ReaderState::GlobalPageMetrics ReaderState::resolveGlobalPageMetrics(Core& core)
   return metrics;
 }
 
-int ReaderState::calcFirstContentSpine(bool hasCover, int textStartIndex, size_t spineCount) {
-  if (hasCover && textStartIndex == 0 && spineCount > 1) {
-    return 1;
-  }
-  return textStartIndex;
-}
-
 // Cache creation/extension implementation
 // Called from main thread when background task is NOT running (ownership model)
 // No mutex needed - main thread owns pageCache_/parser_ when task is stopped
@@ -1271,19 +1264,7 @@ void ReaderState::navigateNext(Core& core) {
     const int oldSpine = currentSpineIndex_;
     const int oldSection = currentSectionPage_;
     const uint32_t oldPage = currentPage_;
-    auto* provider = core.content.asEpub();
-    size_t spineCount = 1;
-    if (provider && provider->getEpub()) {
-      spineCount = provider->getEpub()->getSpineItemsCount();
-    }
-    int firstContentSpine = calcFirstContentSpine(hasCover_, textStartIndex_, spineCount);
-
-    if (firstContentSpine != currentSpineIndex_) {
-      currentSpineIndex_ = firstContentSpine;
-      parser_.reset();
-      parserSpineIndex_ = -1;
-      pageCache_.reset();
-    }
+    currentSpineIndex_ = textStartIndex_;
     currentSectionPage_ = 0;
     needsRender_ = true;
     recordReadingActivityIfMoved(oldSpine, oldSection, oldPage);
@@ -1318,22 +1299,9 @@ void ReaderState::navigatePrev(Core& core) {
     return;
   }
 
-  // Spine/section logic for EPUB, TXT, Markdown
-  auto* provider = core.content.asEpub();
-  size_t spineCount = 1;
-  if (provider && provider->getEpub()) {
-    spineCount = provider->getEpub()->getSpineItemsCount();
-  }
-  int firstContentSpine = calcFirstContentSpine(hasCover_, textStartIndex_, spineCount);
-
   // At first page of text content
-  if (currentSpineIndex_ == firstContentSpine && currentSectionPage_ == 0) {
-    bool canShowCover = hasCover_;
-    if (type == ContentType::Fb2 && core.settings.showImages && !canShowCover) {
-      // On resume, let the renderer finish a cover that the background task did not complete.
-      canShowCover = !coverDone_ || SdMan.exists(core.content.getCoverPath().c_str());
-    }
-    if (canShowCover && core.settings.showImages) {
+  if (currentSpineIndex_ == textStartIndex_ && currentSectionPage_ == 0) {
+    if (canShowCover(core)) {
       const int oldSpine = currentSpineIndex_;
       const int oldSection = currentSectionPage_;
       const uint32_t oldPage = currentPage_;
@@ -1416,6 +1384,10 @@ void ReaderState::navigateNextChapter(Core& core) {
   }
 
   if (type != ContentType::Epub && type != ContentType::Fb2) return;
+  if (ReaderNavigation::isCoverPosition(currentSpineIndex_, currentSectionPage_)) {
+    navigateNext(core);
+    return;
+  }
 
   size_t spineCount = 1;
   if (type == ContentType::Epub) {
@@ -1495,18 +1467,7 @@ void ReaderState::navigatePrevChapter(Core& core) {
     currentSectionPage_ = 0;
   } else {
     // Go to previous chapter
-    int firstContentSpine = 0;
-    if (type == ContentType::Epub) {
-      size_t spineCount = 1;
-      auto* provider = core.content.asEpub();
-      if (provider && provider->getEpub()) {
-        spineCount = provider->getEpub()->getSpineItemsCount();
-      }
-      firstContentSpine = calcFirstContentSpine(hasCover_, textStartIndex_, spineCount);
-    } else {  // Fb2
-      firstContentSpine = 0;
-    }
-    if (currentSpineIndex_ <= firstContentSpine) {
+    if (currentSpineIndex_ <= textStartIndex_) {
       startBackgroundCaching(core);
       return;
     }
@@ -1519,6 +1480,25 @@ void ReaderState::navigatePrevChapter(Core& core) {
 
   needsRender_ = true;
   recordReadingActivityIfMoved(oldSpine, oldSection, oldPage);
+}
+
+bool ReaderState::canShowCover(Core& core) const {
+  if (!core.settings.showImages) return false;
+  if (hasCover_) return true;
+  const auto type = core.content.metadata().type;
+  return (type == ContentType::Fb2 || type == ContentType::Epub) &&
+         (!coverDone_ || SdMan.exists(core.content.getCoverPath().c_str()));
+}
+
+bool ReaderState::tryRenderCover(Core& core) {
+  if (!core.settings.showImages) return false;
+  hasCover_ = renderCoverPage(core);
+  if (!hasCover_) return false;
+  currentSpineIndex_ = 0;
+  currentSectionPage_ = -1;
+  readingSession_.updateProgress(0);
+  onPageRendered(core);
+  return true;
 }
 
 void ReaderState::renderCurrentPage(Core& core) {
@@ -1536,33 +1516,15 @@ void ReaderState::renderCurrentPage(Core& core) {
   renderer_.clearScreen(theme.backgroundColor);
 
   // Cover page: spineIndex=0, sectionPage=-1 (only when showImages enabled)
-  if (ReaderNavigation::isCoverPosition(currentSpineIndex_, currentSectionPage_)) {
-    if (core.settings.showImages) {
-      if (renderCoverPage(core)) {
-        hasCover_ = true;
-        readingSession_.updateProgress(0);
-        onPageRendered(core);
-        endCacheWait(core);
-        startBackgroundCaching(core);
-        return;
-      }
-      // No cover - skip spine 0 if textStartIndex is 0 (likely empty cover document)
-      hasCover_ = false;
-      currentSectionPage_ = 0;
-      if (textStartIndex_ == 0) {
-        // Only skip to spine 1 if it exists
-        auto* provider = core.content.asEpub();
-        if (provider && provider->getEpub()) {
-          const auto* epub = provider->getEpub();
-          if (epub->getSpineItemsCount() > 1) {
-            currentSpineIndex_ = 1;
-          }
-        }
-      }
-      // Fall through to render content
-    } else {
-      currentSectionPage_ = 0;
+  const bool fromCover = ReaderNavigation::isCoverPosition(currentSpineIndex_, currentSectionPage_);
+  if (fromCover) {
+    if (tryRenderCover(core)) {
+      endCacheWait(core);
+      startBackgroundCaching(core);
+      return;
     }
+    currentSpineIndex_ = textStartIndex_;
+    currentSectionPage_ = 0;
   }
 
   if (forceDoubleRefresh_) {
@@ -1578,7 +1540,7 @@ void ReaderState::renderCurrentPage(Core& core) {
     case ContentType::Markdown:
     case ContentType::Fb2:
     case ContentType::Html:
-      renderCachedPage(core);
+      renderCachedPage(core, fromCover);
       break;
     case ContentType::Xtc:
       renderXtcPage(core);
@@ -1607,7 +1569,7 @@ void ReaderState::renderCurrentPage(Core& core) {
   }
 }
 
-void ReaderState::renderCachedPage(Core& core) {
+void ReaderState::renderCachedPage(Core& core, bool fromCover) {
   Theme& theme = THEME_MANAGER.mutableCurrent();
   ContentType type = core.content.metadata().type;
   const auto vp = getReaderViewport(core.settings.statusBar != 0);
@@ -1679,6 +1641,7 @@ void ReaderState::renderCachedPage(Core& core) {
     }
   };
 
+  const bool previousPage = currentSectionPage_ == INT16_MAX;
   ensureSectionCacheLoaded();
 
   // Skip complete empty sections in-place (e.g. image-only FB2). Must not rely on
@@ -1686,7 +1649,7 @@ void ReaderState::renderCachedPage(Core& core) {
   if (type == ContentType::Epub || type == ContentType::Fb2) {
     // On first open lastRenderedSpineIndex_ equals currentSpineIndex_, so leading
     // empty sections are skipped forward. Previous-page navigation prefers back.
-    const bool preferBack = (lastRenderedSpineIndex_ > currentSpineIndex_);
+    const bool preferBack = !fromCover && lastRenderedSpineIndex_ > currentSpineIndex_;
     const int startSpine = currentSpineIndex_;
     bool reachedEnd = false;
     int guard = 0;
@@ -1702,10 +1665,12 @@ void ReaderState::renderCachedPage(Core& core) {
       parser_.reset();
       parserSpineIndex_ = -1;
 
-      if (!skip.needsRender) {
+      if (!skip.needsRender || (preferBack && currentSpineIndex_ == textStartIndex_)) {
         if (preferBack) {
-          // No non-empty section before this chain: stay on the page from which
-          // previous navigation started instead of bouncing between empty spines.
+          if (previousPage && canShowCover(core) && tryRenderCover(core)) {
+            updateGlobalPageMetrics(core, startSpine - guard + 1, guard);
+            return;
+          }
           currentSpineIndex_ = lastRenderedSpineIndex_;
           currentSectionPage_ = lastRenderedSectionPage_;
           ensureSectionCacheLoaded();
@@ -2181,14 +2146,7 @@ void ReaderState::startBackgroundCaching(Core& core) {
 
   // Snapshot state for the background task
   const int sectionPage = currentSectionPage_;
-  const int spineIndex = currentSpineIndex_;
-  const bool coverExists = hasCover_;
-  const int textStart = textStartIndex_;
-  const int targetSpine =
-      sectionPage != -1 ? spineIndex
-      : type == ContentType::Epub
-          ? calcFirstContentSpine(coverExists, textStart, core.content.asEpub()->getEpub()->getSpineItemsCount())
-          : 0;
+  const int targetSpine = sectionPage == -1 ? textStartIndex_ : currentSpineIndex_;
   const bool deferImageRetry = !initialImageRetryPending_ && hasRenderedPage_ && lastRenderedSectionPage_ >= 0 &&
                                lastRenderedSpineIndex_ == targetSpine;
   if (hasRenderedPage_ && lastRenderedSectionPage_ >= 0 && lastRenderedSpineIndex_ == targetSpine) {
@@ -3084,13 +3042,16 @@ void ReaderState::jumpToTocEntry(Core& core, int tocIndex) {
     if (!provider || !provider->getEpub()) return;
     auto epub = provider->getEpubShared();
 
-    if (static_cast<int>(chapter.pageNum) != currentSpineIndex_) {
+    const int cachedSpine = currentSectionPage_ == -1 ? textStartIndex_ : currentSpineIndex_;
+    if (static_cast<int>(chapter.pageNum) != cachedSpine) {
       // Different spine — full reset
       // Task already stopped by enterTocMode(); caller restarts after exitTocMode()
-      currentSpineIndex_ = chapter.pageNum;
       parser_.reset();
       parserSpineIndex_ = -1;
       pageCache_.reset();
+    }
+    if (currentSpineIndex_ != static_cast<int>(chapter.pageNum) || currentSectionPage_ == -1) {
+      currentSpineIndex_ = chapter.pageNum;
       currentSectionPage_ = 0;
     }
 
@@ -3582,12 +3543,14 @@ void ReaderState::jumpToBookmark(Core& core, int index) {
                                                   : core.content.asEpub()->getEpub()->getSpineItemsCount();
     if (bm.spineIndex < 0 || bm.spineIndex >= sections) return;
     if (bm.sectionPage < 0 && !ReaderNavigation::isCoverPosition(bm.spineIndex, bm.sectionPage)) return;
-    if (bm.spineIndex != currentSpineIndex_) {
-      currentSpineIndex_ = bm.spineIndex;
+    const int oldTarget = currentSectionPage_ == -1 ? textStartIndex_ : currentSpineIndex_;
+    const int newTarget = bm.sectionPage == -1 ? textStartIndex_ : bm.spineIndex;
+    if (newTarget != oldTarget) {
       parser_.reset();
       parserSpineIndex_ = -1;
       pageCache_.reset();
     }
+    currentSpineIndex_ = bm.spineIndex;
     currentSectionPage_ = bm.sectionPage;
   } else if (type == ContentType::Xtc) {
     currentPage_ = bm.flatPage;

@@ -3,25 +3,11 @@
 #include <cstdint>
 #include <vector>
 
-// ============================================================================
-// Extract chapter navigation logic from ReaderState for unit testing.
-// Tests calcFirstContentSpine() and the navigate-next/prev-chapter decisions.
-// ============================================================================
-
-// Inline calcFirstContentSpine (from ReaderState::calcFirstContentSpine)
-static int calcFirstContentSpine(bool hasCover, int textStartIndex, size_t spineCount) {
-  if (hasCover && textStartIndex == 0 && spineCount > 1) {
-    return 1;
-  }
-  return textStartIndex;
-}
-
 // Minimal state struct mirroring ReaderState fields used by chapter navigation
 struct ChapterNavState {
   int currentSpineIndex = 0;
   int currentSectionPage = 0;
   size_t spineCount = 10;
-  bool hasCover = false;
   int textStartIndex = 0;
   bool needsRender = false;
 
@@ -39,8 +25,7 @@ struct ChapterNavState {
       currentSectionPage = 0;
       needsRender = true;
     } else {
-      int firstContentSpine = calcFirstContentSpine(hasCover, textStartIndex, spineCount);
-      if (currentSpineIndex <= firstContentSpine) {
+      if (currentSpineIndex <= textStartIndex) {
         return;
       }
       currentSpineIndex--;
@@ -52,35 +37,6 @@ struct ChapterNavState {
 
 int main() {
   TestUtils::TestRunner runner("ChapterNavigation");
-
-  // ============================================
-  // calcFirstContentSpine tests
-  // ============================================
-
-  {
-    int result = calcFirstContentSpine(false, 0, 10);
-    runner.expectEq(0, result, "No cover, textStart=0: first content spine is 0");
-  }
-
-  {
-    int result = calcFirstContentSpine(true, 0, 10);
-    runner.expectEq(1, result, "Has cover, textStart=0, spineCount>1: skips cover to spine 1");
-  }
-
-  {
-    int result = calcFirstContentSpine(true, 0, 1);
-    runner.expectEq(0, result, "Has cover, textStart=0, spineCount=1: cannot skip, returns 0");
-  }
-
-  {
-    int result = calcFirstContentSpine(true, 3, 10);
-    runner.expectEq(3, result, "Has cover, textStart=3: returns textStartIndex directly");
-  }
-
-  {
-    int result = calcFirstContentSpine(false, 2, 5);
-    runner.expectEq(2, result, "No cover, textStart=2: returns textStartIndex");
-  }
 
   // ============================================
   // navigateNextChapter tests
@@ -160,7 +116,6 @@ int main() {
     ChapterNavState s;
     s.currentSpineIndex = 0;
     s.currentSectionPage = 0;
-    s.hasCover = false;
     s.spineCount = 10;
     s.navigatePrevChapter();
     runner.expectEq(0, s.currentSpineIndex, "Prev chapter at first spine: stays at 0");
@@ -172,8 +127,7 @@ int main() {
     ChapterNavState s;
     s.currentSpineIndex = 1;
     s.currentSectionPage = 0;
-    s.hasCover = true;
-    s.textStartIndex = 0;
+    s.textStartIndex = 1;
     s.spineCount = 10;
     s.navigatePrevChapter();
     runner.expectEq(1, s.currentSpineIndex, "Prev chapter with cover at spine 1: stays at 1 (won't go to cover)");
@@ -185,8 +139,7 @@ int main() {
     ChapterNavState s;
     s.currentSpineIndex = 2;
     s.currentSectionPage = 0;
-    s.hasCover = true;
-    s.textStartIndex = 0;
+    s.textStartIndex = 1;
     s.spineCount = 10;
     s.navigatePrevChapter();
     runner.expectEq(1, s.currentSpineIndex, "Prev chapter with cover from spine 2: goes to spine 1");
@@ -198,7 +151,6 @@ int main() {
     ChapterNavState s;
     s.currentSpineIndex = 3;
     s.currentSectionPage = 0;
-    s.hasCover = true;
     s.textStartIndex = 3;
     s.spineCount = 10;
     s.navigatePrevChapter();

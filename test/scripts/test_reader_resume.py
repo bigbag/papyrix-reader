@@ -169,6 +169,11 @@ struct Content {
   const char* cacheDir() { return "/cache"; }
   void close() {}
   unsigned tocCount() { return 0; }
+  struct Entry {
+    struct { uint32_t pageIndex = 0; } value;
+    bool ok() { return false; }
+  };
+  Entry getTocEntry(int) { return {}; }
 };
 struct Input {
   bool pageButtonsBlocked = false;
@@ -302,7 +307,7 @@ struct ReaderState {
   void saveBookmarks(Core&) { ++bookmarkWrites; }
   void renderCurrentPage(Core&);
   void endCacheWait(Core&);
-  void renderCachedPage(Core&);
+  void renderCachedPage(Core&, bool);
   void renderXtcPage(Core&);
   void onPageRendered(Core&);
   bool stopBackgroundCaching(bool = false) { return canStop; }
@@ -325,14 +330,16 @@ struct ReaderState {
   void navigateNext(Core&);
   void navigatePrev(Core&);
   void applyNavResult(const ReaderNavigation::NavResult&, Core&);
-  static int calcFirstContentSpine(bool, int, size_t);
   void refreshReadingProgress(Core&) {}
   void recordReadingActivityIfMoved(int, int, uint32_t) {}
-  void navigateNextChapter(Core&) { assert(false); }
-  void navigatePrevChapter(Core&) { assert(false); }
+  void navigateNextChapter(Core&);
+  void navigatePrevChapter(Core&);
   void addBookmark(Core&);
   void showBookmarkNotification(Core&) { assert(false); }
   bool renderCoverPage(Core&) { return coverSucceeds; }
+  bool canShowCover(Core&) const;
+  bool tryRenderCover(Core&);
+  int firstReadable = 0;
   void loadCacheFromDisk(Core&) {
     if (storedChapterPages < 0 && loadMarkedCacheOnBuild) return;
     pageCache_ = std::make_unique<Cache>();
@@ -341,7 +348,7 @@ struct ReaderState {
       pageCache_->count = 0;
       return;
     }
-    pageCache_->count = static_cast<unsigned>(storedChapterPages);
+    pageCache_->count = currentSpineIndex_ < firstReadable ? 0 : static_cast<unsigned>(storedChapterPages);
     pageCache_->partial = storedChapterPartial;
   }
   void createOrExtendCache(Core&, bool = false) {
@@ -783,17 +790,85 @@ int main() {
     check(pending.lastRenderedSectionPage_ == (available ? -1 : 0) && pending.currentSpineIndex_ == 0,
           "after background cancellation show the FB2 cover or keep the first text page");
   }
+  for (auto type : {ContentType::Epub, ContentType::Fb2}) {
+    for (bool available : {false, true}) {
+      reset();
+      core.content.meta.type = type;
+      core.content.provider.sections = 4;
+      core.settings.showImages = true;
+      ReaderState resumed;
+      resumed.coverSucceeds = SdMan.coverAvailable = available;
+      resumed.textStartIndex_ = type == ContentType::Epub ? 1 : 0;
+      resumed.firstReadable = resumed.currentSpineIndex_ = 3;
+      resumed.storedChapterPages = 2;
+      resumed.render(core);
+      resumed.navigatePrevChapter(core);
+      resumed.render(core);
+      check(resumed.lastRenderedSpineIndex_ == 3 && resumed.lastRenderedSectionPage_ == 0,
+            "previous chapter does not cross leading empty sections to the cover");
+      resumed.navigatePrev(core);
+      resumed.render(core);
+      check(resumed.lastRenderedSpineIndex_ == (available ? 0 : 3) &&
+                resumed.lastRenderedSectionPage_ == (available ? -1 : 0),
+            "previous skips empty leading sections to reach a cover or restore the text");
+      if (available) {
+        resumed.navigateNext(core);
+        resumed.render(core);
+        check(resumed.lastRenderedSpineIndex_ == 3 && resumed.lastRenderedSectionPage_ == 0,
+              "return from the cover across empty sections");
+      }
+    }
+  }
   reset();
   core.settings.showImages = true;
   core.content.provider.sections = 4;
-  ReaderState epub;
-  epub.coverSucceeds = true;
-  epub.currentSectionPage_ = -1;
-  epub.render(core);
-  epub.navigateNext(core);
-  check(epub.currentSpineIndex_ == 1, "EPUB keeps its separate cover spine");
-  epub.navigatePrev(core);
-  check(epub.currentSpineIndex_ == 0 && epub.currentSectionPage_ == -1, "EPUB returns to its cover");
+  ReaderState fallback;
+  fallback.firstReadable = 1;
+  fallback.storedChapterPages = 2;
+  fallback.currentSpineIndex_ = 3;
+  fallback.render(core);
+  fallback.bookmarkCount_ = 1;
+  fallback.bookmarks_[0].sectionPage = -1;
+  fallback.jumpToBookmark(core, 0);
+  fallback.render(core);
+  check(fallback.lastRenderedSpineIndex_ == 1, "a missing cover bookmark searches forward for text");
+  for (unsigned pages : {1u, 2u}) {
+    ReaderState duplicate;
+    duplicate.currentSectionPage_ = -1;
+    duplicate.coverSucceeds = true;
+    duplicate.render(core);
+    duplicate.pageCache_->illustrated = true;
+    duplicate.pageCache_->count = pages;
+    duplicate.storedChapterPages = 2;
+    duplicate.navigateNextChapter(core);
+    duplicate.render(core);
+    check(duplicate.lastRenderedSpineIndex_ == 0 && duplicate.lastRenderedSectionPage_ == 0,
+          "keep the first authored illustration even after a synthetic cover");
+  }
+  for (int start : {0, 1, 3}) {
+    for (bool available : {false, true}) {
+      reset();
+      core.settings.showImages = true;
+      core.content.provider.sections = 4;
+      ReaderState epub;
+      epub.textStartIndex_ = start;
+      epub.coverSucceeds = available;
+      epub.currentSectionPage_ = -1;
+      epub.render(core);
+      if (available) {
+        epub.parser_ = std::make_unique<Parser>();
+        epub.parserSpineIndex_ = start;
+        epub.navigateNext(core);
+        check(epub.pageCache_ && epub.parser_, "keep the chapter prepared while showing the cover");
+      }
+      check(epub.currentSpineIndex_ == start && epub.currentSectionPage_ == 0,
+            "cover artwork does not determine the first EPUB chapter");
+      if (available) {
+        epub.navigatePrev(core);
+        check(epub.currentSpineIndex_ == 0 && epub.currentSectionPage_ == -1, "EPUB returns to its cover");
+      }
+    }
+  }
   reset();
   saveAllowed = false;
   check(detectBootMode() == BootMode::UI, "failed boot guard write must not start reader");
@@ -934,7 +1009,8 @@ def main():
                     "const ModeTransition& getTransition("]
     reader_methods = ["void ReaderState::render(", "void ReaderState::renderCurrentPage(",
                       "void ReaderState::navigatePrev(", "void ReaderState::navigateNext(",
-                      "void ReaderState::applyNavResult(", "int ReaderState::calcFirstContentSpine(",
+                      "void ReaderState::navigatePrevChapter(", "void ReaderState::navigateNextChapter(",
+                      "void ReaderState::applyNavResult(", "bool ReaderState::canShowCover(", "bool ReaderState::tryRenderCover(",
                       "void ReaderState::renderCachedPage(", "void ReaderState::renderXtcPage(",
                       "bool ReaderState::ensurePageCached(", "void ReaderState::exit(", "void ReaderState::exitToUI(",
                       "void ReaderState::endCacheWait(", "StateTransition ReaderState::update(",
