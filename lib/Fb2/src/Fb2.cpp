@@ -882,11 +882,14 @@ std::shared_ptr<ImageBlock> Fb2::loadImage(const std::string& id, const RenderCo
   return std::make_shared<ImageBlock>(path, bitmap.getWidth(), bitmap.getHeight());
 }
 
-bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::function<bool()>& shouldAbort) const {
+bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::function<bool()>& shouldAbort,
+                               bool* transientFailure) const {
+  if (transientFailure) *transientFailure = false;
   if (CoverHelpers::isAbortRequested(shouldAbort) || coverRef.empty() || coverBinaryOffset_ < 0) return false;
 
   FsFile fb2File;
   if (!SdMan.openFileForRead("FB2", filepath, fb2File)) {
+    if (transientFailure) *transientFailure = true;
     return false;
   }
 
@@ -894,37 +897,19 @@ bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::functio
   const bool success = decodeBinary(fb2File, static_cast<uint32_t>(coverBinaryOffset_), outputPath, shouldAbort,
                                     prologBytes_, explicitEncoding_, false, retry);
   fb2File.close();
+  if (transientFailure) *transientFailure = retry;
   return success;
-}
-
-home_thumbnail::Result Fb2::prepareCoverSource(std::string& sourcePath, bool& temporary,
-                                               const std::function<bool()>& shouldAbort) const {
-  temporary = false;
-  sourcePath = findCoverImage(shouldAbort);
-  if (CoverHelpers::isAbortRequested(shouldAbort)) return home_thumbnail::Result::Cancelled;
-  if (!sourcePath.empty()) return home_thumbnail::Result::Ready;
-
-  setupCacheDir();
-  if (coverRef.empty()) return home_thumbnail::Result::Unavailable;
-
-  sourcePath = cachePath + "/.cover-source.tmp";
-  SdMan.remove(sourcePath.c_str());
-  if (!extractEmbeddedCover(sourcePath, shouldAbort)) {
-    if (CoverHelpers::isAbortRequested(shouldAbort)) return home_thumbnail::Result::Cancelled;
-    return home_thumbnail::Result::Unavailable;
-  }
-  if (ImageConverterFactory::detectFormat(sourcePath) == ImageFormat::Unknown) {
-    SdMan.remove(sourcePath.c_str());
-    return home_thumbnail::Result::Unavailable;
-  }
-
-  temporary = true;
-  return home_thumbnail::Result::Ready;
 }
 
 bool Fb2::generateCoverBmp(const bool use1BitDithering, const std::function<bool()>& shouldAbort) const {
   const std::string coverBmpPath = getCoverBmpPath();
   const std::string failedMarkerPath = cachePath + "/.cover.failed";
+  bool cancelled = false;
+  const auto stop = [&]() {
+    if (!cancelled && shouldAbort && shouldAbort()) cancelled = true;
+    return cancelled;
+  };
+  if (stop()) return false;
   if (home_thumbnail::validateCover(coverBmpPath)) {
     SdMan.remove(failedMarkerPath.c_str());
     return true;
@@ -932,32 +917,32 @@ bool Fb2::generateCoverBmp(const bool use1BitDithering, const std::function<bool
   if (SdMan.exists(coverBmpPath.c_str())) SdMan.remove(coverBmpPath.c_str());
   if (SdMan.exists(failedMarkerPath.c_str())) return false;
 
-  std::string sourcePath;
-  bool temporary = false;
-  const auto sourceResult = prepareCoverSource(sourcePath, temporary, shouldAbort);
-  if (sourceResult != home_thumbnail::Result::Ready) {
-    if (sourceResult == home_thumbnail::Result::Unavailable) {
+  auto sourcePath = findCoverImage(stop);
+  if (stop()) return false;
+  const bool temporary = sourcePath.empty();
+  bool retry = false;
+  const auto failed = [&]() {
+    if (temporary && !retry && !stop()) {
       FsFile marker;
-      if (SdMan.openFileForWrite("FB2", failedMarkerPath, marker)) marker.close();
+      if (SdMan.openFileForWrite(TAG, failedMarkerPath, marker)) marker.close();
     }
     return false;
+  };
+  if (temporary) {
+    setupCacheDir();
+    sourcePath = cachePath + "/.cover-source.tmp";
+    if (!extractEmbeddedCover(sourcePath, stop, &retry)) return failed();
   }
 
-  const bool converted =
-      CoverHelpers::convertImageToBmp(sourcePath, coverBmpPath, "FB2", use1BitDithering, shouldAbort);
+  const bool converted = CoverHelpers::convertImageToBmp(sourcePath, coverBmpPath, TAG, use1BitDithering, stop, &retry);
   if (temporary) SdMan.remove(sourcePath.c_str());
 
-  const bool cancelled = CoverHelpers::isAbortRequested(shouldAbort);
-  const bool success = converted && !cancelled && home_thumbnail::validateCover(coverBmpPath);
-  if (cancelled) {
+  if (!converted) return failed();
+  if (stop()) {
     SdMan.remove(coverBmpPath.c_str());
-  } else if (!success) {
-    FsFile marker;
-    if (SdMan.openFileForWrite("FB2", failedMarkerPath, marker)) marker.close();
-  } else {
-    SdMan.remove(failedMarkerPath.c_str());
+    return false;
   }
-  return success;
+  return home_thumbnail::validateCover(coverBmpPath);
 }
 
 uint32_t Fb2::rangeChecksum() const {

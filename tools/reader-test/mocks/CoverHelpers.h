@@ -25,7 +25,7 @@ inline std::string findCoverImage(const std::string&, const std::string&, const 
 }
 
 inline bool convertImageToBmp(const std::string&, const std::string&, const char*, bool,
-                              const std::function<bool()>& = nullptr) {
+                              const std::function<bool()>& = nullptr, bool* = nullptr) {
   return false;
 }
 

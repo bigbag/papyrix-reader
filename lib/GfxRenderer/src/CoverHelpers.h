@@ -68,6 +68,7 @@ std::string findCoverImage(const std::string& dirPath, const std::string& baseNa
 // logTag is used for Serial logging (e.g., "TXT", "MD ")
 // Returns true on success
 bool convertImageToBmp(const std::string& inputPath, const std::string& outputPath, const char* logTag,
-                       bool use1BitDithering, const std::function<bool()>& shouldAbort = nullptr);
+                       bool use1BitDithering, const std::function<bool()>& shouldAbort = nullptr,
+                       bool* transientFailure = nullptr);
 
 }  // namespace CoverHelpers

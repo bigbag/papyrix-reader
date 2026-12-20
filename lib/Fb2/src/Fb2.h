@@ -102,8 +102,6 @@ class Fb2 {
   bool loadMetaCache(bool metadataOnly, bool& sameSource);
   bool saveMetaCache();
   std::string metaCachePath() const;
-  home_thumbnail::Result prepareCoverSource(std::string& sourcePath, bool& temporary,
-                                            const std::function<bool()>& shouldAbort) const;
 
  public:
   explicit Fb2(std::string filepath, const std::string& cacheDir);
@@ -164,7 +162,8 @@ class Fb2 {
    * @param outputPath Path to write the decoded image
    * @return true on success
    */
-  bool extractEmbeddedCover(const std::string& outputPath, const std::function<bool()>& shouldAbort = nullptr) const;
+  bool extractEmbeddedCover(const std::string& outputPath, const std::function<bool()>& shouldAbort = nullptr,
+                            bool* transientFailure = nullptr) const;
 
   /**
    * Find a cover image in the same directory as the FB2 file

@@ -105,7 +105,7 @@ std::string findCoverImage(const std::string& dirPath, const std::string& baseNa
 }
 
 bool convertImageToBmp(const std::string& inputPath, const std::string& outputPath, const char* logTag,
-                       bool use1BitDithering, const std::function<bool()>& shouldAbort) {
+                       bool use1BitDithering, const std::function<bool()>& shouldAbort, bool* transientFailure) {
   ImageConvertConfig config;
   const auto& display = papyrix::board::HardwareIdentity::instance().profile().display;
   config.maxWidth = display.height;
@@ -113,8 +113,13 @@ bool convertImageToBmp(const std::string& inputPath, const std::string& outputPa
   config.oneBit = use1BitDithering;
   config.logTag = logTag;
   config.shouldAbort = shouldAbort;
+  config.transientFailure = transientFailure;
   if (use1BitDithering) {
-    config.validateOutput = [](const std::string& path) { return home_thumbnail::validateCover(path); };
+    config.validateOutput = [transientFailure](const std::string& path) {
+      if (home_thumbnail::validateCover(path)) return true;
+      if (transientFailure) *transientFailure = true;
+      return false;
+    };
   }
   return ImageConverterFactory::convertToBmp(inputPath, outputPath, config);
 }

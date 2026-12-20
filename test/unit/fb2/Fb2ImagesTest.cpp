@@ -414,6 +414,45 @@ int main() {
     SdMan.setReadObserver({});
     runner.expectTrue(reader.load() && reader.getSectionCount() == 1, "the reader indexes the complete book after Home");
   }
+  for (const char* output : {"/.cover-source.tmp", "/cover.bmp.part"}) {
+    SdMan.reset();
+    SdMan.registerFile(path, bookXml("<p>Text</p>", jpeg));
+    Fb2 first(path, "/cache");
+    runner.expectTrue(first.load(), "open a book with an embedded cover");
+    SdMan.setPathWriteLimit(dir + output, 1);
+    runner.expectTrue(!first.generateCoverBmp(true) && !SdMan.exists(dir + "/.cover.failed") &&
+                          !SdMan.exists(dir + "/.cover-source.tmp") && !SdMan.exists(dir + "/cover.bmp.part"),
+                      "short writes leave no permanent cover failure");
+    SdMan.clearPathWriteLimit(dir + output);
+    Fb2 reopened(path, "/cache");
+    runner.expectTrue(reopened.load() && reopened.generateCoverBmp(true) &&
+                          home_thumbnail::validateCover(reopened.getCoverBmpPath()), "retry the cover on the next open");
+  }
+  for (const char* data : {"!!!!", "QUJDRA=="}) {
+    SdMan.reset();
+    SdMan.registerFile(path, bookXml("<p>Text</p>", data));
+    Fb2 invalid(path, "/cache");
+    runner.expectTrue(invalid.load(), "open a book with an invalid cover");
+    SdMan.registerFile(invalid.getCoverBmpPath(), "broken");
+    runner.expectTrue(!invalid.generateCoverBmp(true) && SdMan.exists(dir + "/.cover.failed") &&
+                          !SdMan.exists(invalid.getCoverBmpPath()), "invalid cover data does not trigger repeated extraction");
+  }
+  {
+    SdMan.reset();
+    SdMan.registerFile(path, bookXml("<p>Text</p>", jpeg));
+    Fb2 cancelled(path, "/cache");
+    runner.expectTrue(cancelled.load(), "load the cover cancellation fixture");
+    bool fired = false;
+    runner.expectTrue(!cancelled.generateCoverBmp(true, [&] {
+      if (fired || !SdMan.exists(dir + "/.cover-source.tmp")) return false;
+      fired = true;
+      return true;
+    }) && fired && !SdMan.exists(dir + "/.cover.failed") && cancelled.generateCoverBmp(true),
+                      "one-shot cancellation permits another cover attempt");
+    SdMan.failNextExists(cancelled.getCoverBmpPath());
+    SdMan.setPathWriteLimit(dir + "/.cover-source.tmp", 0);
+    runner.expectTrue(cancelled.generateCoverBmp(true), "a false negative lookup cannot hide a valid cover");
+  }
   {
     const auto previousIndex = SdMan.getWrittenData(dir + "/images.idx");
     const auto previousMetadata = SdMan.getWrittenData(dir + "/meta.bin");
