@@ -56,7 +56,7 @@ The cache stores a lookup table of page offsets. Viewport, font, hyphenation, an
 
 The default cache chunk contains five pages. A partial cache records that more content remains. Cache extension adds page records and a replacement lookup table. It publishes a new log record after those writes complete. If image failure changes the layout during replay, the reader rebuilds from the start instead of joining pages from different layouts.
 
-EPUB caches chapters separately. Markdown, FB2, HTML, and TXT use a page cache for the document. EPUB partial and complete cache saves keep anchors in source order. Each original EPUB spine item uses one XML stream with 4 KiB input blocks. Large chapters use complete normalized XHTML files on the SD card.
+EPUB and FB2 cache sections separately. Markdown, HTML, and TXT use one page cache per document. EPUB partial and complete cache saves keep anchors in source order. Each original EPUB spine item uses one XML stream with 4 KiB input blocks. Large chapters use complete normalized XHTML files on the SD card.
 
 The parser keeps paragraph and page state across input blocks. It does not add XML wrappers or page breaks at byte boundaries. Metadata, page caches, page-count indexes, and anchor maps rebuild through version checks. See [file formats](file-formats.md) for record layouts.
 
@@ -91,7 +91,7 @@ Full-book indexing keeps section counts in the existing page-metrics array. A co
 
 Foreground caching handles a requested page that is not yet available. Backward navigation uses a compatible complete chapter cache without an indexing screen. The reader uses the stored page count to select the last page.
 
-Before foreground cache creation or extension, the reader shows `Indexing`. This includes extension before the current cache ends. The message remains through all preparation chunks. The reader restores page-button input after the next page or overlay completes its display refresh.
+When you select a book, `Opening book...` stays on screen during first-page preparation. Full-book indexing has its own progress screen. Later foreground cache work shows `Indexing...` until the next page or overlay appears.
 
 Page-button presses during this wait do not turn pages afterward. A held page button needs a release and a new press before navigation resumes. The reader keeps completed taps from before the wait. Back and Power events remain queued. Synchronous preparation delays their handling. Normal display refreshes outside this wait keep short taps.
 

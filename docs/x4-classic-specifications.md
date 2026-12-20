@@ -62,13 +62,15 @@ The panel selector reads `hw_calib/screenType` without writing NVS. Factory valu
 - `2` or `0x0C`: UC8279.
 - `3`: SSD1677.
 
-Missing or invalid values use a bounded three-byte display probe. UC8279 selection also probes the panel to identify its variant. An unresolved controller leaves the display disabled. USB/power recovery can retry selection. SD `/force_update.bin` recovery can run without a display.
+Missing or invalid values use a three-byte display probe. The reader also checks the panel variant for UC8179 and UC8279. An unresolved controller leaves the display disabled. USB/power recovery can retry selection. SD `/force_update.bin` recovery can run without a display.
+
+BOE panels use monochrome rendering on both UC8179 and UC8279.
 
 Classic UC8279 keeps the factory PLL setting. Its grayscale policy depends on the panel variant:
 
 - `0x02` and `0x03`: QY grayscale tables.
 - `0x68` and `0x69`: ZHX grayscale tables.
-- `0x67` and unknown variants: Monochrome rendering for text and images.
+- `0x41`, `0x42`, `0x67`, and unknown variants: Monochrome rendering for text and images.
 
 The firmware preserves the user antialiasing preference.
 

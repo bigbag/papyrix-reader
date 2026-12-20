@@ -123,42 +123,24 @@ FB2 (FictionBook 2.0) files use a cache format in `<device-cache>/fb2_<hash>/`.
 
 ### `meta.bin`
 
-Caches parsed metadata (title, author, cover reference, TOC). This prevents a new parse of the full XML on later loads. Not valid after version changes.
-
-```
-Offset  Size        Description
-0x00    1           Version (uint8_t) — version 2
-0x01    4+N         Title (length-prefixed UTF-8 string)
-...     4+N         Author (length-prefixed UTF-8 string)
-...     4+N         Cover path (length-prefixed UTF-8 string)
-...     4           File size (uint32_t)
-...     2           Section count (uint16_t)
-...     2           TOC item count (uint16_t)
-...     [repeating] TOC items:
-          4+N         Title (length-prefixed UTF-8 string)
-          2           Section index (int16_t, 0-based)
-```
+The reader saves book details, the table of contents, and section locations. It rebuilds this index when the source or cache format changes.
 
 ### `progress.bin`
 
 Uses the shared [reading progress format](#reading-progress).
 
-### `sections/`
+### Section and image caches
 
-Cached chapter pages, same format as EPUB section files. Files named by section index (`0.bin`, `1.bin`, and more).
+Each section has its own page cache (`pages_<index>.bin`). The reader uses `images.idx` to find embedded illustrations and stores converted images in `images/`.
 
 ### `cover.bmp`
 
-Optional cover image. Found by a search for (case-insensitive):
-1. `<filename>.jpg`, `<filename>.jpeg`, `<filename>.png`, or `<filename>.bmp` (matching the FB2 filename)
-2. `cover.jpg`, `cover.jpeg`, `cover.png`, or `cover.bmp` in the same directory
-
-The image is converted to 1-bit dithered BMP format for display.
+The reader checks external covers before the embedded cover. See [book images](images.md) for the search order and supported formats.
 
 ### Supported FB2 Features
 
-- **Metadata** — Title from `<book-title>`, author from `<first-name>` + `<last-name>` (from `<title-info>` only)
-- **Sections** — `<section>` elements used as chapters with page breaks between them
+- **Metadata** — Book title and author names, including middle names. The reader uses the nickname if no name is available.
+- **Sections** — The reader supports up to 500 sections in the first body. Nested sections count toward this limit.
 - **Titles/Subtitles** — Shown bold and centered
 - **Paragraphs** (`<p>`) — Standard paragraph layout with alignment that you can set
 - **Emphasis** (`<emphasis>`) — Italic font style
@@ -173,6 +155,7 @@ The image is converted to 1-bit dithered BMP format for display.
 - **TOC navigation** — Built from section titles. Supports jump to sections
 - **RTL detection** — Arabic text found from the first chunk. Enables RTL layout
 - **Namespace handling** — Removes XML namespace prefixes for compatibility
+- **Tables** — The reader shows cell text in reading order without the grid.
 - **Images** — Turn on **Show Images** to see embedded illustrations.
 
 ---

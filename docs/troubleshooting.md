@@ -99,8 +99,17 @@ Touch and display share reset GPIO7. Do not add an independent touch reset or re
 
 Custom firmware can enter sleep immediately after reset. This can prevent USB flashing. Remove the SD card and restart the device. If USB becomes available, install the correct release artifact. Do not connect wires to SD contacts to force download mode. This repository does not provide a verified device-specific procedure for that operation.
 
+## SD Card Startup Errors
+
+| Message | What to do |
+|---|---|
+| **SD card not responding** | Switch off the reader. Remove the card and insert it again. |
+| **SD card I/O error** | Back up the card on a computer. Try another card that works. |
+| **Cannot mount FAT/exFAT** | Check the file system on a computer. Back up your files before you repair or format the card. Use FAT32 or exFAT. |
+| **SD controller error** | Restart the reader. If the error persists with another card, report the device model and the message. |
+
 ## Full SD Card
 
-A full card cannot store page caches. The device shows **SD card full. Free space.** and does not open the book.
+The reader needs at least 20 MiB of free space to open a book. If you see **SD card full. Free space.**, move unused files to a computer.
 
-Free space to continue reading. Delete books over USB, or use **Clear Book Cache** in settings. Clearing the cache also deletes reading progress.
+Moving books to the trash does not free space. Check the contents before you use [Empty Trash](user_guide.md#cleanup). This permanently deletes the files in the trash.

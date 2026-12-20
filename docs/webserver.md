@@ -92,6 +92,8 @@ After the connection, the screen shows:
 
 **Important:** Record the IP address. You need this to open the web interface from your computer or phone.
 
+Press **Back** or tap **Stop** to close the server, even during an upload or download. Wait for the transfer to finish before you leave this screen if you want to keep the complete file.
+
 ---
 
 ## Step 4: Accessing the Web Interface

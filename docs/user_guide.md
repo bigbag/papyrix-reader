@@ -273,7 +273,7 @@ Text and reading settings, in menu order:
 
 - **Show Images** (default: ON)
   - Show book covers and embedded images in EPUB and FB2 books.
-  - Set to off for faster page rendering (images show an "[Image]" placeholder)
+  - Turn this off to skip FB2 illustrations. EPUB can show [image placeholders](images.md#show-images) instead.
 
 - **Status Bar** (default: Title)
   - Options: None, Title, Chapter, Filename.
@@ -297,13 +297,10 @@ Text and reading settings, in menu order:
   - Menu controls, power-button actions, and cache preparation do not change.
 
 - **Full Book Process** (default: OFF)
-  - When this is on, the device indexes all pages of the book before you start reading
-  - Shows a progress bar during indexing. Press **Back** to cancel and go back to the file list
-  - After indexing, the exact total page count is immediately available in the status bar
-  - Useful for books where you want accurate page counts from the start (skipped for XTC/XTCH files)
-  - Sections that are already cached are skipped, so a book that you indexed before opens immediately
-  - Opening any book needs at least 20 MB free space on the SD card, with this setting on or off and for all formats
-  - Below 20 MB the device shows a warning and does not open the book
+  - Prepare the whole book before reading. The reader reuses completed sections. XTC and XTCH do not need this step.
+  - Press **Back** to cancel indexing and return to the previous screen without opening the book.
+  - The [status bar](#status-bar) shows an exact total only when the reader knows the page count for every section.
+  - All books require at least [20 MiB of free space](troubleshooting.md#full-sd-card) on the SD card, even with this setting off.
 
 #### Screen
 
@@ -319,7 +316,7 @@ Display settings, in menu order:
   - Screen orientation for reading
 
 - **Text Anti-Aliasing** (default: OFF)
-  - Set grayscale text rendering to on for smoother font edges
+  - Turn this on for smoother text edges. BOE panels on X4 Pro and X4 v2 Classic use monochrome text even with this setting on.
   - Operates with builtin fonts and custom fonts converted with `--2bit`
   - Set to off for faster page turns and to remove the short "thick text" flash during transitions
 
@@ -428,7 +425,7 @@ Controls and device behavior, in menu order:
 
 Maintenance actions for the device:
 
-- **Clear Book Cache** — Delete all cached book data and reading progress
+- **Clear Book Cache** — Delete all book caches, reading positions, and bookmarks on the card. To keep your positions and bookmarks, [clear one book instead](#books-recent).
 - **Clear recent books** — Clear the Books history only. Book files, reading progress, bookmarks, caches, and reading statistics stay.
 - **Empty Trash** — Permanently delete all contents of the recycle bin (`/trash`)
 - **Clear Device Storage** — Erase internal flash storage (needs a restart)
@@ -610,7 +607,7 @@ Press **Back** to stop the printer and shut the WiFi down.
 
 Open **Apps → LocalSend**. The device becomes a LocalSend receiver.
 
-The WiFi picker behaves like the printer app. The waiting screen shows the network name and the IP address.
+LocalSend tries saved networks in order. Press **Back** during connection to [choose another network](localsend.md#start-the-receiver). If you join manually, select **Done** after the connection succeeds.
 
 Send files or books from the LocalSend app on your computer or phone:
 
@@ -753,6 +750,8 @@ The table shows the default page-button layout. The side-button preference can r
 
 **Hold to change chapter** is off by default in **Settings → Reader**. A held page button turns one page on release. Enable the setting to use the chapter shortcuts in the table. Normal page turns still cross chapter boundaries. Page buttons stay blocked while the reader prepares a missing page.
 
+When you select a book from Home, Files, or Books, the reader shows **Opening book...**. With **Full Book Process** off, you can start reading before the reader prepares the whole book. Later, **Indexing...** can appear when you reach a page that is not ready.
+
 X4 Pro also has a capacitive Home key. Release it to send the Back action. Sticky and Murphy M4 have no Home key, physical Back button, or physical Confirm button. Use the on-screen controls on these devices.
 
 When **Touch page turns** is off, the page zones do not turn pages. Menu, Back, Confirm, and overlay controls stay active. This setting does not disable physical page buttons.
@@ -763,11 +762,11 @@ When **Short Power Button** is **Page Turn**, a short Power press goes to the ne
 
 When **Settings → Reader → Status Bar** is not **None**, the bottom of the reading screen shows the battery, the selected title, chapter, or file name, and the page indicator on the right. The page indicator has three forms:
 
-- **`123/456`** — exact total. The full book is laid out and cached.
-- **`123/456~`** — the total is an estimate. The cache is still built in increments (the number increases as you read) or — for non-EPUB formats with no cache yet (for example, immediately after **Clear Book Cache**) — it is a file-size estimate. The number changes to the exact total when cache completes.
+- **`123/456`** — the reader knows the exact total.
+- **`123/456~`** — the reader estimates the total. The estimate can change as the reader prepares more pages.
 - **`123/-`** — unknown. Content is still loading. Temporary.
 
-EPUB chapters cache one chapter at a time, so `~` usually clears when the current chapter cache completes. TXT / Markdown / FB2 / HTML cache the full book in chunks, so `~` can stay until you read through (or go past) the full book.
+EPUB and FB2 use a separate cache for each section. Finishing one chapter does not make the book total exact. **Book stats** shows **100%** only when the reader confirms the last readable page.
 
 On touch devices, the left corner includes the battery and acts as **Back**. The right corner includes the page number and acts as **Confirm**. The center of the bottom strip has no action while reading. Hiding the status bar does not change these regions or the four control marks.
 
@@ -842,10 +841,10 @@ Available from the Reader Menu if you select **Chapters**. The screen header sho
 
 ### Format behavior
 
-- EPUB 2 and EPUB 3 files (`.epub`) use `nav.xhtml` for navigation, with NCX as a fallback.
+- EPUB 2 and EPUB 3 files (`.epub`) can contain two tables of contents. The reader uses NCX if it covers more sections than the EPUB navigation document. The chapter list supports up to 500 entries.
 - The reader parses CSS `text-align`, `font-style`, `font-weight`, `text-indent`, margins, and `direction`. It does not support all CSS.
 - The reader shows `<pre>`, `<code>`, `<tt>`, `<kbd>`, and `<samp>` in italic. The firmware has no monospace font.
-- FB2 (`.fb2`) supports metadata, table of contents navigation, text formatting, and embedded images.
+- FB2 (`.fb2`) supports metadata, chapter navigation, text formatting, and embedded images. Books that exceed the [FB2 section limit](file-formats.md#supported-fb2-features) do not open.
 - HTML (`.html`, `.htm`) shows standalone documents.
 - Markdown (`.md`, `.markdown`) supports headings, bold, italic, and lists.
 - Plain text uses `.txt` or `.text` files.
@@ -853,7 +852,7 @@ Available from the Reader Menu if you select **Chapters**. The screen header sho
 - CJK fonts support book text only, not the UI. See [CJK fonts](fonts.md#cjk-fonts-chinesejapanesekorean).
 - See [image formats and limits](images.md#supported-formats) for image restrictions.
 
-* **Tables:** The reader shows a `[Table omitted]` placeholder for HTML tables.
+* **Tables:** The reader shows FB2 cells in reading order, without a grid. It shows `[Table omitted]` for HTML tables.
 * **Image formats:** EPUB and FB2 support JPEG, PNG, and BMP images. FB2 does not load external illustrations.
 
 ---

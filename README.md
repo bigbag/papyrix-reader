@@ -85,7 +85,7 @@ Page caches use profile-specific folders. Moving an SD card between supported de
 - Bookmarks saved on the SD card
 - Book covers in JPEG, PNG, and BMP formats
 - Table of contents navigation
-- JPEG, PNG, and BMP images in EPUB
+- Embedded JPEG, PNG, and BMP images in EPUB and FB2
 
 See [format behavior](docs/user_guide.md#format-behavior) and [image limits](docs/images.md#supported-formats).
 
@@ -98,7 +98,7 @@ See [format behavior](docs/user_guide.md#format-behavior) and [image limits](doc
 - Thai mark placement
 - Arabic contextual forms, ligatures, and right-to-left layout
 - Justified text with Knuth–Plass line breaking
-- Switchable text antialiasing for built-in and custom fonts
+- Switchable text antialiasing for built-in and custom fonts on displays that support grayscale
 - Configurable pages per refresh
 - Sunlight fading protection through display power-off after refresh
 - Cached turbo LUTs for X3 page turns
@@ -396,7 +396,9 @@ PapyriX retains the low-memory ESP32-C3 path. ESP32-S3 targets also use PSRAM fo
 
 The device caches book data on the SD card. Each model uses a [device-specific cache directory](docs/device-specifications.md#storage).
 
-To clear cached data, use **Settings > Cleanup** (see [User Guide](docs/user_guide.md)). Clearing the book cache also removes reading progress. Deleting the entire `.papyrix` directory also removes reading history.
+To rebuild one book, use [Books → Info → Cache](docs/user_guide.md#books-recent). This keeps your reading position and bookmarks.
+
+**[Settings → Cleanup → Clear Book Cache](docs/user_guide.md#cleanup)** removes reading positions and bookmarks for all books on the card. Deleting the entire `.papyrix` directory also removes reading history.
 
 The cache does not clear automatically when you delete a book. If you move a book file, the device uses a new cache directory. This resets the reading progress.
 

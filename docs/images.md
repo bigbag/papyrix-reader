@@ -1,19 +1,10 @@
 # Image Rendering
 
-PapyriX converts supported EPUB images for the active display.
+Turn on [Show Images](#show-images) to see illustrations in EPUB and FB2 books.
 
-## Pipeline
+EPUB illustrations must be in the book archive. FB2 illustrations must be embedded in the book. The reader does not download external images.
 
-```
-EPUB HTML → ChapterHtmlSlimParser → ImageConverter → BMP Cache → GfxRenderer
-```
-
-1. **HTML Parsing**: Finds `<img>` tags. Gets `src` and `alt` attributes.
-2. **Data URI Stripping**: Removes embedded base64 images before XML parse (prevents OOM).
-3. **Image Extraction**: Gets the image from the EPUB ZIP to a temporary file.
-4. **Conversion**: Converts JPEG/PNG to BMP format.
-5. **Caching**: Stores the converted BMP on the SD card.
-6. **Rendering**: Shows the image in the center of the page.
+For an FB2 cover, the reader checks for a file with the book's name first. For example, put `Novel.jpg` beside `Novel.fb2`. The reader then checks for a folder cover such as `cover.jpg`, then the embedded cover.
 
 ---
 
@@ -27,9 +18,9 @@ Valid cached covers and thumbnails remain available. A temporary cover read, wri
 
 ## Supported Formats
 
-- **JPEG** (`.jpg`, `.jpeg`) — Baseline on all devices; progressive on X4 Pro, X4 v2 Classic, and Sticky
-- **PNG** (`.png`) — Transparency shown as opaque
-- **BMP** (`.bmp`) — Direct display. No conversion is necessary.
+- **JPEG** (`.jpg`, `.jpeg`) — See [JPEG encoding support](#jpeg-encoding-support).
+- **PNG** (`.png`) — The reader blends transparent pixels with a white background.
+- **BMP** (`.bmp`)
 
 The converter detects the format from the file contents. Filename extension case does not select the decoder.
 
@@ -37,9 +28,9 @@ The converter detects the format from the file contents. Filename extension case
 
 All devices support baseline DCT (SOF0) and extended sequential DCT (SOF1).
 
-X4 Pro, X4 v2 Classic, and Sticky also support progressive DCT (SOF2). Progressive images must use 8-bit grayscale or YCbCr samples. The compressed file must not exceed 512 KiB. Conversion requires sufficient PSRAM.
+X4 Pro, X4 v2 Classic, Sticky, and Murphy M4 also support progressive DCT (SOF2). Progressive images must use 8-bit grayscale or YCbCr samples. The compressed file must not exceed 512 KiB. Conversion requires sufficient PSRAM.
 
-X3 and original X4 show a placeholder for progressive JPEGs. All devices reject arithmetic-coded JPEGs. See [Extraction and Conversion Retry](#extraction-and-conversion-retry) for failure handling.
+X3 and original X4 cannot display progressive JPEGs. All devices reject arithmetic-coded JPEGs. See [Extraction and Conversion Retry](#extraction-and-conversion-retry) for failure handling.
 
 To convert a progressive JPEG to baseline for X3 or original X4, use ImageMagick:
 ```bash
@@ -49,6 +40,8 @@ convert progressive.jpg -interlace none baseline.jpg
 ---
 
 ## Size Constraints
+
+Each FB2 illustration can be up to 512 KiB before base64 encoding.
 
 - **Max parse width**: 2048px — Memory limit during decode
 - **Max parse height**: 3072px — Memory limit during decode
@@ -62,7 +55,7 @@ Images that are wider than the viewport are scaled down. Aspect ratio stays the 
 
 ## When Images Are Rendered
 
-Images are shown when all these conditions are true:
+The reader shows an EPUB illustration when all these conditions are true:
 - The `showImages` setting is on
 - The source path is valid and not empty
 - The source is not a data URI
@@ -75,6 +68,8 @@ Images are shown when all these conditions are true:
 ---
 
 ## When Images Are Skipped
+
+FB2 skips unsupported illustrations without text placeholders. The following rules apply to EPUB.
 
 ### Silently skipped (no placeholder)
 
@@ -114,11 +109,13 @@ Some EPUBs put images in as base64 data URIs:
 
 ### Cache Location
 
-Images use `<device-cache>/epub_<hash>/images/` on the SD card. The [device cache root](device-specifications.md#storage) depends on the device.
+The reader stores illustrations in the `images/` folder of each [book cache](device-specifications.md#storage).
 
 The reader saves a separate copy for each reading area size. After you rotate the screen, the image fits the new reading area. If you rotate back, the reader can reuse the first copy.
 
 ### Extraction and Conversion Retry
+
+The following retry rules apply to EPUB.
 
 A temporary extraction, conversion, or cached-image read failure shows a placeholder. PapyriX keeps the readable section cache while it retries the images. If the retry fails or is cancelled, the saved pages remain available. A successful retry replaces the section layout and its anchor map. If the first retry is cancelled for the first page render, background work can retry once after the render. Other background retries are deferred for a section that is already displayed. If its parser cannot resume, a request for an uncached page starts a rebuild.
 
@@ -146,7 +143,7 @@ The ESP32-S3 reader and cache tasks each use a 20 KiB stack. The ESP32-C3 reader
 
 ### Temporary Files
 
-Image extraction uses a temporary file on the SD card:
+EPUB image extraction uses a temporary file on the SD card:
 1. Extract from ZIP to a temporary file.
 2. Convert the temporary file to BMP.
 3. Delete the temporary file.
@@ -163,7 +160,7 @@ This prevents the full source image from staying in RAM.
 **Settings > Reader > Show Images**
 
 - **On** (default): Images are shown in the text
-- **Off**: All images show as `[Image: alt-text]` placeholders
+- **Off**: EPUB can show `[Image]` or `[Image: alt-text]` instead. FB2 omits the illustrations.
 
 If you set images to off:
 - Memory use decreases
@@ -179,7 +176,8 @@ If you set images to off:
 1. Enable **Settings > Reader > Show Images**.
 2. Check that the image uses JPEG, PNG, or BMP format.
 3. Check the free space on the SD card.
-4. Reopen the book after a temporary image failure to rebuild the affected section. Do not use **Clear Book Cache** for routine recovery. It also deletes reading progress.
+4. Reopen the book to retry a temporary failure.
+5. If the problem continues, use [Books → Info → Cache](user_guide.md#books-recent) and open the book again. This keeps your reading position and bookmarks.
 
 ### Slow Page Loading with Images
 

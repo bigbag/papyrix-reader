@@ -8,11 +8,11 @@ Open **Apps → LocalSend** from the Home screen.
 
 The app connects to WiFi with these rules:
 
-1. If a WiFi network is saved, the app connects to it without asking.
-2. If no network is saved, or every saved network fails, the app opens the WiFi picker. The picker lists saved networks, a scan for new networks, and the hotspot option.
-3. After you connect, the app starts the receive server.
+1. The reader tries saved networks in order. Each attempt can take up to 15 seconds.
+2. Press **Back** during an attempt to choose another network. The same menu opens if no saved network works.
+3. If you select **Join Network**, choose a network. Select **Done** when the reader shows **Connected!**
 
-The **hotspot** option starts a WiFi access point named **PapyriX**. Join this network on your computer or phone, then send files.
+Alternatively, select **Create Hotspot**. Join **PapyriX** on your computer or phone, then send files.
 
 The waiting screen shows the device name: **PapyriX**.
 

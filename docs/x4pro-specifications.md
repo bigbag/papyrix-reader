@@ -9,9 +9,9 @@
 - Flash: 16 MB
 - Application offset: `0x10000`
 - Board selection: fixed
-- Display controller selection: UC8279 for LUT versions `0x02`, `0x68`, or `0x69`; UC8179 for `0x01`
+- Display controller selection: UC8279 for panel IDs `0x02`, `0x41`, `0x42`, `0x68`, or `0x69`; UC8179 for `0x01` or `0x40`
 
-Unconfirmed probes and other LUT versions use the SSD1677 fallback. The X3 field-fallback signature does not select UC8179.
+BOE panels (`0x40` to `0x42`) use monochrome rendering. Unconfirmed probes and other IDs use the SSD1677 fallback. The X3 field-fallback signature does not select UC8179.
 
 See the [device support matrix](device-support-matrix.md) for build targets and hardware services.
 
