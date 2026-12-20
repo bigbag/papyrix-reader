@@ -54,6 +54,7 @@ bool HtmlParser::parsePages(const std::function<void(std::unique_ptr<Page>)>& on
     pagesCreated_ = 0;
     hitMaxPages_ = false;
 
+    liveParser_->setExternalAbortCallback(shouldAbort);
     bool success = liveParser_->resumeParsing();
 
     hasMore_ = liveParser_->isSuspended() || liveParser_->wasAborted() || (!success && pagesCreated_ > 0);

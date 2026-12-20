@@ -17,6 +17,7 @@ static_assert(std::is_same_v<decltype(PageCache::ProbeResult{}.pageCount), uint3
               "probed page counts must preserve the on-disk width");
 
 #include "SDCardManager.h"
+#include "platform_stubs.h"
 #include "test_utils.h"
 
 // Page.cpp references image-page methods even though these tests serialize only
@@ -893,19 +894,34 @@ int main() {
                       "extension publication selects a complete old or new page range");
   }
 
-  {
+  for (bool resumable : {false, true}) {
     SdMan.reset();
-    constexpr const char* path = "/cache/hot-cancel.bin";
-    CountingParser parser(4, true);
+    constexpr const char* path = "/cache/cancel.bin";
+    CountingParser parser(4, resumable);
     PageCache cache(path);
-    runner.expectTrue(cache.create(parser, config, 2), "hot cancellation fixture is created");
+    runner.expectTrue(cache.create(parser, config, 2), "cancellation fixture is created");
+    const unsigned errors = testLogErrorCount;
     bool cancelled = false;
     parser.afterPage = [&] { cancelled = true; };
     runner.expectFalse(cache.extend(parser, 2, [&] { return std::exchange(cancelled, false); }),
-                       "one-shot cancellation fails the hot extension");
+                       "one-shot cancellation stops the extension");
+    runner.expectTrue(testLogErrorCount == errors, "cancelling an extension is not a parse error");
     PageCache reopened(path);
     runner.expectTrue(reopened.load(config) && reopened.pageCount() == 2 && reopened.loadPage(1),
-                      "hot cancellation preserves the committed snapshot");
+                      "cancellation preserves the committed snapshot");
+  }
+
+  for (bool parseFailure : {false, true}) {
+    SdMan.reset();
+    PageCache cache("/cache/stop-during-parse.bin");
+    CountingParser parser(4, false);
+    bool stop = false;
+    parser.afterPage = [&] { stop = true; };
+    parser.failAfterPage = parseFailure;
+    const unsigned errors = testLogErrorCount;
+    runner.expectFalse(cache.create(parser, config, 4, 0, [&] { return stop; }), "discard interrupted page data");
+    runner.expectTrue((testLogErrorCount > errors) == parseFailure, "report a parse error only if it precedes a stop");
+    runner.expectTrue(cache.pageCount() == 0 && !cache.load(config), "interrupted creation publishes no pages");
   }
 
   {

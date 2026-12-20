@@ -30,6 +30,14 @@ constexpr uint8_t CACHE_FILE_VERSION = 30;
 
 constexpr bool hasLegacyHeader(uint8_t version) { return version >= 27 && version <= 29; }
 
+AbortCallback trackCancellation(const AbortCallback& shouldAbort, bool& cancelled) {
+  if (!shouldAbort) return {};
+  return [&] {
+    if (!cancelled) cancelled = shouldAbort();
+    return cancelled;
+  };
+}
+
 // Header layout (offsets are absolute from start of file):
 // - version (1 byte)        @ 0
 // - fontId (4 bytes)        @ 1
@@ -613,14 +621,16 @@ bool PageCache::createInternal(ContentParser& parser, const RenderConfig& config
       hitMaxPages = true;
     }
   };
-  bool success = parser.parsePages(emit, maxPages, shouldAbort);
-  while (success && reflow && reflow->boundary && hitMaxPages && !serializeFailed && parser.hasMoreContent()) {
+  const auto abort = trackCancellation(shouldAbort, aborted);
+  bool success = parser.parsePages(emit, maxPages, abort);
+  while (success && !aborted && reflow && reflow->boundary && hitMaxPages && !serializeFailed &&
+         parser.hasMoreContent()) {
     const uint16_t chunk = page_cache::extensionChunk(pageCount_, DEFAULT_CACHE_CHUNK);
     if (!chunk) break;
     maxPages = pageCount_ + chunk;
     hitMaxPages = false;
     if (parser.canResume()) {
-      success = parser.parsePages(emit, chunk, shouldAbort);
+      success = parser.parsePages(emit, chunk, abort);
     } else {
       // Rebuild the unpublished generation when the parser cannot retain the next window.
       parser.reset();
@@ -632,15 +642,11 @@ bool PageCache::createInternal(ContentParser& parser, const RenderConfig& config
       parsedPages = 0;
       pageCount_ = 0;
       reflow->nextPage = 0;
-      success = parser.parsePages(emit, maxPages, shouldAbort);
+      success = parser.parsePages(emit, maxPages, abort);
     }
   }
 
-  // Check if we were aborted
-  if (shouldAbort && shouldAbort()) {
-    aborted = true;
-    LOG_INF(TAG, "Aborted during parsing");
-  }
+  if (success && !serializeFailed && abort) abort();
 
   // A placeholder can move text across the boundary of the cached prefix.
   if (replayChanged) {
@@ -668,7 +674,11 @@ bool PageCache::createInternal(ContentParser& parser, const RenderConfig& config
       bytesConsumed_ = oldHeader.bytesConsumed;
       totalBytes_ = oldHeader.totalBytes;
     }
-    LOG_ERR(TAG, "Parsing failed or aborted with %u pages (extend=%d)", pageCount_, skipPages > 0);
+    if (aborted && !serializeFailed) {
+      LOG_INF(TAG, "Aborted during parsing");
+    } else {
+      LOG_ERR(TAG, "Parsing failed with %u pages (extend=%d)", pageCount_, skipPages > 0);
+    }
     return false;
   }
 
@@ -848,13 +858,7 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
     bool hitMaxPages = false;
     bool serializeFailed = false;
     bool cancelled = false;
-    AbortCallback abort;
-    if (shouldAbort) {
-      abort = [&] {
-        if (!cancelled) cancelled = shouldAbort();
-        return cancelled;
-      };
-    }
+    const auto abort = trackCancellation(shouldAbort, cancelled);
     bool parseOk = parser.parsePages(
         [this, &newOffsets, &newCount, &hitMaxPages, &serializeFailed](std::unique_ptr<Page> page) {
           if (hitMaxPages || newCount >= 50) return;

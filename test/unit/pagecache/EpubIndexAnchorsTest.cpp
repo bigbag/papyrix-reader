@@ -3,6 +3,7 @@
 #include <Epub/parsers/ChapterHtmlSlimParser.h>
 #include <EpubChapterParser.h>
 #include <GfxRenderer.h>
+#include <HtmlParser.h>
 #include <Page.h>
 #include <PageCache.h>
 #include <RenderConfig.h>
@@ -331,6 +332,19 @@ int main() {
         if (loaded) appendPage(completed, *loaded);
       }
       runner.expectTrue(!reloaded.isPartial() && completed == reference, "Retry preserves every source page");
+    }
+    {
+      HtmlParser parser("/direct.xhtml", epub->getCachePath(), renderer, config);
+      unsigned pages = 0;
+      unsigned initialChecks = 0;
+      auto emit = [&](auto) { ++pages; };
+      runner.expectTrue(parser.parsePages(emit, 1, [&] { ++initialChecks; return false; }) && parser.canResume(),
+                        "Suspend standalone HTML after one page");
+      const unsigned checks = initialChecks;
+      bool stopped = false;
+      parser.parsePages(emit, 1, [&] { stopped = true; return true; });
+      runner.expectTrue(stopped && initialChecks == checks && pages == 1,
+                        "Resumed HTML checks only the current request before it emits another page");
     }
     {
       unsigned pages = 0;
