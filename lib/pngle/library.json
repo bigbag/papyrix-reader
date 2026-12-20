@@ -1,0 +1,11 @@
+{
+  "name": "pngle",
+  "version": "1.0.2-papyrix.1",
+  "description": "Streaming PNG decoder",
+  "homepage": "https://github.com/kikuchan/pngle/tree/745944757fc3f7c75cc65bdd197ef20aa30ad72a",
+  "license": "MIT",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "src"
+  }
+}
