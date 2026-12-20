@@ -797,6 +797,29 @@ int main() {
     runner.expectEqual("firstsecond", text, "Retry includes the cancelled paragraph");
   }
   {
+    SdMan.registerFile(path, bookXml("<table><tr><th>Name</th><th>Value</th></tr>"
+                                     "<tr><td><strong>كتاب</strong></td><td>one two</td></tr>"
+                                     "<tr><td/><td>Three</td></tr></table><p>the end</p>"));
+    Fb2 table(path, "/cache");
+    runner.expectTrue(table.load(), "Open an FB2 table");
+    for (unsigned batch : {0u, 1u}) {
+      Fb2Parser parser(table, 0, renderer, config);
+      std::string text;
+      int leftToRight = 0;
+      for (int i = 0; i < 8 && parser.hasMoreContent(); ++i) {
+        if (!parser.parsePages([&](auto page) {
+          text += contents(*page);
+          for (const auto& line : page->elements) {
+            const auto& words = static_cast<const PageLine&>(*line).getTextBlock().getWords();
+            if (words.size() == 2 && words.front().xPos < words.back().xPos) ++leftToRight;
+          }
+        }, batch)) break;
+      }
+      runner.expectTrue(!parser.hasMoreContent() && text == "NameValueكتابonetwoThreetheend", "Read cells in row order");
+      runner.expectTrue(leftToRight == 2, "Do not carry Arabic direction into another cell or paragraph");
+    }
+  }
+  {
     SdMan.registerFile(path, bookXml("<title><p>Part</p></title><section><title><p>First</p></title><p>A</p></section>"
                                      "<section><p>B</p></section><section><title><p>" + std::string(255, 'Z') +
                                      "Я" + std::string(65536, 'Z') +

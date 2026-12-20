@@ -36,7 +36,7 @@ const char* stripNamespace(const char* name) {
   return local ? local + 1 : name;
 }
 
-const char* PARAGRAPH_TAGS[] = {"v", "text-author"};
+const char* PARAGRAPH_TAGS[] = {"v", "text-author", "th", "td"};
 constexpr int NUM_PARAGRAPH_TAGS = sizeof(PARAGRAPH_TAGS) / sizeof(PARAGRAPH_TAGS[0]);
 
 const char* BLOCK_TAGS[] = {"poem", "stanza", "cite", "epigraph", "annotation"};
@@ -599,6 +599,7 @@ void Fb2Parser::startNewTextBlock(TextBlock::BLOCK_STYLE style) {
     }
     makePages();
   }
+  if (!pendingImage_) isRtl_ = false;
   currentTextBlock_.reset(new ParsedText(style, config_.indentLevel, config_.hyphenation, true, isRtl_));
   windowStart_ = sourceEnd_;
   directionLocked_ = false;
