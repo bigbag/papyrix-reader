@@ -117,6 +117,23 @@ int main() {
   // ============================================
 
   {
+    const std::string gap(1100, ' ');
+    auto out = normalize("<input disabled\tclass" + gap + "=\n'intro' checked/>");
+    runner.expectEqual("<input disabled=\"\" class=\n'intro' checked=\"\"/>", out,
+                       "Keep attribute values across input blocks and expand adjacent boolean attributes");
+  }
+
+  {
+    std::string sample = "<!-- <![CDATA[ -->" + std::string(997, ' ') + "<pre><![CDATA[<input disabled/>";
+    sample.resize(2048, ']');
+    sample += "></pre>";
+    runner.expectEqual(sample + "<br />", normalize(sample + "<br>"),
+                       "Copy literal markup and resume normalization after a split CDATA terminator");
+    runner.expectEqual("<?sample <!-- ?><br />", normalize("<?sample <!-- ?><br>"),
+                       "Do not start a comment inside a processing instruction");
+  }
+
+  {
     auto out = normalize("<script defer></script>");
     runner.expectEqual("<script defer=\"\"></script>", out, "bool: defer normalized");
   }

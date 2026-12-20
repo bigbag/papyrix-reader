@@ -144,13 +144,17 @@ int main() {
 
   for (bool large : {false, true}) {
     SdMan.reset();
-    const std::string html = "<html><body>" + std::string(large ? 65536 : 0, ' ') + "<p>Read once</p></body></html>";
+    const std::string html = "<html><body>" + std::string(large ? 65536 : 0, ' ') +
+                             "<p class \t= 'intro'>Read once</p></body></html>";
     SdMan.registerFile(bookPath, storedChapter(html, "p { font-weight: bold; }"));
     auto epub = std::make_shared<Epub>(bookPath, "/lookup");
     unsigned opens = 0;
     SdMan.setReadObserver([&](const char* path) { if (std::string_view(path) == bookPath) ++opens; });
     runner.expectTrue(epub->load() && epub->prepareCssStyles(config.sourceFingerprint), "Load metadata and styles");
     runner.expectEq(4u, opens, "One open for the fingerprint, container, package and stylesheet each");
+    if (large) {
+      SdMan.registerFile(epub->getCachePath() + "/chapters/11_0.xhtml", "<html><p class=\"\" = 'intro'>");
+    }
     for (bool warm : {false, true}) {
       opens = 0;
       EpubChapterParser parser(epub, 0, renderer, config);
@@ -343,7 +347,7 @@ int main() {
     for (unsigned failure = 0; failure < 4; ++failure) {
       const uint32_t fingerprint = 100 + failure;
       const std::string finalPath =
-          epub->getCachePath() + "/chapters/" + std::to_string(fingerprint) + "_0.xhtml";
+          epub->getCachePath() + "/chapters/v2_" + std::to_string(fingerprint) + "_0.xhtml";
       FsFile interrupted = SdMan.open((finalPath + ".tmp").c_str(), O_WRONLY | O_CREAT | O_TRUNC);
       interrupted.write("<html>INTERRUPTED", 17);
       interrupted.close();

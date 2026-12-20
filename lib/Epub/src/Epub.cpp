@@ -650,7 +650,7 @@ bool Epub::prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::s
 
   const std::string directory = cachePath + "/chapters";
   const std::string finalPath =
-      directory + "/" + std::to_string(sourceFingerprint) + "_" + std::to_string(spineIndex) + ".xhtml";
+      directory + "/v2_" + std::to_string(sourceFingerprint) + "_" + std::to_string(spineIndex) + ".xhtml";
   if (sourceFingerprint != 0) {
     FsFile cached = SdMan.open(finalPath.c_str());
     if (!cached && SdMan.exists(finalPath.c_str())) SdMan.openFileForRead("EPUB", finalPath, cached);

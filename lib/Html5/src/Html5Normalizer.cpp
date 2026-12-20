@@ -19,7 +19,17 @@ constexpr size_t MAX_TAG_NAME_LENGTH = 8;
 constexpr size_t MAX_ATTR_NAME_LENGTH = 32;
 constexpr size_t BUFFER_SIZE = 1024;
 
-enum class State { Normal, InTagStart, InTagName, InTagAttrs, InQuote, InClosingTagName, InClosingTagRest };
+enum class State {
+  Normal,
+  InTagStart,
+  InTagName,
+  InTagAttrs,
+  InQuote,
+  InClosingTagName,
+  InClosingTagRest,
+  Declaration,
+  Literal
+};
 
 char toLowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; }
 
@@ -61,6 +71,9 @@ bool normalizeHtmlForXml(const std::string& inputPath, const std::string& output
   }
 
   State state = State::Normal;
+  const char* literalPrefix = nullptr;
+  char literalEnd = 0;
+  unsigned endCount = 0;
   char tagName[MAX_TAG_NAME_LENGTH + 1] = {0};
   size_t tagNameLen = 0;
   char closingTagWhitespace[8] = {0};
@@ -173,7 +186,10 @@ bool normalizeHtmlForXml(const std::string& inputPath, const std::string& output
             tagNameLen = 0;
             closingTagWsLen = 0;
           } else if (c == '!' || c == '?') {
-            state = State::Normal;
+            state = c == '!' ? State::Declaration : State::Literal;
+            literalEnd = '?';
+            endCount = 0;
+            literalPrefix = nullptr;
             if (!writeChar('<')) goto error;
             if (!writeChar(c)) goto error;
           } else if (std::isalpha(static_cast<unsigned char>(c))) {
@@ -187,6 +203,26 @@ bool normalizeHtmlForXml(const std::string& inputPath, const std::string& output
             if (!writeChar('<')) goto error;
             if (!writeChar(c)) goto error;
           }
+          break;
+
+        case State::Declaration:
+          if (!writeChar(c)) goto error;
+          if (!literalPrefix) {
+            literalPrefix = c == '-' ? "--" : "[CDATA[";
+            literalEnd = c == '-' ? '-' : ']';
+          }
+          if (c != *literalPrefix++) {
+            state = State::Normal;
+          } else if (!*literalPrefix) {
+            state = State::Literal;
+            endCount = 0;
+          }
+          break;
+
+        case State::Literal:
+          if (!writeChar(c)) goto error;
+          if (c == '>' && endCount >= (literalEnd == '?' ? 1u : 2u)) state = State::Normal;
+          endCount = c == literalEnd ? endCount + 1 : 0;
           break;
 
         case State::InTagName:
@@ -224,6 +260,10 @@ bool normalizeHtmlForXml(const std::string& inputPath, const std::string& output
           break;
 
         case State::InTagAttrs:
+          if (inAttrName && std::isspace(static_cast<unsigned char>(c))) break;
+          if (inAttrName && c != '=' && std::isspace(static_cast<unsigned char>(prevChar))) {
+            if (!flushBareAttr() || !writeChar(' ')) goto error;
+          }
           if (c == '"' || c == '\'') {
             if (inAttrName) {
               if (!flushBareAttr()) goto error;
@@ -261,11 +301,8 @@ bool normalizeHtmlForXml(const std::string& inputPath, const std::string& output
             if (attrNameLen < MAX_ATTR_NAME_LENGTH) {
               attrNameBuf[attrNameLen++] = c;
             }
-          } else if (std::isspace(static_cast<unsigned char>(c))) {
-            if (inAttrName) {
-              if (!flushBareAttr()) goto error;
-            }
-            if (!writeChar(c)) goto error;
+          } else if (inAttrName && c == '/') {
+            if (!flushBareAttr() || !writeChar(c)) goto error;
           } else {
             if (inAttrName) {
               if (!flushAttrNameRaw()) goto error;
