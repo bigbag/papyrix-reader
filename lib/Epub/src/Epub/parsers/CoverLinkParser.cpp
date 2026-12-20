@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "AttributeTokens.h"
+
 #define TAG "COVER_LINK"
 
 namespace {
@@ -39,24 +41,6 @@ const XML_Char* attributeValue(const XML_Char** atts, const char* nsUri, const c
     }
   }
   return nullptr;
-}
-
-bool hasToken(const XML_Char* value, const char* token) {
-  const size_t tokenLength = strlen(token);
-  const XML_Char* p = value;
-  while (*p) {
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
-      p++;
-    }
-    const XML_Char* start = p;
-    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
-      p++;
-    }
-    if (static_cast<size_t>(p - start) == tokenLength && strncmp(start, token, tokenLength) == 0) {
-      return true;
-    }
-  }
-  return false;
 }
 }  // namespace
 
@@ -185,7 +169,7 @@ void XMLCALL CoverLinkParser::startElement(void* userData, const XML_Char* name,
   if (self->landmarksMode) {
     if (isXhtmlName(name, "nav")) {
       const XML_Char* type = attributeValue(atts, EPUB_NAMESPACE, "type");
-      if (!self->insideLandmarks && type && hasToken(type, "landmarks")) {
+      if (!self->insideLandmarks && type && epub::hasToken(type, "landmarks")) {
         self->insideLandmarks = true;
         self->landmarksDepth = self->depth;
       }
@@ -193,7 +177,7 @@ void XMLCALL CoverLinkParser::startElement(void* userData, const XML_Char* name,
     }
     if (self->insideLandmarks && isXhtmlName(name, "a")) {
       const XML_Char* type = attributeValue(atts, EPUB_NAMESPACE, "type");
-      if (type && hasToken(type, "cover")) {
+      if (type && epub::hasToken(type, "cover")) {
         const XML_Char* href = attributeValue(atts, "", "href");
         if (!href) {
           href = attributeValue(atts, XLINK_NAMESPACE, "href");

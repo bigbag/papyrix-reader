@@ -5,6 +5,7 @@
 #include <Utf8.h>
 
 #include "../BookMetadataCache.h"
+#include "AttributeTokens.h"
 #include "ResourceHref.h"
 
 #define TAG "TOC_NAV"
@@ -91,7 +92,7 @@ void XMLCALL TocNavParser::startElement(void* userData, const XML_Char* name, co
   // Look for <nav epub:type="toc"> anywhere in body (or nested elements)
   if (self->state >= IN_BODY && strcmp(name, "nav") == 0) {
     for (int i = 0; atts[i]; i += 2) {
-      if ((strcmp(atts[i], "epub:type") == 0 || strcmp(atts[i], "type") == 0) && strcmp(atts[i + 1], "toc") == 0) {
+      if ((strcmp(atts[i], "epub:type") == 0 || strcmp(atts[i], "type") == 0) && epub::hasToken(atts[i + 1], "toc")) {
         self->state = IN_NAV_TOC;
         LOG_INF(TAG, "Found nav toc element");
         return;

@@ -288,7 +288,7 @@ int main() {
         "<item id='part' href='./part%20%23%2520.xhtml' media-type='application/xhtml+xml'/>"
         "<item id='external' href='https://example.org/extra' media-type='application/xhtml+xml'/>"
         "<item id='css' href='./style%201.css' media-type='text/css'/>" +
-        std::string(nav ? "<item id='toc' href='nav/nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>"
+        std::string(nav ? "<item id='toc' href='nav/nav.xhtml' media-type='application/xhtml+xml' properties='scripted&#9;nav'/>"
                         : "<item id='toc' href='nav/toc.ncx' media-type='application/x-dtbncx+xml'/>") +
         "</manifest><spine toc='toc'><itemref idref='first'/><itemref idref='external' linear='no'/>"
         "<itemref idref='part'/></spine>"
@@ -310,6 +310,22 @@ int main() {
                         "Resolve TOC paths from their own directory and decode the fragment separately");
       runner.expectEq(2, epub.getSpineIndexForTextReference(), "Match guide targets without their fragment");
     }
+  }
+
+  {
+    SdMan.reset();
+    EpubSpec spec = goodSpec("Token lists");
+    spec.withNcx = false;
+    spec.navOverride =
+        "<html xmlns:epub='http://www.idpf.org/2007/ops'><body>"
+        "<nav epub:type='other notoc'><ol><li><a href='ch1.xhtml'>Wrong</a></li></ol></nav>"
+        "<nav epub:type='other&#9;toc '><ol><li><a href='ch2.xhtml'>Second</a></li></ol></nav>"
+        "</body></html>";
+    SdMan.setFileData("/tokens.epub", makeEpub(spec));
+    Epub book("/tokens.epub", "/tokens");
+    runner.expectTrue(book.load() && book.getTocItemsCount() == 1 && book.getTocItem(0).title == "Second" &&
+                          book.getTocItem(0).spineIndex == 1,
+                      "Select a complete toc token and ignore matching suffixes");
   }
 
   // ======================== A. Low-heap first open, healthy recovery ========================

@@ -5,9 +5,8 @@
 #include <Serialization.h>
 #include <Utf8.h>
 
-#include <string_view>
-
 #include "../BookMetadataCache.h"
+#include "AttributeTokens.h"
 #include "ResourceHref.h"
 
 #define TAG "OPF"
@@ -15,19 +14,6 @@
 namespace {
 constexpr char MEDIA_TYPE_NCX[] = "application/x-dtbncx+xml";
 constexpr char itemCacheFile[] = "/.items.bin";
-
-bool hasToken(std::string_view values, const std::string_view token) {
-  while (!values.empty()) {
-    const size_t start = values.find_first_not_of(" \t\r\n");
-    if (start == std::string_view::npos) return false;
-    values.remove_prefix(start);
-    const size_t end = values.find_first_of(" \t\r\n");
-    if (values.substr(0, end) == token) return true;
-    if (end == std::string_view::npos) return false;
-    values.remove_prefix(end);
-  }
-  return false;
-}
 
 // Find the last valid UTF-8 boundary within maxLen bytes
 // Returns the safe length to use for truncation (may be less than maxLen)
@@ -269,16 +255,12 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
       }
     }
 
-    // EPUB 3: Check for nav document (properties contains "nav")
-    if (!properties.empty() && self->tocNavPath.empty()) {
-      // Properties is space-separated, check if "nav" is present as a word
-      if (properties == "nav" || properties.find("nav ") == 0 || properties.find(" nav") != std::string::npos) {
-        self->tocNavPath = href;
-        LOG_INF(TAG, "Found EPUB 3 nav document: %s", href.c_str());
-      }
+    if (self->tocNavPath.empty() && epub::hasToken(properties, "nav")) {
+      self->tocNavPath = href;
+      LOG_INF(TAG, "Found EPUB 3 nav document: %s", href.c_str());
     }
 
-    if (self->coverImageHref.empty() && hasToken(properties, "cover-image")) {
+    if (self->coverImageHref.empty() && epub::hasToken(properties, "cover-image")) {
       self->coverImageHref = href;
       if (self->coverItemHref.empty()) self->coverItemHref = href;
     }
