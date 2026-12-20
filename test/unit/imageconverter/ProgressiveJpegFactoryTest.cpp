@@ -4,6 +4,7 @@
 #include <TargetConfig.h>
 #include <esp_heap_caps.h>
 #include <freertos/task.h>
+#include <platform_stubs.h>
 
 #include <algorithm>
 #include <cassert>
@@ -136,9 +137,15 @@ int main() {
     ImageConvertConfig cancelled;
     cancelled.transientFailure = &cancelledTransient;
     cancelled.shouldAbort = [] { return true; };
+    const unsigned errors = testLogErrorCount;
     runner.expectFalse(ImageConverterFactory::convertToBmp("/input.jpg", "/output.bmp", cancelled),
                        "JPEG SOF scan cancellation stops conversion");
     runner.expectFalse(cancelledTransient, "JPEG SOF scan cancellation is not retryable");
+    runner.expectTrue(testLogErrorCount == errors, "cancelled JPEG detection is not a format error");
+    SdMan.setFailSeekAfter(3);
+    runner.expectFalse(ImageConverterFactory::convertToBmp("/input.jpg", "/output.bmp", cancelled),
+                       "abort with a failed JPEG position restore");
+    runner.expectTrue(cancelledTransient && testLogErrorCount > errors, "report the failed restore after a stop");
 #endif
     for (int fault = 0; fault < 4; ++fault) {
       FsFile input;
@@ -178,6 +185,26 @@ int main() {
                                                                        &transient),
                        "baseline JPEG scan cancellation stops conversion");
     runner.expectFalse(transient, "baseline JPEG scan cancellation is not retryable");
+  }
+  {
+    FsFile input;
+    std::string jpeg = fixture("black-baseline.jpg");
+    jpeg.insert(2, std::string("\xff\xe1\x04\x02", 4) + std::string(1024, 'x'));
+    input.setBuffer(jpeg);
+    FsFile output;
+    output.setBuffer("");
+    bool transient = false;
+    const unsigned errors = testLogErrorCount;
+    const auto stopAfterReadError = [&] {
+      if (input.getError()) return true;
+      if (input.position() == 512) input.setFailBufferReadAfter(gMockBufferReadCalls);
+      return false;
+    };
+    runner.expectFalse(JpegToBmpConverter::jpegFileToBmpStreamWithSize(input, output, 0, 0, stopAfterReadError,
+                                                                       &transient),
+                       "a JPEG refill fails inside a long APP segment");
+    runner.expectTrue(input.getError() && transient && testLogErrorCount > errors,
+                      "a late stop preserves the JPEG read error");
   }
 #if !PAPYRIX_TARGET_XTEINK_C3
   SdMan.reset();

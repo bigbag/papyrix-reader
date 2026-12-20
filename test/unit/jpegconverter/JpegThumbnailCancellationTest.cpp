@@ -60,17 +60,17 @@ int main() {
   runner.expectEq(-16, read32Signed(output, 22), "JPEG output is top-down at native height");
 
   SdMan.remove("/cover.bmp");
-  int checks = 0;
-  config.shouldAbort = [&checks]() { return ++checks >= 5; };
-  runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/cancelled.bmp", config),
-                     "JPEG refill cancellation stops conversion");
-  runner.expectFalse(SdMan.exists("/cancelled.bmp"), "cancelled JPEG is not published");
-  runner.expectFalse(SdMan.exists("/cancelled.bmp.part"), "cancelled JPEG partial is removed");
-
-  config.shouldAbort = []() { return true; };
-  runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/scan-cancelled.bmp", config),
-                     "JPEG marker scan cancellation stops conversion");
-  runner.expectFalse(SdMan.exists("/scan-cancelled.bmp"), "scan-cancelled JPEG is not published");
+  // Cancel during the marker scan, decoder setup, row conversion, and MCU refill.
+  for (int stop : {1, 3, 4, 5}) {
+    int checks = 0;
+    const unsigned errors = testLogErrorCount;
+    config.shouldAbort = [&] { return ++checks == stop; };
+    runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/cancelled.bmp", config),
+                       "JPEG cancellation stops conversion");
+    runner.expectTrue(checks == stop && testLogErrorCount == errors, "JPEG cancellation is not a decode error");
+    runner.expectFalse(SdMan.exists("/cancelled.bmp"), "cancelled JPEG is not published");
+    runner.expectFalse(SdMan.exists("/cancelled.bmp.part"), "cancelled JPEG partial is removed");
+  }
 
   config.shouldAbort = nullptr;
   FsFile input;
@@ -82,10 +82,12 @@ int main() {
   runner.expectTrue(outputFile.getBuffer().empty(), "decoder workspace allocation failure writes no output");
   testResetLargestFreeBlock();
 
+  const unsigned errors = testLogErrorCount;
   testSetLargestFreeBlock(sizeof(pjpeg_decoder_t));
   runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/oom.bmp", config),
                      "unsafe JPEG working set is refused");
   testResetLargestFreeBlock();
+  runner.expectTrue(testLogErrorCount > errors, "report a real JPEG allocation failure");
   runner.expectFalse(SdMan.exists("/oom.bmp"), "OOM JPEG is not published");
   runner.expectTrue(ImageConverterFactory::convertToBmp("/cover.img", "/after-oom.bmp", config),
                     "JPEG conversion recovers after workspace allocation failure");

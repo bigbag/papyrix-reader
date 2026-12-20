@@ -285,15 +285,30 @@ bool ImageConverterFactory::convertToBmp(const std::string& inputPath, const std
     return false;
   }
 
-  const ImageFormat format = ::detectFormat(inputFile, config.transientFailure);
+  bool cancelled = false;
+  bool localFailure = false;
+  bool& transient = config.transientFailure ? *config.transientFailure : localFailure;
+  ImageConvertConfig decode{config.maxWidth, config.maxHeight, config.oneBit, config.requireDithering,
+                            config.logTag,   nullptr,          &transient};
+  if (config.shouldAbort) {
+    decode.shouldAbort = [&] {
+      cancelled = cancelled || config.shouldAbort();
+      return cancelled;
+    };
+  }
+
+  const ImageFormat format = ::detectFormat(inputFile, &transient);
   ImageConverter* converter = converterForFormat(format);
 #if PAPYRIX_CAP_PROGRESSIVE_JPEG
-  if (format == ImageFormat::Jpeg)
-    converter = selectJpegConverter(inputFile, config.shouldAbort, config.transientFailure);
+  if (format == ImageFormat::Jpeg) converter = selectJpegConverter(inputFile, decode.shouldAbort, &transient);
 #endif
   if (!converter) {
     inputFile.close();
-    LOG_ERR(config.logTag, "Unsupported image format: %s", inputPath.c_str());
+    if (transient) {
+      LOG_ERR(config.logTag, "Failed to read image header: %s", inputPath.c_str());
+    } else if (!cancelled) {
+      LOG_ERR(config.logTag, "Unsupported image format: %s", inputPath.c_str());
+    }
     return false;
   }
 
@@ -305,19 +320,19 @@ bool ImageConverterFactory::convertToBmp(const std::string& inputPath, const std
   if (!SdMan.openFileForWrite(config.logTag, partPath, outputFile)) {
     inputFile.close();
     LOG_ERR(config.logTag, "Failed to create output file: %s", partPath.c_str());
-    if (config.transientFailure) *config.transientFailure = true;
+    transient = true;
     return false;
   }
 
-  const bool converted = converter->convert(inputFile, outputFile, config);
+  const bool converted = converter->convert(inputFile, outputFile, decode);
   const bool success = converted && outputFile.sync();
-  if (converted && !success && config.transientFailure) *config.transientFailure = true;
+  if (converted && !success) transient = true;
 
   inputFile.close();
   outputFile.close();
 
   if (!success) {
-    LOG_ERR(config.logTag, "Failed to convert %s to BMP", converter->formatName());
+    if (transient || !cancelled) LOG_ERR(config.logTag, "Failed to convert %s to BMP", converter->formatName());
     SdMan.remove(partPath.c_str());
     return false;
   }

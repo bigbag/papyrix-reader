@@ -276,9 +276,7 @@ bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWid
   bool decoderOutOfMemory = false;
 
   while (true) {
-    const bool abortRequested = shouldAbort && shouldAbort();
-    if (ctx.aborted || ctx.initFailed || abortRequested) {
-      ctx.aborted = ctx.aborted || abortRequested;
+    if (ctx.aborted || ctx.initFailed || (shouldAbort && shouldAbort())) {
       success = false;
       break;
     }
@@ -314,7 +312,6 @@ bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWid
 
   pngle_destroy(pngle);
 
-  ctx.aborted = ctx.aborted || (shouldAbort && shouldAbort());
   const bool complete =
       success && ctx.headerWritten && !ctx.initFailed && !ctx.aborted && ctx.currentOutY == ctx.outHeight;
   if (!complete) {
@@ -322,6 +319,7 @@ bool pngFileToBmpStreamInternal(FsFile& pngFile, Print& bmpOut, int targetMaxWid
       *transientFailure = true;
     return false;
   }
+  if (shouldAbort && shouldAbort()) return false;
 
   LOG_INF(TAG, "Successfully converted PNG to BMP (%dx%d)", ctx.outWidth, ctx.outHeight);
   return true;

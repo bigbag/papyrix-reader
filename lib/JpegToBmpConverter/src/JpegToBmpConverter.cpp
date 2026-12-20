@@ -23,6 +23,7 @@ struct JpegReadContext {
   size_t bufferFilled;
   const std::function<bool()>* shouldAbort;
   bool aborted;
+  bool readFailed;
 };
 
 // ============================================================================
@@ -167,7 +168,8 @@ unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const un
                                                    unsigned char* pBytes_actually_read, void* pCallback_data) {
   auto* context = static_cast<JpegReadContext*>(pCallback_data);
 
-  if (!context || !context->file) {
+  *pBytes_actually_read = 0;
+  if (!context || !context->file || context->aborted || context->readFailed) {
     return PJPG_STREAM_READ_ERROR;
   }
   if (context->shouldAbort && *context->shouldAbort && (*context->shouldAbort)()) {
@@ -182,8 +184,8 @@ unsigned char JpegToBmpConverter::jpegReadCallback(unsigned char* pBuf, const un
     context->bufferPos = 0;
 
     if (context->bufferFilled == 0) {
-      *pBytes_actually_read = 0;
-      return bytesRead < 0 ? PJPG_STREAM_READ_ERROR : 0;
+      context->readFailed = bytesRead < 0;
+      return context->readFailed ? PJPG_STREAM_READ_ERROR : 0;
     }
   }
 
@@ -226,6 +228,7 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
       .bufferFilled = 0,
       .shouldAbort = &shouldAbort,
       .aborted = false,
+      .readFailed = false,
   };
 
   RuntimeState<pjpeg_decoder_t> decoder;
@@ -238,9 +241,10 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
   pjpeg_image_info_t imageInfo;
   const unsigned char status =
       pjpeg_decode_init(decoder.get(), &imageInfo, jpegReadCallback, &context, PJPG_GRAYSCALE_ONLY);
-  if (status != 0 || context.aborted) {
+  if (context.aborted) return false;
+  if (status != 0) {
     LOG_ERR(TAG, "JPEG decode init failed with error code: %d", status);
-    if (transientFailure && status == PJPG_STREAM_READ_ERROR && !context.aborted) *transientFailure = true;
+    if (transientFailure && status == PJPG_STREAM_READ_ERROR) *transientFailure = true;
     return false;
   }
 
@@ -416,13 +420,14 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternal(FsFile& jpegFile, Print& bm
     // Decode one row of MCUs
     for (int mcuX = 0; mcuX < imageInfo.m_MCUSPerRow; mcuX++) {
       const unsigned char mcuStatus = pjpeg_decode_mcu(decoder.get());
+      if (context.aborted) return false;
       if (mcuStatus != 0) {
         if (mcuStatus == PJPG_NO_MORE_BLOCKS) {
           LOG_ERR(TAG, "Unexpected end of blocks at MCU (%d, %d)", mcuX, mcuY);
         } else {
           LOG_ERR(TAG, "JPEG decode MCU failed at (%d, %d) with error code: %d", mcuX, mcuY, mcuStatus);
         }
-        if (transientFailure && mcuStatus == PJPG_STREAM_READ_ERROR && !context.aborted) *transientFailure = true;
+        if (transientFailure && mcuStatus == PJPG_STREAM_READ_ERROR) *transientFailure = true;
         return false;
       }
 

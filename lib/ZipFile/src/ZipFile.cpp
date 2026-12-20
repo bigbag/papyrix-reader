@@ -676,7 +676,7 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
       if (shouldAbort && ++chunkCounter >= YIELD_CHUNK_INTERVAL) {
         chunkCounter = 0;
         if (shouldAbort()) {
-          LOG_ERR(TAG, "Stored stream extraction aborted");
+          LOG_DBG(TAG, "Stored stream extraction aborted");
           if (!arenaBacked) free(buffer);
           return StreamReadResult::Aborted;
         }
@@ -763,7 +763,7 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
       if (shouldAbort && ++chunkCounter >= YIELD_CHUNK_INTERVAL) {
         chunkCounter = 0;
         if (shouldAbort()) {
-          LOG_ERR(TAG, "Deflated stream extraction aborted");
+          LOG_DBG(TAG, "Deflated stream extraction aborted");
           result = StreamReadResult::Aborted;
           break;
         }

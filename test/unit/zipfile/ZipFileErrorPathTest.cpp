@@ -23,6 +23,7 @@
 #include "HardwareSerial.h"
 #include "SDCardManager.h"
 #include "SdFat.h"
+#include "platform_stubs.h"
 
 // Include ZipFile header
 #include "ZipFile.h"
@@ -339,25 +340,28 @@ int main() {
     runner.expectEq<size_t>(0, arena.used(), "deflated fallback releases partial arena allocations");
   }
 
-  {
+  for (bool stored : {false, true}) {
     SdMan.reset();
-    const std::string path = "/deflated-abort.zip";
-    SdMan.setFileData(path, createDeflatedZip("chapter.xhtml"));
+    const std::string path = "/abort.zip";
+    SdMan.setFileData(path, stored ? createStoredZip("chapter.xhtml", std::string(1040, 'x'))
+                                   : createDeflatedZip("chapter.xhtml"));
     ZipFile zip(path);
     MockPrint output;
     uint8_t bytes[33024] = {};
     BuildArena arena(bytes, sizeof(bytes));
     size_t usedOnAbort = 0;
+    const unsigned errors = testLogErrorCount;
     const auto result = zip.readFileToStreamDetailed("chapter.xhtml", output, 8, nullptr, [&] {
       if (output.data().empty()) return false;
       usedOnAbort = arena.used();
       return true;
     }, &arena);
-    runner.expectTrue(result == StreamReadResult::Aborted, "deflated extraction aborts");
-    runner.expectTrue(!output.data().empty(), "deflated abort occurs after output starts");
-    runner.expectTrue(usedOnAbort > 0, "deflated abort uses arena");
-    runner.expectEq<uint32_t>(0, arena.fallbackCount(), "deflated abort avoids fallback");
-    runner.expectEq<size_t>(0, arena.used(), "deflated abort releases arena");
+    runner.expectTrue(result == StreamReadResult::Aborted, "stream extraction aborts");
+    runner.expectTrue(testLogErrorCount == errors, "stream cancellation is not a ZIP error");
+    runner.expectTrue(!output.data().empty(), "stream abort occurs after output starts");
+    runner.expectTrue(usedOnAbort > 0, "stream abort uses arena");
+    runner.expectEq<uint32_t>(0, arena.fallbackCount(), "stream abort avoids fallback");
+    runner.expectEq<size_t>(0, arena.used(), "stream abort releases arena");
   }
 
   {
@@ -368,8 +372,10 @@ int main() {
     MockPrint output;
     uint8_t bytes[33024] = {};
     BuildArena arena(bytes, sizeof(bytes));
+    const unsigned errors = testLogErrorCount;
     const auto result = zip.readFileToStreamDetailed("chapter.xhtml", output, 64, nullptr, nullptr, &arena);
     runner.expectTrue(result == StreamReadResult::SizeMismatch, "deflated size mismatch is reported");
+    runner.expectTrue(testLogErrorCount > errors, "report a real ZIP size mismatch");
     runner.expectEq<size_t>(0, arena.used(), "deflated size mismatch releases arena");
   }
 

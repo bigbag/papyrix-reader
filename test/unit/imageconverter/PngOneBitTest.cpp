@@ -116,6 +116,14 @@ int main() {
     runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/read-error.bmp", config),
                        "PNG input read error fails conversion");
     runner.expectTrue(transient, "PNG input read error reports a transient failure");
+    SdMan.reset();
+    SdMan.registerFile("/cover.img", kPngSource);
+    SdMan.setFailBufferReadAfter(2);
+    const unsigned errors = testLogErrorCount;
+    config.shouldAbort = [] { return gMockBufferReadCalls > 2; };
+    runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/read-error.bmp", config),
+                       "a late stop cannot publish a failed PNG");
+    runner.expectTrue(transient && testLogErrorCount > errors, "a late stop preserves the PNG read error");
     FsFile input;
     input.setBuffer(kPngSource);
     input.setFailBufferReadAfter(0);
@@ -226,11 +234,13 @@ int main() {
   config.transientFailure = &cancellationTransient;
   int checks = 0;
   config.shouldAbort = [&checks]() { return ++checks >= 3; };
+  const unsigned errors = testLogErrorCount;
   runner.expectFalse(ImageConverterFactory::convertToBmp("/cover.img", "/cancelled.bmp", config),
                      "final-feed cancellation rejects PNG output");
   runner.expectFalse(SdMan.exists("/cancelled.bmp"), "cancelled PNG is not published");
   runner.expectFalse(SdMan.exists("/cancelled.bmp.part"), "cancelled PNG partial is removed");
   runner.expectFalse(cancellationTransient, "PNG cancellation is not a transient failure");
+  runner.expectTrue(testLogErrorCount == errors, "PNG cancellation is not a conversion error");
 
   return runner.allPassed() ? 0 : 1;
 }
