@@ -102,7 +102,7 @@ void appendPage(Snapshot& result, const Page& page) {
   }
 }
 
-void registerImage(const std::string& cachePath, const std::string& href = "OEBPS/pic.png") {
+void registerImage(const std::string& cachePath, const RenderConfig& config, const std::string& href = "OEBPS/pic.png") {
   constexpr unsigned pixels = 60 * 40;
   std::string bmp(54 + pixels, '\0');
   auto put = [&](size_t offset, unsigned value, unsigned bytes) {
@@ -118,7 +118,9 @@ void registerImage(const std::string& cachePath, const std::string& href = "OEBP
   put(26, 1, 2);
   put(28, 24, 2);
   put(34, pixels, 4);
-  SdMan.registerFile(cachePath + "/" + std::to_string(std::hash<std::string>{}(href)) + ".bmp", bmp);
+  SdMan.registerFile(cachePath + "/" + std::to_string(std::hash<std::string>{}(href)) + "_" +
+                         std::to_string(config.viewportWidth) + "x" + std::to_string(config.viewportHeight) + ".bmp",
+                     bmp);
 }
 
 class TimedEpubParser : public EpubChapterParser {
@@ -177,18 +179,18 @@ int main() {
     runner.expectTrue(epub->load(), "Image reflow book loads");
     const std::string images = epub->getCachePath() + "/images";
     const auto bmp = [&](const char* href) {
-      return images + "/" + std::to_string(std::hash<std::string>{}(href)) + ".bmp";
+      return images + "/" + std::to_string(std::hash<std::string>{}(href)) + "_400x64.bmp";
     };
     SdMan.registerFile(bmp("OEBPS/pic.png"), "incomplete");
-    registerImage(images, "OEBPS/next.png");
-    registerImage(images, "OEBPS/last.png");
+    registerImage(images, small, "OEBPS/next.png");
+    registerImage(images, small, "OEBPS/last.png");
     const std::string path = epub->getCachePath() + "/turn.bin";
     EpubChapterParser parser(epub, 0, renderer, small, images);
     PageCache original(path);
     runner.expectTrue(original.create(parser, small, 1) && original.isPartial(),
                       "Cache a mixed-script placeholder before the next image");
     parser.reset();
-    registerImage(images);
+    registerImage(images, small);
     PageCache resumed(path);
     PageCache::PageTurn turn;
     runner.expectTrue(resumed.load(small) && resumed.create(parser, small, 4, 0, nullptr, false, &turn),
@@ -224,7 +226,7 @@ int main() {
     runner.expectTrue(epub->load(), "Create native spine metadata");
     runner.expectTrue(epub->load(false), "Load native spine metadata");
     const std::string images = epub->getCachePath() + "/images";
-    registerImage(images);
+    registerImage(images, config);
 
     Snapshot reference;
     std::string referenceWords;

@@ -116,26 +116,7 @@ Some EPUBs put images in as base64 data URIs:
 
 Images use `<device-cache>/epub_<hash>/images/` on the SD card. The [device cache root](device-specifications.md#storage) depends on the device.
 
-```
-<device-cache>/
-└── epub_12345678/
-    └── images/
-        ├── a1b2c3d4.bmp      # Converted image
-        ├── e5f6g7h8.bmp      # Another converted image
-        └── i9j0k1l2.failed   # Permanent failure marker (one byte: 1)
-```
-
-### Filename Generation
-
-Cache filenames use an FNV-1a hash of the resolved image path:
-- Input: Full path in the EPUB (for example, `OEBPS/images/cover.jpg`)
-- Output: 8-character hex hash (for example, `a1b2c3d4.bmp`)
-
-The cache:
-
-- Reuses one BMP for repeated references to the same resolved image path.
-- Uses filenames that need no path escaping.
-- Uses fixed-length filenames.
+The reader saves a separate copy for each reading area size. After you rotate the screen, the image fits the new reading area. If you rotate back, the reader can reuse the first copy.
 
 ### Extraction and Conversion Retry
 

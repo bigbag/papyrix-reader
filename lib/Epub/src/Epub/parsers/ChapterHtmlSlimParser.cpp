@@ -1418,10 +1418,11 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
   // Resolve relative path from chapter base
   std::string resolvedPath = FsHelpers::normalisePath(chapterBasePath + src);
 
-  // Generate cache filename from hash
-  size_t srcHash = std::hash<std::string>{}(resolvedPath);
-
-  std::string cachedBmpPath = imageCachePath + "/" + std::to_string(srcHash) + ".bmp";
+  const size_t srcHash = std::hash<std::string>{}(resolvedPath);
+  char filename[40];
+  snprintf(filename, sizeof(filename), "/%zu_%ux%u.bmp", srcHash, static_cast<unsigned>(config.viewportWidth),
+           static_cast<unsigned>(config.viewportHeight));
+  std::string cachedBmpPath = imageCachePath + filename;
 
   // Check if already cached
   if (SdMan.exists(cachedBmpPath.c_str())) {

@@ -221,7 +221,7 @@ EPUB files use a more complex cache format in `<device-cache>/epub_<hash>/`. The
 ### Image Cache (`images/` subdirectory)
 
 Inline images are converted to BMP and cached:
-- `<hash>.bmp` — Converted image (FNV-1a hash of resolved image path)
+- `<hash>_<width>x<height>.bmp` — Converted image for the specified reading area, in pixels.
 - `<hash>.failed` — One-byte permanent failure marker. Legacy untyped markers are removed and retried.
 
 Marker read or write failures request a section rebuild. They do not establish a permanent image failure.

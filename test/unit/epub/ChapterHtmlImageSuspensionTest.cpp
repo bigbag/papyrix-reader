@@ -39,7 +39,7 @@ const auto glyphs = [] {
 const EpdUnicodeInterval intervals[] = {{32, 126, 0}};
 const EpdFontData fontData = {nullptr, glyphs.data(), intervals, 1, 14, 10, 3, false};
 
-void cacheImage(const std::string& source, unsigned height) {
+void cacheImage(const std::string& source, unsigned height, unsigned viewportWidth = 300) {
   constexpr unsigned width = 20;
   const unsigned pixels = ((width * 3 + 3) / 4) * 4 * height;
   std::string bmp(54 + pixels, '\0');
@@ -57,7 +57,9 @@ void cacheImage(const std::string& source, unsigned height) {
   put(28, 24, 2);
   put(34, pixels, 4);
   const auto path = FsHelpers::normalisePath("/book/" + source);
-  SdMan.registerFile(std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(path)) + ".bmp", bmp);
+  SdMan.registerFile(std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(path)) + "_" +
+                         std::to_string(viewportWidth) + "x120.bmp",
+                     bmp);
 }
 
 std::string filler(unsigned count, bool inset = false) {
@@ -273,6 +275,7 @@ int main() {
     RenderConfig narrow = config;
     narrow.hyphenation = true;
     narrow.viewportWidth = 90;
+    cacheImage("tall.png", 90, narrow.viewportWidth);
     const std::string markup =
         "<img src='recover.png' alt='例 hyphen&#173;ated&#173;description'/><p>A</p><img src='tall.png'/>";
     Pages failed;
@@ -280,7 +283,7 @@ int main() {
                             [](const std::string&, Print&, size_t, BuildArena*) { return StreamReadResult::ReadError; }),
                       "mixed-script placeholder suspends and resumes");
     for (unsigned height : {1u, 90u}) {
-      cacheImage("recover.png", height);
+      cacheImage("recover.png", height, narrow.viewportWidth);
       Pages recovered;
       runner.expectTrue(parse(renderer, narrow, markup, 1, recovered), "decorative and visible images recover");
       runner.expectTrue(failed.size() >= 2 && recovered.size() >= 2 && failed.front()->sourceEnd > 0 &&
@@ -409,6 +412,26 @@ int main() {
     std::ifstream fixture(TEST_JPEG_FIXTURE, std::ios::binary);
     const std::string jpeg((std::istreambuf_iterator<char>(fixture)), std::istreambuf_iterator<char>());
     runner.expectTrue(!jpeg.empty(), "real JPEG fixture is available");
+    SdMan.registerFile("book/rotate.jpg", jpeg);
+    unsigned rotationExtractions = 0;
+    for (bool portrait : {true, false, true}) {
+      RenderConfig rotated = config;
+      rotated.viewportWidth = portrait ? 50 : 100;
+      rotated.viewportHeight = portrait ? 100 : 50;
+      Pages pages;
+      const auto extract = [&](const std::string& path, Print& out, size_t chunk, BuildArena* scratch) {
+        ++rotationExtractions;
+        return readStoredFile(path, out, chunk, scratch);
+      };
+      runner.expectTrue(parse(renderer, rotated, "<img src='rotate.jpg'/>", 1, pages, extract),
+                        "Read an illustration after rotation");
+      int16_t x, y, w, h;
+      runner.expectTrue(pages.size() == 1 && pages.front()->getImageBoundingBox(x, y, w, h) &&
+                            (portrait ? w == rotated.viewportWidth : h == rotated.viewportHeight) &&
+                            w <= rotated.viewportWidth && h <= rotated.viewportHeight,
+                        "The converted image fits the current viewport");
+    }
+    runner.expectEq(2u, rotationExtractions, "Reuse the first conversion after rotating back");
     FsFile jpegInput;
     jpegInput.setBuffer(jpeg);
     FsFile limitedOutput;
@@ -435,7 +458,7 @@ int main() {
         const std::string source = "cached-read-" + std::to_string(fault) + (existing ? ".png" : ".jpg");
         const auto resolved = FsHelpers::normalisePath("/book/" + source);
         const auto bmpPath =
-            std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + ".bmp";
+            std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + "_300x120.bmp";
         const std::string label = source + " ";
         if (existing) {
           cacheImage(source, 40);
@@ -644,7 +667,7 @@ int main() {
     for (int damage = 0; damage < 2; ++damage) {
       const std::string source = "corrupt-cache-" + std::to_string(damage) + ".jpg";
       const auto resolved = FsHelpers::normalisePath("/book/" + source);
-      const auto bmpPath = std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + ".bmp";
+      const auto bmpPath = std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + "_300x120.bmp";
       SdMan.registerFile("book/" + source, jpeg);
       if (damage == 0) {
         SdMan.registerFile(bmpPath, "BM");
@@ -939,7 +962,7 @@ int main() {
     {
       const std::string source = "late-cancel.jpg";
       const auto resolved = FsHelpers::normalisePath("/book/" + source);
-      const std::string bmp = std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + ".bmp";
+      const std::string bmp = std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(resolved)) + "_300x120.bmp";
       SdMan.registerFile("book/" + source, jpeg);
       SdMan.registerFile(CHAPTER, "<html><body><img src=\"" + source + "\"/></body></html>");
       Pages pages;

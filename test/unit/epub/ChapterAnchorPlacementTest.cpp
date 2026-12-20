@@ -58,7 +58,7 @@ void cacheImage(const std::string& source, unsigned height) {
   put(28, 24, 2);
   put(34, pixels, 4);
   const auto path = FsHelpers::normalisePath("/book/" + source);
-  SdMan.registerFile(std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(path)) + ".bmp", bmp);
+  SdMan.registerFile(std::string(CACHE) + "/" + std::to_string(std::hash<std::string>{}(path)) + "_300x120.bmp", bmp);
 }
 
 std::string filler(unsigned count) {
