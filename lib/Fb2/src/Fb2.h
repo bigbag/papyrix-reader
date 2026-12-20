@@ -61,14 +61,10 @@ class Fb2 {
 
   // Metadata extraction state
   bool inBookTitle = false;
-  bool inFirstName = false;
-  bool inLastName = false;
   bool inAuthor = false;
   bool inTitleInfo = false;
   bool inCoverPage = false;
   bool inLang = false;
-  std::string currentAuthorFirst;
-  std::string currentAuthorLast;
 
   // Body tracking (for TOC section counting)
   bool inBody = false;

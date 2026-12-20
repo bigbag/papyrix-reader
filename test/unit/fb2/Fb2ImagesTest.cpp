@@ -228,6 +228,31 @@ int main() {
       runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }, 1), "resume the final XML block");
     runner.expectTrue(!parser.hasMoreContent() && text == "A#B", "render the image after a deferred XML token");
   }
+  for (bool longName : {false, true}) {
+    auto xml = bookXml("<p>Text</p>");
+    const std::string authors = longName
+        ? "<author><nickname>" + std::string(127, 'A') + "ЯZ</nickname></author>"
+        : "<author><first-name>Лев</first-name><middle-name>Никол&#1072;евич</middle-name>"
+          "<last-name>Толстой</last-name><nickname>Alias</nickname></author>"
+          "<author><nickname>  Anonymous  </nickname></author>";
+    xml.insert(xml.find("<book-title>"), authors);
+    SdMan.registerFile(path, xml);
+    const auto expected = longName ? std::string(127, 'A') : std::string("Лев Николаевич Толстой, Anonymous");
+    Fb2 home(path, "/cache"), bookWithAuthors(path, "/cache"), warm(path, "/cache");
+    runner.expectTrue(home.loadMetadataOnly() && home.getAuthor() == expected, "Read full names and pen names on Home");
+    runner.expectTrue(bookWithAuthors.load() && bookWithAuthors.getAuthor() == expected &&
+                          warm.load() && warm.getAuthor() == expected, "Cache complete author names on UTF-8 boundaries");
+  }
+  for (const auto* extra : {"</nickname></author><author><nickname>李", "    Lee", "    &#76;ee"}) {
+    const std::string firstName(125, 'A');
+    auto xml = bookXml("<p>Text</p>");
+    xml.insert(xml.find("<book-title>"), "<author><nickname>" + firstName + extra +
+               "</nickname></author><author><nickname>Bob</nickname></author>");
+    SdMan.registerFile(path, xml);
+    Fb2 names(path, "/cache"), warm(path, "/cache");
+    runner.expectTrue(names.load() && names.getAuthor() == firstName && warm.loadMetadataOnly() &&
+                          warm.getAuthor() == firstName, "Stop at the first name that cannot fit");
+  }
   {
     SdMan.registerFile(path, "<!DOCTYPE FictionBook [<!ENTITY pair '<section><title><p>Part</p></title>"
                              "<section><p>A</p><binary>AA==</binary></section><section/><section><p>B</p></section></section>"

@@ -83,6 +83,14 @@ struct Fb2::Scan {
   int binaryDepth = 0;
   size_t bomSkip = 0;
   uint32_t introStart = 0;
+  static constexpr size_t kAuthorBytes = 128;
+  struct NamePart {
+    std::string text;
+    bool truncated = false;
+  };
+  NamePart first, middle, last, nickname;
+  NamePart* namePart = nullptr;
+  bool authorsFull = false;
   bool legacyDeclaration = false;
   bool useDeclaration = false;
   FsFile index;
@@ -237,14 +245,17 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
   if (strcmp(tag, "book-title") == 0 && self->inTitleInfo) {
     self->inBookTitle = true;
     self->title.clear();
-  } else if (strcmp(tag, "author") == 0 && self->inTitleInfo) {
+  } else if (strcmp(tag, "author") == 0 && self->inTitleInfo && !scan.authorsFull) {
     self->inAuthor = true;
-    self->currentAuthorFirst.clear();
-    self->currentAuthorLast.clear();
-  } else if (strcmp(tag, "first-name") == 0 && self->inAuthor) {
-    self->inFirstName = true;
-  } else if (strcmp(tag, "last-name") == 0 && self->inAuthor) {
-    self->inLastName = true;
+    for (auto* part : {&scan.first, &scan.middle, &scan.last, &scan.nickname}) {
+      part->text.clear();
+      part->truncated = false;
+    }
+  } else if (self->inAuthor) {
+    if (strcmp(tag, "first-name") == 0) scan.namePart = &scan.first;
+    if (strcmp(tag, "middle-name") == 0) scan.namePart = &scan.middle;
+    if (strcmp(tag, "last-name") == 0) scan.namePart = &scan.last;
+    if (strcmp(tag, "nickname") == 0) scan.namePart = &scan.nickname;
   } else if (strcmp(tag, "lang") == 0 && self->inTitleInfo) {
     self->inLang = true;
     self->language.clear();
@@ -352,31 +363,30 @@ void XMLCALL Fb2::endElement(void* userData, const XML_Char* name) {
 
   if (strcmp(tag, "book-title") == 0) {
     self->inBookTitle = false;
-  } else if (strcmp(tag, "first-name") == 0) {
-    self->inFirstName = false;
-  } else if (strcmp(tag, "last-name") == 0) {
-    self->inLastName = false;
+  } else if (scan.namePart) {
+    auto& part = scan.namePart->text;
+    part.erase(part.find_last_not_of(" \r\n\t") + 1);
+    scan.namePart = nullptr;
   } else if (strcmp(tag, "author") == 0 && self->inAuthor) {
-    // Combine first and last name for author
-    std::string fullAuthor;
-    if (!self->currentAuthorFirst.empty()) {
-      fullAuthor = self->currentAuthorFirst;
-      if (!self->currentAuthorLast.empty()) {
-        fullAuthor += " ";
-      }
+    auto& authors = self->author;
+    const bool named = !scan.first.text.empty() || !scan.middle.text.empty() || !scan.last.text.empty();
+    const char* separator = authors.empty() ? "" : ", ";
+    for (const auto* part : {&scan.first, &scan.middle, &scan.last, &scan.nickname}) {
+      const auto& text = part->text;
+      if (text.empty() || (named && part == &scan.nickname)) continue;
+      const auto available = Scan::kAuthorBytes - authors.size();
+      const size_t space = strlen(separator);
+      size_t n = available > space ? std::min(available - space, text.size()) : 0;
+      while (n && n < text.size() && (static_cast<unsigned char>(text[n]) & 0xc0) == 0x80) --n;
+      scan.authorsFull = part->truncated || n < text.size();
+      while (n && isspace(static_cast<unsigned char>(text[n - 1]))) --n;
+      if (!n) break;
+      authors += separator;
+      authors.append(text, 0, n);
+      if (scan.authorsFull) break;
+      separator = " ";
     }
-    fullAuthor += self->currentAuthorLast;
-
-    if (!fullAuthor.empty()) {
-      if (!self->author.empty()) {
-        self->author += ", ";
-      }
-      self->author += fullAuthor;
-    }
-
     self->inAuthor = false;
-    self->currentAuthorFirst.clear();
-    self->currentAuthorLast.clear();
   } else if (strcmp(tag, "lang") == 0 && self->inLang) {
     self->inLang = false;
   } else if (strcmp(tag, "coverpage") == 0) {
@@ -429,10 +439,17 @@ void XMLCALL Fb2::characterData(void* userData, const XML_Char* s, int len) {
     self->title.append(s, len);
   } else if (self->inLang) {
     self->language.append(s, len);
-  } else if (self->inFirstName) {
-    self->currentAuthorFirst.append(s, len);
-  } else if (self->inLastName) {
-    self->currentAuthorLast.append(s, len);
+  } else if (scan.namePart && !scan.namePart->truncated) {
+    auto& part = scan.namePart->text;
+    std::string_view text(s, len);
+    if (part.empty()) {
+      const auto start = text.find_first_not_of(" \r\n\t");
+      if (start == std::string_view::npos) return;
+      text.remove_prefix(start);
+    }
+    const auto count = std::min(text.size(), Scan::kAuthorBytes + 1 - part.size());
+    part.append(text.data(), count);
+    scan.namePart->truncated = text.find_first_not_of(" \r\n\t", count) != std::string_view::npos;
   }
 }
 
@@ -454,9 +471,7 @@ bool Fb2::parseXmlStream(bool* indexed) {
     bodyCount_ = 0;
     inBody = inSectionTitle_ = false;
     inTitleInfo = inBookTitle = inLang = inCoverPage = false;
-    inAuthor = inFirstName = inLastName = false;
-    currentAuthorFirst.clear();
-    currentAuthorLast.clear();
+    inAuthor = false;
     currentSectionTitle_.clear();
     sectionTitleDepth_ = 0;
     prologBytes_ = 0;
