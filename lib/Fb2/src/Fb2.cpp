@@ -522,9 +522,10 @@ bool Fb2::parseXmlStream(bool* indexed) {
 bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::function<bool()>& shouldAbort) const {
   FsFile file;
   if (!SdMan.openFileForRead(TAG, filepath, file)) return false;
+  int peekBytes = 0;
   if (scan.book) {
     scan.book->fileSize = file.size();
-    const int peekBytes = file.read(buffer, chunkSize);
+    peekBytes = file.read(buffer, chunkSize);
     if (peekBytes <= 0) {
       file.close();
       return false;
@@ -532,12 +533,11 @@ bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::fun
     // Some UTF-8 books declare a legacy encoding.
     const auto encoding = detectEncoding(buffer, peekBytes, scan.book->bomSkip_);
     scan.book->explicitEncoding_ = !scan.useDeclaration && encoding == Encoding::Utf8 ? "UTF-8" : nullptr;
-  }
-  scan.bomSkip = bomSkip_;
-  if (!file.seek(bomSkip_)) {
+  } else if (bomSkip_ && !file.seek(bomSkip_)) {
     file.close();
     return false;
   }
+  scan.bomSkip = bomSkip_;
   scan.parser = XML_ParserCreate(explicitEncoding_);
   if (!scan.parser) {
     file.close();
@@ -561,18 +561,20 @@ bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::fun
   if (scan.book) XML_SetCharacterDataHandler(scan.parser, characterData);
   const auto parser = scan.parser;
   bool success = true;
-  while (file.available() > 0) {
+  while (peekBytes || file.available() > 0) {
     if (CoverHelpers::isAbortRequested(shouldAbort)) {
       success = false;
       break;
     }
-    const int bytesRead = file.read(buffer, chunkSize);
+    const int skip = peekBytes ? static_cast<int>(bomSkip_) : 0;
+    const int bytesRead = peekBytes ? peekBytes - skip : file.read(buffer, chunkSize);
+    peekBytes = 0;
     if (bytesRead <= 0) {
       success = false;
       break;
     }
     const int done = (file.available() == 0) ? 1 : 0;
-    if (XML_Parse(parser, reinterpret_cast<const char*>(buffer), bytesRead, done) == XML_STATUS_ERROR) {
+    if (XML_Parse(parser, reinterpret_cast<const char*>(buffer + skip), bytesRead, done) == XML_STATUS_ERROR) {
       if (scan.metadataOnly && XML_GetErrorCode(parser) == XML_ERROR_ABORTED) break;
       // A long ASCII prefix can hide the declared encoding from the probe.
       if (scan.legacyDeclaration && XML_GetErrorCode(parser) == XML_ERROR_INVALID_TOKEN) {

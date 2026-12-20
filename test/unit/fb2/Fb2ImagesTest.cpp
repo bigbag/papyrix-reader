@@ -331,8 +331,10 @@ int main() {
     SdMan.registerFile(path, xml);
     Fb2 singlePass(path, "/cache");
     const auto reads = gMockBufferReadCalls;
+    SdMan.setReadLimit(xml.size());
     runner.expectTrue(singlePass.load() && singlePass.getSectionCount() == 2 && gMockBufferReadCalls - reads < 64,
-                      "index a large book without a second full SD scan");
+                      "index a large book without rereading the encoding sample");
+    SdMan.setReadLimit(SIZE_MAX);
     runner.expectTrue(singlePass.getLeadingImages().size() == 3, "only parent images need separate ranges");
     std::string text;
     for (int i = 0; i < 2; ++i) {
