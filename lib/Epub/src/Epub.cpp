@@ -538,7 +538,6 @@ bool Epub::load(const bool buildIfMissing) {
     }
   }
 
-  // Begin building cache - stream entries to disk immediately
   if (!bookMetadataCache->beginWrite()) {
     LOG_ERR(TAG, "Could not begin writing cache");
     return false;

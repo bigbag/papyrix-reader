@@ -44,6 +44,18 @@ class BookMetadataCache {
   };
 
  private:
+  class BookWriter {
+   public:
+    explicit BookWriter(FsFile& file) : file_(file) {}
+    size_t write(const uint8_t* data, size_t size);
+    bool flush();
+
+   private:
+    FsFile& file_;
+    uint8_t buffer_[512];
+    size_t used_ = 0;
+  };
+
   std::string cachePath;
   uint32_t lutOffset;
   uint16_t spineCount;
@@ -69,6 +81,7 @@ class BookMetadataCache {
   // Temp file handles during build
   FsFile spineFile;
   FsFile tocFile;
+  std::unique_ptr<BookWriter> passWriter;
 
   SpineEntry readSpineEntry(FsFile& file) const;
   TocEntry readTocEntry(FsFile& file) const;
@@ -92,7 +105,7 @@ class BookMetadataCache {
         buildFailed(false) {}
   ~BookMetadataCache() = default;
 
-  // Building phase (stream to disk immediately)
+  // Building phase
   bool beginWrite();
   bool beginContentOpfPass();
   void createSpineEntry(const std::string& href);

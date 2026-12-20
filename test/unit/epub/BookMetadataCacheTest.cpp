@@ -487,6 +487,23 @@ int main() {
     runner.expectTrue(SdMan.exists("/cache/book.bin"), "Build_PublishesFinalFile");
   }
 
+  for (size_t limit : {size_t{511}, size_t{512}, SIZE_MAX}) {
+    SdMan.reset();
+    SdMan.setPathWriteLimit("/cache/spine.bin.tmp", limit);
+    BookMetadataCache cache("/cache");
+    runner.expectTrue(cache.beginWrite() && cache.beginContentOpfPass(), "Start a multi-sector spine");
+    const std::string href(165, 'a');
+    for (int i = 0; i < 3; ++i) cache.createSpineEntry(href);
+    runner.expectEq(limit == SIZE_MAX, cache.endContentOpfPass(), "Reject a short sector or final spine byte");
+    if (limit == SIZE_MAX) {
+      runner.expectTrue(gMockBufferWriteCalls <= 2, "Write the spine in sectors instead of individual fields");
+      runner.expectTrue(cache.skipTocPass() && cache.endWrite() && cache.buildBookBin("/book.epub", {}) &&
+                            cache.load(),
+                        "Build metadata from a 513-byte spine");
+      runner.expectEqual(href, cache.getSpineEntry(2).href, "Read the entry that crosses the sector boundary");
+    }
+  }
+
   for (const std::string fault : {"none", "sector", "tail", "sync", "close", "read", "heap"}) {
     SdMan.reset();
     auto data = makeLargeTestBook(12, 12);

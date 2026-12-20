@@ -21,6 +21,7 @@
 #define O_EXCL 0x100
 
 inline size_t gMockBufferReadCalls = 0;
+inline thread_local size_t gMockBufferWriteCalls = 0;
 
 // Timestamp flag (matches SdFat FsApiConstants.h)
 constexpr uint8_t T_WRITE = 4;
@@ -298,6 +299,7 @@ class FsFile : public Print {
 
   size_t write(const uint8_t* buf, size_t len) {
     if (!isOpen_) return 0;
+    ++gMockBufferWriteCalls;
     if (writeLimitActive_) {
       const size_t remaining = writeLimit_ - totalWritten_;
       len = std::min(len, remaining);

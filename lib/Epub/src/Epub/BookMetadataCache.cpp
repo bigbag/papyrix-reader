@@ -20,37 +20,6 @@ constexpr char tmpSpineBinFile[] = "/spine.bin.tmp";
 constexpr char tmpTocBinFile[] = "/toc.bin.tmp";
 constexpr char tmpTocAltFile[] = "/toc.bin.tmp.alt";
 
-// SdFat shares one data sector across files. Keep partial output in RAM
-// while the reader switches between input and output files.
-class BookWriter {
- public:
-  explicit BookWriter(FsFile& file) : file_(file) {}
-
-  size_t write(const uint8_t* data, size_t size) {
-    size_t remaining = size;
-    while (remaining) {
-      const size_t n = std::min(remaining, sizeof(buffer_) - used_);
-      memcpy(buffer_ + used_, data, n);
-      data += n;
-      remaining -= n;
-      used_ += n;
-      if (used_ == sizeof(buffer_) && !flush()) return 0;
-    }
-    return size;
-  }
-
-  bool flush() {
-    if (used_ && file_.write(buffer_, used_) != used_) return false;
-    used_ = 0;
-    return true;
-  }
-
- private:
-  FsFile& file_;
-  uint8_t buffer_[512];
-  size_t used_ = 0;
-};
-
 template <typename Output>
 bool writeSpineEntry(Output& file, const BookMetadataCache::SpineEntry& entry) {
   return serialization::writeStringChecked(file, entry.href) && serialization::writePodChecked(file, entry.tocIndex);
@@ -63,6 +32,27 @@ bool writeTocEntry(Output& file, const BookMetadataCache::TocEntry& entry) {
          serialization::writePodChecked(file, entry.spineIndex);
 }
 }  // namespace
+
+// SdFat shares one data sector across files. Keep partial output in RAM
+// while the reader switches between input and output files.
+size_t BookMetadataCache::BookWriter::write(const uint8_t* data, size_t size) {
+  size_t remaining = size;
+  while (remaining) {
+    const size_t n = std::min(remaining, sizeof(buffer_) - used_);
+    memcpy(buffer_ + used_, data, n);
+    data += n;
+    remaining -= n;
+    used_ += n;
+    if (used_ == sizeof(buffer_) && !flush()) return 0;
+  }
+  return size;
+}
+
+bool BookMetadataCache::BookWriter::flush() {
+  if (used_ && file_.write(buffer_, used_) != used_) return false;
+  used_ = 0;
+  return true;
+}
 
 /* ============= WRITING / BUILDING FUNCTIONS ================ */
 
@@ -85,6 +75,8 @@ bool BookMetadataCache::beginContentOpfPass() {
 }
 
 bool BookMetadataCache::endContentOpfPass() {
+  if (!buildFailed && passWriter && !passWriter->flush()) buildFailed = true;
+  passWriter.reset();
   if (!spineFile.sync()) buildFailed = true;
   if (!spineFile.close()) buildFailed = true;
   return !buildFailed;
@@ -495,8 +487,12 @@ void BookMetadataCache::createSpineEntry(const std::string& href) {
     return;
   }
 
+  if (spineCount == 0 && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= MIN_HEAP_FOR_TOC + sizeof(BookWriter)) {
+    passWriter.reset(new (std::nothrow) BookWriter(spineFile));
+  }
   const SpineEntry entry(href, -1);
-  if (!writeSpineEntry(spineFile, entry)) {
+  const bool written = passWriter ? writeSpineEntry(*passWriter, entry) : writeSpineEntry(spineFile, entry);
+  if (!written) {
     buildFailed = true;
     return;
   }

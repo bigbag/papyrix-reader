@@ -95,6 +95,7 @@ class SDCardManager {
     failBufferReadAfter_ = 0;
     failBufferReadAfterActive_ = false;
     gMockBufferReadCalls = 0;
+    gMockBufferWriteCalls = 0;
     writeLimit_ = 0;
     writeLimitActive_ = false;
     syncResult_ = true;
