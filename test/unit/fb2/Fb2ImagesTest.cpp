@@ -306,9 +306,11 @@ int main() {
     if (metadata.empty()) return 1;
     metadata.pop_back();
     SdMan.registerFile(dir + "/meta.bin", metadata);
+    SdMan.registerFile(dir + "/cover.bmp", "keep");
     runner.expectTrue(home.loadMetadataOnly() && home.getTitle() == "Pictures" && reader.load() &&
                           reader.tocCount() == 1 && reader.getTocItem(0).title == "Chapter",
                       "Home cannot publish partially read offsets without their TOC");
+    runner.expectTrue(SdMan.exists(dir + "/cover.bmp"), "repairing a damaged section list preserves verified artwork");
     metadata.front() = 7;
     SdMan.registerFile(dir + "/meta.bin", metadata);
     SdMan.registerFile(dir + "/section_0.fb2", "old");
@@ -368,6 +370,39 @@ int main() {
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == std::string(100, '#') + "End",
                       "a late child retains every image and the full text");
   }
+  for (bool homeFirst : {true, false}) {
+    SdMan.reset();
+    auto xml = bookXml("<title><p>Chapter</p></title><p>Text</p>");
+    SdMan.registerFile(path, xml);
+    Fb2 original(path, "/cache");
+    runner.expectTrue(original.load(), "index the original FB2");
+    for (const char* name : {"/cover.bmp", "/thumb.bmp", "/.cover.failed", "/.thumb.failed",
+                             "/progress.bin", "/bookmarks.bin"})
+      SdMan.registerFile(dir + name, "original");
+    Fb2 unchanged(path, "/cache");
+    runner.expectTrue(unchanged.loadMetadataOnly() && SdMan.exists(dir + "/cover.bmp") &&
+                          SdMan.exists(dir + "/thumb.bmp"), "keep artwork for the same source");
+    xml.replace(xml.find("Pictures"), 8, "New Book");
+    SdMan.registerFile(path, xml);
+    Fb2 changed(path, "/cache");
+    runner.expectTrue((homeFirst ? changed.loadMetadataOnly() : changed.load()) && changed.getTitle() == "New Book",
+                      "a same-size replacement updates the title on first open");
+    runner.expectTrue(!SdMan.exists(dir + "/cover.bmp") && !SdMan.exists(dir + "/thumb.bmp") &&
+                          !SdMan.exists(dir + "/.cover.failed") && !SdMan.exists(dir + "/.thumb.failed"),
+                      "a replacement removes stale artwork and failure markers");
+    Fb2 reader(path, "/cache");
+    runner.expectTrue(reader.load() && reader.getTitle() == "New Book" && reader.getTocItem(0).title == "Chapter" &&
+                          SdMan.exists(dir + "/progress.bin") && SdMan.exists(dir + "/bookmarks.bin"),
+                      "reader rebuilds chapter offsets and keeps user files");
+    SdMan.registerFile(dir + "/cover.bmp", "new");
+    SdMan.setOpenFileForReadFailCount(4);
+    Fb2 failed(path, "/cache");
+    runner.expectTrue(!failed.load() && SdMan.exists(dir + "/cover.bmp"),
+                      "failed source reads do not remove existing artwork");
+    Fb2 restored(path, "/cache");
+    runner.expectTrue(restored.loadMetadataOnly() && restored.getTitle() == "New Book" &&
+                          SdMan.exists(dir + "/cover.bmp"), "Home retains verified artwork after a failed reader open");
+  }
   {
     SdMan.registerFile(path, "<FictionBook><body><section><section><p>Text</p></section></section></body></FictionBook>");
     Fb2 home(path, "/cache"), cached(path, "/cache"), reader(path, "/cache");
@@ -375,16 +410,19 @@ int main() {
     runner.expectTrue(home.loadMetadataOnly() && home.getSectionCount() == 0, "Home does not index a book without title-info");
     int opens = 0;
     SdMan.setReadObserver([&](const char* name) { if (std::string(name) == path) ++opens; });
-    runner.expectTrue(cached.loadMetadataOnly() && opens == 0, "reuse metadata without reading nested sections again");
+    runner.expectTrue(cached.loadMetadataOnly() && opens == 1, "Home checks the source without parsing sections again");
     SdMan.setReadObserver({});
     runner.expectTrue(reader.load() && reader.getSectionCount() == 1, "the reader indexes the complete book after Home");
   }
   {
+    const auto previousIndex = SdMan.getWrittenData(dir + "/images.idx");
+    const auto previousMetadata = SdMan.getWrittenData(dir + "/meta.bin");
     SdMan.registerFile(path, bookXml("<p>Incomplete</p>") + "<extra/>");
     Fb2 invalid(path, "/cache");
     runner.expectTrue(!invalid.load() && !SdMan.exists(dir + "/images.idx.tmp") &&
-                          !SdMan.exists(dir + "/images.idx") && !SdMan.exists(dir + "/meta.bin"),
-                      "a late XML error discards the pending image index and metadata");
+                          SdMan.getWrittenData(dir + "/images.idx") == previousIndex &&
+                          SdMan.getWrittenData(dir + "/meta.bin") == previousMetadata,
+                      "a late XML error discards pending changes and preserves the previous cache");
   }
   {
     const std::string data = jpeg;

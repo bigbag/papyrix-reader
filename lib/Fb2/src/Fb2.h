@@ -99,7 +99,7 @@ class Fb2 {
   uint32_t rangeChecksum() const;
   uint32_t imageOffset(const std::string& id, const std::function<bool()>& shouldAbort, bool repair, bool& retry) const;
   void postProcessMetadata();
-  bool loadMetaCache();
+  bool loadMetaCache(bool metadataOnly, bool& sameSource);
   bool saveMetaCache();
   std::string metaCachePath() const;
   home_thumbnail::Result prepareCoverSource(std::string& sourcePath, bool& temporary,

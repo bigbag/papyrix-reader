@@ -19,7 +19,7 @@
 #include "Serialization.h"
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 8;
+constexpr uint8_t kMetaCacheVersion = 9;
 }
 
 struct SectionOffset {
@@ -39,6 +39,7 @@ static void writeMetaCache(FsFile& file, const std::string& title, const std::st
                            uint16_t sectionCount, const std::vector<TocItem>& tocItems,
                            const std::vector<SectionOffset>& sectionOffsets = {}) {
   serialization::writePod(file, kMetaCacheVersion);
+  serialization::writePod(file, uint32_t{1});
   serialization::writeString(file, title);
   serialization::writeString(file, author);
   serialization::writeString(file, coverRef);
@@ -91,6 +92,8 @@ static bool readMetaCache(FsFile& file, MetaCacheData& data) {
     return false;
   }
 
+  uint32_t fingerprint;
+  if (!serialization::readPodChecked(file, fingerprint)) return false;
   if (!serialization::readString(file, data.title) || !serialization::readString(file, data.author) ||
       !serialization::readString(file, data.coverRef) || !serialization::readString(file, data.language) ||
       !serialization::readString(file, data.coverContentType)) {
@@ -170,6 +173,8 @@ static bool buildMetaCacheLut(FsFile& file, MetaCacheLut& lut) {
     return false;
   }
 
+  uint32_t fingerprint;
+  if (!serialization::readPodChecked(file, fingerprint)) return false;
   if (!serialization::readString(file, lut.title) || !serialization::readString(file, lut.author) ||
       !serialization::readString(file, lut.coverRef) || !serialization::readString(file, lut.language) ||
       !serialization::readString(file, lut.coverContentType)) {
@@ -333,7 +338,6 @@ int main() {
     FsFile file;
     file.setBuffer("");
     serialization::writePod(file, kMetaCacheVersion);
-    // No more data - title string read should fail
 
     file.seek(0);
     MetaCacheData data;
@@ -347,6 +351,7 @@ int main() {
     file.setBuffer("");
 
     serialization::writePod(file, kMetaCacheVersion);
+    serialization::writePod(file, uint32_t{1});
     serialization::writeString(file, std::string("Title"));
     serialization::writeString(file, std::string("Author"));
     serialization::writeString(file, std::string(""));
@@ -518,6 +523,7 @@ int main() {
     file.setBuffer("");
 
     serialization::writePod(file, kMetaCacheVersion);
+    serialization::writePod(file, uint32_t{1});
     serialization::writeString(file, std::string("Title"));
     serialization::writeString(file, std::string("Author"));
     serialization::writeString(file, std::string(""));
@@ -638,6 +644,7 @@ int main() {
     FsFile file2;
     file2.setBuffer("");
     serialization::writePod(file2, kMetaCacheVersion);
+    serialization::writePod(file2, uint32_t{1});
     serialization::writeString(file2, std::string("Title"));
     serialization::writeString(file2, std::string("Author"));
     serialization::writeString(file2, std::string(""));

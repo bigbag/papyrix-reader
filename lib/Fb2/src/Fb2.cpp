@@ -30,11 +30,16 @@
 #include <string_view>
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 8;
+constexpr uint8_t kMetaCacheVersion = 9;
 constexpr char kMetaCacheFile[] = "/meta.bin";
 constexpr char kImageIndex[] = "/images.idx";
 constexpr size_t kImageBuckets = 64;
 constexpr size_t kImageHeaderSize = (2 + kImageBuckets) * sizeof(uint32_t);
+
+uint32_t bookFingerprint(const std::string& path) {
+  const uint32_t fingerprint = papyrix::fileFingerprint(path.c_str());
+  return fingerprint ? papyrix::fingerprintOrSession(fingerprint ^ 0x46423203u) : 0;
+}
 
 size_t imageBucket(std::string_view id) { return std::hash<std::string_view>{}(id) % kImageBuckets; }
 
@@ -103,44 +108,44 @@ struct Fb2::Scan {
 bool Fb2::load() {
   LOG_INF(TAG, "Loading FB2: %s", filepath.c_str());
 
-  if (!SdMan.exists(filepath.c_str())) {
-    LOG_ERR(TAG, "File does not exist");
-    return false;
-  }
-
-  // Invalidate page counts and text-only pages from the old FB2 layout.
-  const uint32_t fingerprint = papyrix::fileFingerprint(filepath.c_str());
-  sourceFingerprint_ = papyrix::fingerprintOrSession(fingerprint ? fingerprint ^ 0x46423203u : 0);
+  if (!SdMan.exists(filepath.c_str())) return false;
+  sourceFingerprint_ = papyrix::fingerprintOrSession(bookFingerprint(filepath));
   const auto indexPath = cachePath + kImageIndex;
   FsFile index = SdMan.open(indexPath.c_str());
   uint32_t saved = 0;
   const bool matches = readImageIndexHeader(index, saved) && saved == sourceFingerprint_;
   index.close();
-  if (matches && loadMetaCache() && !sectionOffsets_.empty()) {
+  bool sameSource = false;
+  if (loadMetaCache(!matches, sameSource) && matches && !sectionOffsets_.empty()) {
     loaded = true;
     return true;
   }
 
-  if (saved && saved != sourceFingerprint_) {
+  const auto removeOldLayout = [&]() {
+    if (!saved || saved == sourceFingerprint_) return true;
     if (!papyrix::removeBookLayout(cachePath, true)) return false;
     const auto images = cachePath + "/images";
     const auto prefix = std::to_string(saved) + "_";
-    if (!SdMan.removeMatchingFiles(images.c_str(), [&](std::string_view name) {
-          if (name == "source.tmp") return true;
-          if (name.substr(0, prefix.size()) != prefix) return false;
-          if (name.size() >= 5 && name.substr(name.size() - 5) == ".part") name.remove_suffix(5);
-          return name.size() >= 4 && name.substr(name.size() - 4) == ".bmp";
-        }))
-      return false;
-  }
-  if (!papyrix::removeCacheFile(indexPath) || !papyrix::removeCacheFile(metaCachePath())) return false;
-  setupCacheDir();
+    return SdMan.removeMatchingFiles(images.c_str(), [&](std::string_view name) {
+      if (name == "source.tmp") return true;
+      if (name.substr(0, prefix.size()) != prefix) return false;
+      if (name.size() >= 5 && name.substr(name.size() - 5) == ".part") name.remove_suffix(5);
+      return name.size() >= 4 && name.substr(name.size() - 4) == ".bmp";
+    });
+  };
+  const bool newCache = SdMan.isMissing(cachePath.c_str());
+  if (newCache) setupCacheDir();
 
   const auto pending = indexPath + ".tmp";
   bool indexed = false;
   if (!parseXmlStream(&indexed)) {
     SdMan.remove(pending.c_str());
     LOG_ERR(TAG, "Failed to parse XML");
+    return false;
+  }
+  if (!newCache && (!removeOldLayout() || (!sameSource && !papyrix::clearBookArtwork(cachePath)) ||
+                    !papyrix::removeCacheFile(indexPath) || !papyrix::removeCacheFile(metaCachePath()))) {
+    SdMan.remove(pending.c_str());
     return false;
   }
 
@@ -170,18 +175,12 @@ bool Fb2::load() {
 bool Fb2::loadMetadataOnly() {
   LOG_INF(TAG, "Loading metadata only: %s", filepath.c_str());
 
-  if (!SdMan.exists(filepath.c_str())) {
-    LOG_ERR(TAG, "File does not exist");
-    return false;
-  }
-
-  if (loadMetaCache()) {
-    return true;
-  }
-
-  if (!parseXmlStream()) {
-    return false;
-  }
+  sourceFingerprint_ = bookFingerprint(filepath);
+  if (!sourceFingerprint_) return false;
+  bool sameSource = false;
+  if (loadMetaCache(true, sameSource)) return true;
+  if (!parseXmlStream()) return false;
+  if (!sameSource && !SdMan.isMissing(cachePath.c_str()) && !papyrix::clearBookArtwork(cachePath)) return false;
 
   saveMetaCache();
   return true;
@@ -970,11 +969,10 @@ uint32_t Fb2::rangeChecksum() const {
   return hash;
 }
 
-bool Fb2::loadMetaCache() {
-  FsFile file;
-  if (!SdMan.openFileForRead("FB2", metaCachePath(), file)) {
-    return false;
-  }
+bool Fb2::loadMetaCache(bool metadataOnly, bool& sameSource) {
+  const auto path = metaCachePath();
+  FsFile file = SdMan.open(path.c_str());
+  if (!file && (SdMan.isMissing(path.c_str()) || !SdMan.openFileForRead(TAG, path, file))) return false;
 
   uint8_t version;
   if (!serialization::readPodChecked(file, version) || version != kMetaCacheVersion) {
@@ -982,6 +980,12 @@ bool Fb2::loadMetaCache() {
     file.close();
     return false;
   }
+  uint32_t saved;
+  if (!serialization::readPodChecked(file, saved) || saved != sourceFingerprint_) {
+    file.close();
+    return false;
+  }
+  sameSource = true;
 
   if (!serialization::readString(file, title) || !serialization::readString(file, author) ||
       !serialization::readString(file, coverRef) || !serialization::readString(file, language) ||
@@ -1004,6 +1008,10 @@ bool Fb2::loadMetaCache() {
     return false;
   }
   fileSize = cachedFileSize;
+  if (metadataOnly) {
+    file.close();
+    return true;
+  }
 
   uint16_t sectionCount;
   if (!serialization::readPodChecked(file, sectionCount) || sectionCount > kMaxSections) {
@@ -1081,9 +1089,10 @@ bool Fb2::saveMetaCache() {
   }
 
   const uint16_t tocItemCount = static_cast<uint16_t>(tocItems_.size());
-  bool ok = serialization::writePodChecked(file, kMetaCacheVersion) && serialization::writeStringChecked(file, title) &&
-            serialization::writeStringChecked(file, author) && serialization::writeStringChecked(file, coverRef) &&
-            serialization::writeStringChecked(file, language) &&
+  bool ok = serialization::writePodChecked(file, kMetaCacheVersion) &&
+            serialization::writePodChecked(file, sourceFingerprint_) &&
+            serialization::writeStringChecked(file, title) && serialization::writeStringChecked(file, author) &&
+            serialization::writeStringChecked(file, coverRef) && serialization::writeStringChecked(file, language) &&
             serialization::writeStringChecked(file, coverContentType) &&
             serialization::writePodChecked(file, coverBinaryOffset_) &&
             serialization::writePodChecked(file, static_cast<uint32_t>(fileSize)) &&
