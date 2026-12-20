@@ -27,7 +27,6 @@
 #include "Epub/parsers/TocNcxParser.h"
 
 namespace {
-constexpr size_t MIN_HEAP_FOR_TOC = 20 * 1024;
 constexpr int MAX_TOC_RECOVERY_ATTEMPTS = 3;
 constexpr uint8_t TOC_RETRY_NO_TOC = 0xFF;
 constexpr char tocRetryFile[] = "/toc.retry";
@@ -377,7 +376,7 @@ void Epub::maybeRecoverLostToc() {
   if (state == TOC_RETRY_READ_ERROR) return;
   if (state != TOC_RETRY_ABSENT && (state == TOC_RETRY_NO_TOC || state >= MAX_TOC_RECOVERY_ATTEMPTS)) return;
   // A low-heap open defers the recovery without spending an attempt.
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < MIN_HEAP_FOR_TOC) return;
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < BookMetadataCache::MIN_HEAP_FOR_TOC) return;
 
   // Reserve the attempt before touching the book so a crash or a failed state
   // write cannot repeat an unrecorded attempt.
@@ -561,8 +560,8 @@ bool Epub::load(const bool buildIfMissing) {
   // TOC Pass - skip if heap is too low for inflate + expat
   const size_t freeHeap = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   bool tocPassOk;
-  if (freeHeap < MIN_HEAP_FOR_TOC) {
-    LOG_INF(TAG, "Skipping TOC: heap too low (%zu < %zu)", freeHeap, MIN_HEAP_FOR_TOC);
+  if (freeHeap < BookMetadataCache::MIN_HEAP_FOR_TOC) {
+    LOG_INF(TAG, "Skipping TOC: heap too low (%zu < %zu)", freeHeap, BookMetadataCache::MIN_HEAP_FOR_TOC);
     tocPassOk = bookMetadataCache->skipTocPass();
   } else {
     tocPassOk = bookMetadataCache->beginTocPass() && parseTocCandidates();
@@ -877,7 +876,7 @@ bool Epub::generateCoverBmp(const bool use1BitDithering, const std::function<boo
   std::string opfPath;
   size_t opfSize = 0;
   ZipFile::Entry package(filepath);
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= MIN_HEAP_FOR_TOC &&
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= BookMetadataCache::MIN_HEAP_FOR_TOC &&
       findContentOpfFile(&opfPath, nullptr, nullptr, shouldAbort) &&
       package.open(FsHelpers::normalisePath(opfPath), opfSize, shouldAbort)) {
     const std::string basePath = opfPath.substr(0, opfPath.find_last_of('/') + 1);

@@ -2,7 +2,9 @@
 
 #include <Logging.h>
 #include <Serialization.h>
+#include <esp_heap_caps.h>
 
+#include <new>
 #include <vector>
 
 #define TAG "META_CACHE"
@@ -47,6 +49,8 @@ bool BookMetadataCache::beginTocPass() {
   if (buildFailed) return false;
   tocCount = 0;
   usableTocCount = 0;
+  indexedSpines = 0;
+  nextSpineOffset = 0;
   for (auto& byte : coveredSpineBits) byte = 0;
   LOG_DBG(TAG, "Beginning toc pass");
 
@@ -65,6 +69,7 @@ bool BookMetadataCache::beginTocPass() {
 }
 
 bool BookMetadataCache::endTocPass() {
+  spineLookup.reset();
   const bool success = !buildFailed && tocFile.sync();
   tocFile.close();
   spineFile.close();
@@ -454,8 +459,6 @@ bool BookMetadataCache::writeTocEntry(FsFile& file, const TocEntry& entry) const
          serialization::writePodChecked(file, entry.spineIndex);
 }
 
-// Note: for the LUT to be accurate, this **MUST** be called for all spine items before `addTocEntry` is ever called
-// this is because in this function we're marking positions of the items
 void BookMetadataCache::createSpineEntry(const std::string& href) {
   if (!buildMode || !spineFile) {
     LOG_ERR(TAG, "createSpineEntry called but not in build mode");
@@ -484,16 +487,31 @@ void BookMetadataCache::createTocEntry(const std::string& title, const std::stri
   }
   if (buildFailed || tocCount >= kMaxEntries) return;
 
-  int spineIndex = -1;
-  if (!spineFile.seek(0)) {
-    buildFailed = true;
-    return;
+  if (tocCount == 0 && spineCount &&
+      heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= MIN_HEAP_FOR_TOC + spineCount * sizeof(SpineLookup)) {
+    spineLookup.reset(new (std::nothrow) SpineLookup[spineCount]);
   }
+  const auto hashHref = [](const std::string& path) { return static_cast<uint32_t>(std::hash<std::string>{}(path)); };
+  const uint32_t hash = spineLookup ? hashHref(href) : 0;
+  int spineIndex = -1;
   for (int i = 0; i < spineCount; i++) {
+    // Check candidates in reading order. Read new entries sequentially.
+    if (i < indexedSpines && spineLookup[i].hash != hash) continue;
+    if (i <= indexedSpines) {
+      const uint32_t offset = i < indexedSpines ? spineLookup[i].offset : nextSpineOffset;
+      if (spineFile.position() != offset && !spineFile.seek(offset)) {
+        buildFailed = true;
+        return;
+      }
+    }
     auto entry = readSpineEntry(spineFile);
     if (entry.href.empty()) {
       buildFailed = true;
       return;
+    }
+    if (spineLookup && i == indexedSpines) {
+      spineLookup[indexedSpines++] = {hashHref(entry.href), nextSpineOffset};
+      nextSpineOffset = spineFile.position();
     }
     if (entry.href == href) {
       spineIndex = i;

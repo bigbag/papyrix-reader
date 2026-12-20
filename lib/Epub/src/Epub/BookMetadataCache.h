@@ -3,11 +3,14 @@
 #include <SDCardManager.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 class BookMetadataCache {
  public:
+  static constexpr size_t MIN_HEAP_FOR_TOC = 20 * 1024;
+
   struct BookMetadata {
     std::string title;
     std::string author;
@@ -49,6 +52,13 @@ class BookMetadataCache {
   uint16_t usableTocCount;
   // Scratch bitset, one bit per spine index, capped by the 500-entry limit.
   uint8_t coveredSpineBits[63];
+  struct SpineLookup {
+    uint32_t hash;
+    uint32_t offset;
+  };
+  std::unique_ptr<SpineLookup[]> spineLookup;
+  uint16_t indexedSpines = 0;
+  uint32_t nextSpineOffset = 0;
   uint32_t dataOffset;
   uint32_t cacheFileSize;
   bool loaded;

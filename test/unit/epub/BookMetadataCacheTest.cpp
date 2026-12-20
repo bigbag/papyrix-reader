@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include <esp_heap_caps.h>
+
 #include "HardwareSerial.h"
 #include "SDCardManager.h"
 #include "SdFat.h"
@@ -483,6 +485,50 @@ int main() {
     runner.expectTrue(cache.endWrite(), "Build_End");
     runner.expectTrue(cache.buildBookBin("/book.epub", data.metadata), "Build_CheckedOutputSuccess");
     runner.expectTrue(SdMan.exists("/cache/book.bin"), "Build_PublishesFinalFile");
+  }
+
+  for (bool lowHeap : {false, true}) {
+    SdMan.reset();
+    auto data = makeLargeTestBook(265, 260);
+    data.spine.back().href = data.spine[7].href;
+    BookMetadataCache cache("/cache");
+    runner.expectTrue(cache.beginWrite() && cache.beginContentOpfPass(), "Start a large EPUB");
+    for (const auto& entry : data.spine) cache.createSpineEntry(entry.href);
+    runner.expectTrue(cache.endContentOpfPass(), "Save the reading order");
+    if (lowHeap) testSetLargestFreeBlock(20 * 1024);
+    const auto start = gMockBufferReadCalls;
+    runner.expectTrue(cache.beginTocPass(), "Open the contents list");
+    for (auto it = data.toc.rbegin(); it != data.toc.rend(); ++it) {
+      cache.createTocEntry(it->title, it->href, it->anchor, it->level);
+    }
+    cache.createTocEntry("Missing", "unknown.xhtml", "", 0);
+    cache.createTocEntry("Nested", data.spine[7].href, "part2", 2);
+    runner.expectTrue(cache.endTocPass() && cache.endWrite(), "Complete the contents list");
+    testResetLargestFreeBlock();
+    const auto reads = gMockBufferReadCalls - start;
+    if (!lowHeap) {
+      runner.expectTrue(reads <= 4 * (data.spine.size() + cache.getTocCount()),
+                        "Resolve reversed links without repeated spine scans", std::to_string(reads) + " reads");
+    }
+    runner.expectEq(260, cache.getUsableTocCount(), "Count each linked chapter once");
+    runner.expectTrue(cache.buildBookBin("/book.epub", data.metadata) && cache.load(), "Load the indexed book");
+    runner.expectEq(int16_t(259), cache.getTocEntry(0).spineIndex, "Resolve the last chapter first");
+    runner.expectEq(int16_t(-1), cache.getTocEntry(260).spineIndex, "Keep an unmatched link unresolved");
+    runner.expectEq(int16_t(7), cache.getTocEntry(261).spineIndex, "Select the first matching spine item");
+    runner.expectEq(int16_t(252), cache.getSpineEntry(7).tocIndex, "Keep the first link to a chapter");
+  }
+
+  {
+    SdMan.reset();
+    BookMetadataCache cache("/cache");
+    runner.expectTrue(cache.beginWrite() && cache.beginContentOpfPass(), "Start a book with a read fault");
+    cache.createSpineEntry("one.xhtml");
+    cache.createSpineEntry("two.xhtml");
+    runner.expectTrue(cache.endContentOpfPass(), "Save the spine before the fault");
+    SdMan.setFailBufferReadAfter(0);
+    runner.expectTrue(cache.beginTocPass(), "Open the faulted spine");
+    cache.createTocEntry("Two", "two.xhtml", "", 0);
+    runner.expectFalse(cache.endTocPass(), "Do not accept incomplete spine data as a missing link");
   }
 
   return runner.allPassed() ? 0 : 1;
