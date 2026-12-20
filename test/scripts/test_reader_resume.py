@@ -93,8 +93,8 @@ struct Cache {
   bool partial = false;
   bool retryImages = false;
   bool requiresImageRebuild() const { return retryImages; }
-  bool isPartial() { return partial; }
-  unsigned pageCount() { return count; }
+  bool isPartial() const { return partial; }
+  unsigned pageCount() const { return count; }
   uint32_t generation() const { return 0; }
   bool needsExtension(uint32_t page) const { return partial && page + 3 >= count; }
   void clear() {}
@@ -158,7 +158,8 @@ struct Content {
   Metadata meta;
   Provider provider;
   Metadata& metadata() { return meta; }
-  Provider* asEpub() { return &provider; }
+  Provider* asEpub() { return meta.type == ContentType::Epub ? &provider : nullptr; }
+  std::string getCoverPath() const { return "/cache/cover.bmp"; }
   Provider* asFb2() { return &provider; }
   Provider* asXtc() { return &provider; }
   unsigned pageCount() { return 5; }
@@ -198,18 +199,28 @@ struct RecentBooksStore {
   static RecentBooksStore& instance() { static RecentBooksStore store; return store; }
   void add(const char* value, const char*, const char*) { path = value; ++adds; }
 };
-struct Sd { bool exists(const char* path) { return strcmp(path, "/missing.epub") != 0; } } SdMan;
+struct Sd {
+  bool coverAvailable = false;
+  bool exists(const char* path) {
+    if (strcmp(path, "/cache/cover.bmp") == 0) return coverAvailable;
+    return strcmp(path, "/missing.epub") != 0;
+  }
+} SdMan;
 static ModeTransition cachedTransition;
 static bool transitionCached = false;
 bool consumeEmergencyUiTransition(ModeTransition&) { return false; }
 void clearTransition();
 @BOOT@
 struct ReaderNavigation {
-  struct Position { int spineIndex = 0, sectionPage = 0; };
+  struct Position { int spineIndex = 0, sectionPage = 0; uint32_t flatPage = 0; };
   struct NavResult { bool needsRender = false, needsCacheReset = false; Position position; };
   static bool isCoverPosition(int spine, int page) { return spine == 0 && page == -1; }
+  static NavResult prev(ContentType, const Position&, const Cache*);
+  static NavResult next(ContentType, const Position&, const Cache*, uint32_t);
   static NavResult skipEmptySection(const Position&, int, bool);
 };
+using PageCache = Cache;
+@PAGE_TURNS@
 @SKIP_EMPTY@
 struct XtcPageRenderer {
   enum class RefreshRequest { GrayscaleBase, Normal };
@@ -302,8 +313,12 @@ struct ReaderState {
   void enterBookmarkMode(Core&) {}
   void enterBookStatsMode(Core&);
   void populateBookStatsView(Core&) {}
-  void navigateNext(Core&) { assert(false); }
-  void navigatePrev(Core&) { assert(false); }
+  void navigateNext(Core&);
+  void navigatePrev(Core&);
+  void applyNavResult(const ReaderNavigation::NavResult&, Core&);
+  static int calcFirstContentSpine(bool, int, size_t);
+  void refreshReadingProgress(Core&) {}
+  void recordReadingActivityIfMoved(int, int, uint32_t) {}
   void navigateNextChapter(Core&) { assert(false); }
   void navigatePrevChapter(Core&) { assert(false); }
   void addBookmark(Core&) { assert(false); }
@@ -353,6 +368,7 @@ void coldBoot() { core.settings = disk; cachedTransition = {}; transitionCached 
 void reset() {
   nowMs = 1000;
   core = {};
+  SdMan.coverAvailable = false;
   strcpy(core.settings.lastBookPath, "/good.epub");
   disk = core.settings;
   saves = 0;
@@ -674,6 +690,59 @@ int main() {
   cover.coverSucceeds = true;
   cover.render(core);
   check(strcmp(disk.lastBookPath, "/new.epub") == 0, "rendered cover records the book");
+  for (bool images : {false, true}) {
+    for (bool available : {false, true}) {
+      reset();
+      core.content.meta.type = ContentType::Fb2;
+      core.content.provider.sections = 184;
+      core.settings.showImages = images;
+      SdMan.coverAvailable = available;
+      ReaderState reader;
+      reader.coverSucceeds = available;
+      reader.currentSpineIndex_ = 8;
+      reader.render(core);
+      reader.currentSpineIndex_ = 0;
+      reader.currentSectionPage_ = 0;
+      reader.needsRender_ = true;
+      reader.render(core);
+      reader.navigatePrev(core);
+      if (images && available) {
+        reader.render(core);
+        check(reader.lastRenderedSectionPage_ == -1, "previous page reaches the cover after resuming FB2");
+        reader.navigateNext(core);
+        check(reader.currentSpineIndex_ == 0 && reader.currentSectionPage_ == 0 && reader.needsRender_,
+              "next page from the cover returns to the first FB2 section");
+      } else {
+        check(reader.currentSectionPage_ == 0 && !reader.needsRender_ && reader.pageCache_,
+              "a missing or disabled cover leaves the first page in place");
+      }
+    }
+  }
+  reset();
+  core.content.meta.type = ContentType::Fb2;
+  core.settings.showImages = true;
+  for (bool available : {false, true}) {
+    ReaderState pending;
+    pending.coverDone_ = false;
+    pending.coverSucceeds = available;
+    pending.storedChapterPages = 2;
+    pending.render(core);
+    pending.navigatePrev(core);
+    pending.render(core);
+    check(pending.lastRenderedSectionPage_ == (available ? -1 : 0) && pending.currentSpineIndex_ == 0,
+          "after background cancellation show the FB2 cover or keep the first text page");
+  }
+  reset();
+  core.settings.showImages = true;
+  core.content.provider.sections = 4;
+  ReaderState epub;
+  epub.coverSucceeds = true;
+  epub.currentSectionPage_ = -1;
+  epub.render(core);
+  epub.navigateNext(core);
+  check(epub.currentSpineIndex_ == 1, "EPUB keeps its separate cover spine");
+  epub.navigatePrev(core);
+  check(epub.currentSpineIndex_ == 0 && epub.currentSectionPage_ == -1, "EPUB returns to its cover");
   reset();
   saveAllowed = false;
   check(detectBootMode() == BootMode::UI, "failed boot guard write must not start reader");
@@ -813,6 +882,8 @@ def main():
     boot_methods = ["BootMode detectBootMode(", "void saveTransition(", "void clearTransition(",
                     "const ModeTransition& getTransition("]
     reader_methods = ["void ReaderState::render(", "void ReaderState::renderCurrentPage(",
+                      "void ReaderState::navigatePrev(", "void ReaderState::navigateNext(",
+                      "void ReaderState::applyNavResult(", "int ReaderState::calcFirstContentSpine(",
                       "void ReaderState::renderCachedPage(", "void ReaderState::renderXtcPage(",
                       "bool ReaderState::ensurePageCached(", "void ReaderState::exit(", "void ReaderState::exitToUI(",
                       "void ReaderState::endCacheWait(", "StateTransition ReaderState::update(",
@@ -824,6 +895,8 @@ def main():
     harness = HARNESS.replace("@BOOT@", "\n".join(block(boot, name) for name in boot_methods))
     harness = harness.replace("@READER@", "\n".join(block(reader, name) for name in reader_methods))
     navigation = (ROOT / "src/content/ReaderNavigation.cpp").read_text()
+    harness = harness.replace("@PAGE_TURNS@", "\n".join(block(navigation, "ReaderNavigation::NavResult ReaderNavigation::" + name)
+                                                       for name in ("prev(", "next(")))
     harness = harness.replace("@SKIP_EMPTY@", block(navigation, "ReaderNavigation::NavResult ReaderNavigation::skipEmptySection("))
     views = (ROOT / "src/ui/views/ReaderViews.h").read_text()
     harness = harness.replace("@TAP_GUARD@", block(views, "class OverlayTapGuard"))

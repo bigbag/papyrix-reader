@@ -1329,8 +1329,12 @@ void ReaderState::navigatePrev(Core& core) {
 
   // At first page of text content
   if (currentSpineIndex_ == firstContentSpine && currentSectionPage_ == 0) {
-    // Only go to cover if it exists and images enabled
-    if (hasCover_ && core.settings.showImages) {
+    bool canShowCover = hasCover_;
+    if (type == ContentType::Fb2 && core.settings.showImages && !canShowCover) {
+      // On resume, let the renderer finish a cover that the background task did not complete.
+      canShowCover = !coverDone_ || SdMan.exists(core.content.getCoverPath().c_str());
+    }
+    if (canShowCover && core.settings.showImages) {
       const int oldSpine = currentSpineIndex_;
       const int oldSection = currentSectionPage_;
       const uint32_t oldPage = currentPage_;
