@@ -125,8 +125,8 @@ bool Epub::findContentOpfFile(std::string* contentOpfFile, uint8_t* decompressBu
   const auto containerPath = "META-INF/container.xml";
   size_t containerSize;
 
-  // Get file size without loading it all into heap
-  if (!getItemSize(containerPath, &containerSize, shouldAbort)) {
+  ZipFile::Entry container(filepath);
+  if (!container.open(containerPath, containerSize, shouldAbort)) {
     LOG_ERR(TAG, "Could not find or size META-INF/container.xml");
     return false;
   }
@@ -137,8 +137,7 @@ bool Epub::findContentOpfFile(std::string* contentOpfFile, uint8_t* decompressBu
     return false;
   }
 
-  // Stream read (reusing your existing stream logic)
-  if (!readItemContentsToStream(containerPath, containerParser, 512, decompressBuffer, scratch, shouldAbort)) {
+  if (!container.read(containerParser, 512, decompressBuffer, scratch, shouldAbort)) {
     LOG_ERR(TAG, "Could not read META-INF/container.xml");
     return false;
   }
@@ -166,7 +165,8 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
   LOG_INF(TAG, "Parsing content.opf: %s", contentOpfFilePath.c_str());
 
   size_t contentOpfSize;
-  if (!getItemSize(contentOpfFilePath, &contentOpfSize, shouldAbort)) {
+  ZipFile::Entry package(filepath);
+  if (!package.open(FsHelpers::normalisePath(contentOpfFilePath), contentOpfSize, shouldAbort)) {
     LOG_ERR(TAG, "Could not get size of content.opf");
     return false;
   }
@@ -178,7 +178,7 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
     return false;
   }
 
-  if (!readItemContentsToStream(contentOpfFilePath, opfParser, 1024, decompressBuffer, scratch, shouldAbort)) {
+  if (!package.read(opfParser, 1024, decompressBuffer, scratch, shouldAbort)) {
     LOG_ERR(TAG, "Could not read content.opf");
     return false;
   }
@@ -462,15 +462,14 @@ bool Epub::prepareCssStyles(uint32_t sourceFingerprint, uint8_t* decompressBuffe
     for (const auto& href : cssFiles_) {
       if (checkAbort()) return fail();
       size_t size = 0;
-      if (!getItemSize(href, &size, shouldAbort ? checkAbort : nullptr) || size > 64 * 1024) {
+      ZipFile::Entry style(filepath);
+      if (!style.open(FsHelpers::normalisePath(href), size, shouldAbort ? checkAbort : nullptr) || size > 64 * 1024) {
         LOG_ERR(TAG, "Missing or oversized stylesheet: %s", href.c_str());
         return fail();
       }
       FsFile file;
       if (!SdMan.openFileForWrite(TAG, temporary, file)) return fail();
-      bool ok =
-          readItemContentsToStream(href, file, 1024, decompressBuffer, scratch, shouldAbort ? checkAbort : nullptr) &&
-          file.sync();
+      bool ok = style.read(file, 1024, decompressBuffer, scratch, shouldAbort ? checkAbort : nullptr) && file.sync();
       file.close();
       if (ok) ok = cssParser_->parseFile(temporary.c_str(), checkAbort);
       SdMan.remove(temporary.c_str());
@@ -640,22 +639,24 @@ bool Epub::loadMetadataOnly() {
 }
 
 bool Epub::prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::string& preparedPath,
-                              uint8_t* decompressBuffer, BuildArena* scratch,
-                              const std::function<bool()>& shouldAbort) {
+                              uint8_t* decompressBuffer, BuildArena* scratch, const std::function<bool()>& shouldAbort,
+                              ChapterSource* chapter) {
   preparedPath.clear();
   if (!bookMetadataCache || !bookMetadataCache->isLoaded() || spineIndex < 0 || spineIndex >= getSpineItemsCount() ||
       (shouldAbort && shouldAbort())) {
     return false;
   }
-  const auto entry = bookMetadataCache->getSpineEntry(spineIndex);
+  auto entry = bookMetadataCache->getSpineEntry(spineIndex);
   if (entry.href.empty() || entry.href[0] == '/') return false;
+  if (chapter) chapter->href = std::move(entry.href);
 
   const std::string directory = cachePath + "/chapters";
   const std::string finalPath =
       directory + "/" + std::to_string(sourceFingerprint) + "_" + std::to_string(spineIndex) + ".xhtml";
   if (sourceFingerprint != 0) {
-    FsFile cached;
-    if (SdMan.openFileForRead("EPUB", finalPath, cached)) {
+    FsFile cached = SdMan.open(finalPath.c_str());
+    if (!cached && SdMan.exists(finalPath.c_str())) SdMan.openFileForRead("EPUB", finalPath, cached);
+    if (cached) {
       const bool complete = cached.size() > 0;
       cached.close();
       if (complete) {
@@ -663,6 +664,12 @@ bool Epub::prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::s
         return true;
       }
     }
+  }
+  if (chapter) {
+    size_t size;
+    if (!chapter->entry.open(FsHelpers::normalisePath(chapter->href), size, shouldAbort) ||
+        size <= MIN_CACHED_CHAPTER_SIZE)
+      return false;
   }
   if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < MIN_HEAP_FOR_PREPARE) return false;
   setupCacheDir();
@@ -673,7 +680,9 @@ bool Epub::prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::s
   FsFile raw;
   bool ok = SdMan.openFileForWrite("EPUB", rawPath, raw);
   if (ok) {
-    ok = readItemContentsToStream(entry.href, raw, 1024, decompressBuffer, scratch, shouldAbort) && raw.sync();
+    ok = (chapter ? chapter->entry.read(raw, 1024, decompressBuffer, scratch, shouldAbort)
+                  : readItemContentsToStream(entry.href, raw, 1024, decompressBuffer, scratch, shouldAbort)) &&
+         raw.sync();
   }
   raw.close();
   if (ok) ok = html5::normalizeHtmlForXml(rawPath, normPath, scratch, shouldAbort);
@@ -779,8 +788,9 @@ home_thumbnail::Result Epub::extractCoverSource(const std::string& itemHref,
     cancelled = cancelled || CoverHelpers::isAbortRequested(shouldAbort);
     return cancelled;
   };
-  if (itemHref.empty() || !getItemSize(itemHref, &size, shouldAbort ? checkAbort : nullptr) || size == 0 ||
-      size > MAX_COVER_IMAGE_SIZE) {
+  ZipFile::Entry image(filepath);
+  if (itemHref.empty() || !image.open(FsHelpers::normalisePath(itemHref), size, shouldAbort ? checkAbort : nullptr) ||
+      size == 0 || size > MAX_COVER_IMAGE_SIZE) {
     if (cancelled || CoverHelpers::isAbortRequested(shouldAbort)) return home_thumbnail::Result::Cancelled;
     return home_thumbnail::Result::Unavailable;
   }
@@ -789,7 +799,7 @@ home_thumbnail::Result Epub::extractCoverSource(const std::string& itemHref,
 
   FsFile output;
   if (!SdMan.openFileForWrite("EBP", sourcePath, output)) return home_thumbnail::Result::Unavailable;
-  const bool extracted = readItemContentsToStream(itemHref, output, 1024, nullptr, nullptr, shouldAbort);
+  const bool extracted = image.read(output, 1024, nullptr, nullptr, shouldAbort);
   const bool synced = extracted && output.sync();
   output.close();
 
@@ -820,10 +830,11 @@ bool Epub::generateCoverFromItem(const std::string& itemHref, const bool use1Bit
   if (CoverHelpers::isAbortRequested(shouldAbort)) return false;
 
   size_t size = 0;
-  if (!getItemSize(href, &size, shouldAbort) || size == 0 || size > MAX_COVER_WRAPPER_SIZE) return false;
+  ZipFile::Entry document(filepath);
+  if (!document.open(FsHelpers::normalisePath(href), size, shouldAbort) || size == 0 || size > MAX_COVER_WRAPPER_SIZE)
+    return false;
   CoverLinkParser wrapper(size, false);
-  if (!wrapper.setup() || !readItemContentsToStream(href, wrapper, 1024, nullptr, nullptr, shouldAbort) ||
-      !wrapper.complete())
+  if (!wrapper.setup() || !document.read(wrapper, 1024, nullptr, nullptr, shouldAbort) || !wrapper.complete())
     return false;
 
   struct Candidate {
@@ -875,11 +886,13 @@ bool Epub::generateCoverBmp(const bool use1BitDithering, const std::function<boo
 
   std::string opfPath;
   size_t opfSize = 0;
+  ZipFile::Entry package(filepath);
   if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= MIN_HEAP_FOR_TOC &&
-      findContentOpfFile(&opfPath, nullptr, nullptr, shouldAbort) && getItemSize(opfPath, &opfSize, shouldAbort)) {
+      findContentOpfFile(&opfPath, nullptr, nullptr, shouldAbort) &&
+      package.open(FsHelpers::normalisePath(opfPath), opfSize, shouldAbort)) {
     const std::string basePath = opfPath.substr(0, opfPath.find_last_of('/') + 1);
     ContentOpfParser opf(cachePath, basePath, opfSize, nullptr);
-    if (opf.setup() && readItemContentsToStream(opfPath, opf, 1024, nullptr, nullptr, shouldAbort)) {
+    if (opf.setup() && package.read(opf, 1024, nullptr, nullptr, shouldAbort)) {
       const std::string* explicitTargets[] = {&opf.coverImageHref, &opf.coverItemHref, &opf.guideCoverPageHref};
       for (size_t i = 0; i < 3; ++i) {
         bool duplicate = false;
@@ -889,10 +902,10 @@ bool Epub::generateCoverBmp(const bool use1BitDithering, const std::function<boo
       }
       const std::string navPath = coverHref("", opf.tocNavPath);
       size_t navSize = 0;
-      if (!navPath.empty() && getItemSize(navPath, &navSize, shouldAbort) && navSize <= MAX_COVER_WRAPPER_SIZE) {
+      ZipFile::Entry nav(filepath);
+      if (!navPath.empty() && nav.open(navPath, navSize, shouldAbort) && navSize <= MAX_COVER_WRAPPER_SIZE) {
         CoverLinkParser landmarks(navSize, true);
-        if (landmarks.setup() && readItemContentsToStream(navPath, landmarks, 1024, nullptr, nullptr, shouldAbort) &&
-            landmarks.complete()) {
+        if (landmarks.setup() && nav.read(landmarks, 1024, nullptr, nullptr, shouldAbort) && landmarks.complete()) {
           for (const auto& link : landmarks.links()) {
             if (generateCoverFromItem(coverHref(navPath, link), use1BitDithering, shouldAbort)) return finish();
             if (CoverHelpers::isAbortRequested(shouldAbort)) return false;

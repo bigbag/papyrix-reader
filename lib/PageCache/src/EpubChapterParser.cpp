@@ -118,19 +118,14 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
   const bool resume = initialized_ && liveParser_ && liveParser_->isSuspended();
   if (!resume) {
     if (!epub_->prepareCssStyles(config_.sourceFingerprint, activeDict_, &scratch, activeAbort_)) return false;
-    const auto localPath = epub_->getSpineItem(spineIndex_).href;
-    if (localPath.empty() || localPath.front() == '/') return false;
+    Epub::ChapterSource chapter(*epub_);
+    epub_->prepareChapterHtml(spineIndex_, config_.sourceFingerprint, parseHtmlPath_, activeDict_, &scratch,
+                              activeAbort_, &chapter);
+    if (activeAbort_ && activeAbort_()) return false;
+    const auto& localPath = chapter.href;
+    if (localPath.empty()) return false;
     const size_t lastSlash = localPath.rfind('/');
     chapterBasePath_ = lastSlash == std::string::npos ? "" : localPath.substr(0, lastSlash + 1);
-    parseHtmlPath_.clear();
-    size_t itemSize = 0;
-    const bool haveItemSize = epub_->getItemSize(localPath, &itemSize, activeAbort_);
-    if (activeAbort_ && activeAbort_()) return false;
-    if (haveItemSize && itemSize > Epub::MIN_CACHED_CHAPTER_SIZE) {
-      epub_->prepareChapterHtml(spineIndex_, config_.sourceFingerprint, parseHtmlPath_, activeDict_, &scratch,
-                                activeAbort_);
-    }
-    if (activeAbort_ && activeAbort_()) return false;
 
     if (parseHtmlPath_.empty()) {
       tmpHtmlPath_ = epub_->getCachePath() + "/.tmp_" + std::to_string(spineIndex_) + ".html";
@@ -145,7 +140,9 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
         FsFile tmpHtml;
         if (!SdMan.openFileForWrite("EPUB", tmpHtmlPath_, tmpHtml)) continue;
         const uint32_t extractionStarted = perfMsNow();
-        extracted = epub_->readItemContentsToStream(localPath, tmpHtml, 1024, activeDict_, &scratch, activeAbort_) &&
+        extracted = (chapter.entry.isOpen() ? chapter.entry.read(tmpHtml, 1024, activeDict_, &scratch, activeAbort_)
+                                            : epub_->readItemContentsToStream(localPath, tmpHtml, 1024, activeDict_,
+                                                                              &scratch, activeAbort_)) &&
                     tmpHtml.sync();
         readerPerfLog("epub-extract", extractionStarted);
         tmpHtml.close();

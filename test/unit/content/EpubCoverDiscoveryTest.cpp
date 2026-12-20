@@ -738,7 +738,7 @@ int main() {
     runner.expectTrue(home_thumbnail::validateCover(epub.getCoverBmpPath()), "cancellation: cover valid");
   }
 
-  for (const int targetOpen : {1, 3, 5}) {
+  for (const int targetOpen : {1, 2, 3}) {
     SdMan.clearFiles();
     SdMan.clearWrittenFiles();
     SdMan.reset();

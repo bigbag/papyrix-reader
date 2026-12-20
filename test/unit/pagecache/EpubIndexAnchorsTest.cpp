@@ -142,6 +142,25 @@ int main() {
   GfxRenderer renderer(display);
   const RenderConfig config(1, 1.0f, 0, 0, 0, false, true, 400, 560, 11);
 
+  for (bool large : {false, true}) {
+    SdMan.reset();
+    const std::string html = "<html><body>" + std::string(large ? 65536 : 0, ' ') + "<p>Read once</p></body></html>";
+    SdMan.registerFile(bookPath, storedChapter(html, "p { font-weight: bold; }"));
+    auto epub = std::make_shared<Epub>(bookPath, "/lookup");
+    unsigned opens = 0;
+    SdMan.setReadObserver([&](const char* path) { if (std::string_view(path) == bookPath) ++opens; });
+    runner.expectTrue(epub->load() && epub->prepareCssStyles(config.sourceFingerprint), "Load metadata and styles");
+    runner.expectEq(4u, opens, "One open for the fingerprint, container, package and stylesheet each");
+    for (bool warm : {false, true}) {
+      opens = 0;
+      EpubChapterParser parser(epub, 0, renderer, config);
+      unsigned pages = 0;
+      runner.expectTrue(parser.parsePages([&](auto) { ++pages; }) && pages == 1, "Read a complete styled page");
+      runner.expectEq(large && warm ? 0u : 1u, opens, "Read size and contents together, or reuse prepared XHTML");
+    }
+    SdMan.setReadObserver({});
+  }
+
   {
     SdMan.reset();
     const RenderConfig small(1, 1.0f, 0, 0, 0, true, true, 400, 64, 11);

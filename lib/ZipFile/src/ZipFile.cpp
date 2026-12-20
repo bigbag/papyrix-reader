@@ -613,11 +613,28 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
          StreamReadResult::Success;
 }
 
+bool ZipFile::Entry::open(const std::string& name, size_t& size, const std::function<bool()>& shouldAbort) {
+  if (name.empty() || (shouldAbort && shouldAbort()) || !archive.open()) return false;
+  if (!archive.loadFileStatSlim(name.c_str(), &stat, shouldAbort)) {
+    archive.close();
+    return false;
+  }
+  size = stat.uncompressedSize;
+  return true;
+}
+
+bool ZipFile::Entry::read(Print& out, size_t chunkSize, uint8_t* dictBuffer, BuildArena* scratch,
+                          const std::function<bool()>& shouldAbort) {
+  const bool ok =
+      isOpen() && !(shouldAbort && shouldAbort()) &&
+      archive.streamEntry(stat, out, chunkSize, dictBuffer, shouldAbort, scratch) == StreamReadResult::Success;
+  archive.close();
+  return ok;
+}
+
 StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& out, const size_t chunkSize,
                                                    uint8_t* dictBuffer, const std::function<bool()>& shouldAbort,
                                                    BuildArena* scratch) {
-  constexpr uint8_t YIELD_CHUNK_INTERVAL = 8;
-
   const bool wasOpen = isOpen();
   if (!wasOpen && !open()) {
     return StreamReadResult::OpenFailed;
@@ -628,25 +645,29 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
     if (!wasOpen) close();
     return lookupResult;
   }
+  const auto result = streamEntry(fileStat, out, chunkSize, dictBuffer, shouldAbort, scratch);
+  if (!wasOpen) close();
+  return result;
+}
+
+StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, size_t chunkSize, uint8_t* dictBuffer,
+                                      const std::function<bool()>& shouldAbort, BuildArena* scratch) {
+  constexpr uint8_t YIELD_CHUNK_INTERVAL = 8;
 
   const long fileOffset = getDataOffset(fileStat);
   if (fileOffset < 0) {
-    if (!wasOpen) close();
     return lookupResult;
   }
 
   const size_t deflatedDataSize = fileStat.compressedSize;
   const size_t inflatedDataSize = fileStat.uncompressedSize;
   if (!dataSpanFits(file, static_cast<size_t>(fileOffset), deflatedDataSize)) {
-    if (!wasOpen) close();
     return StreamReadResult::InvalidOffset;
   }
   if (fileStat.method == ZIP_METHOD_STORED && deflatedDataSize != inflatedDataSize) {
-    if (!wasOpen) close();
     return StreamReadResult::SizeMismatch;
   }
   if (chunkSize == 0 || !file.seek(fileOffset)) {
-    if (!wasOpen) close();
     return StreamReadResult::ReadError;
   }
 
@@ -665,7 +686,6 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
     }
     if (!buffer) {
       LOG_ERR(TAG, "Failed to allocate memory for buffer");
-      if (!wasOpen) close();
       return StreamReadResult::AllocFailed;
     }
 
@@ -677,7 +697,6 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
         if (shouldAbort()) {
           LOG_ERR(TAG, "Stored stream extraction aborted");
           if (!arenaBacked) free(buffer);
-          if (!wasOpen) close();
           return StreamReadResult::Aborted;
         }
         delay(1);
@@ -687,7 +706,6 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
       if (result <= 0) {
         LOG_ERR(TAG, "Could not read more bytes");
         if (!arenaBacked) free(buffer);
-        if (!wasOpen) close();
         return StreamReadResult::ReadError;
       }
       const size_t dataRead = static_cast<size_t>(result);
@@ -695,13 +713,11 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
       if (out.write(buffer, dataRead) != dataRead) {
         LOG_ERR(TAG, "Failed to write all output bytes to stream");
         if (!arenaBacked) free(buffer);
-        if (!wasOpen) close();
         return StreamReadResult::WriteError;
       }
       remaining -= dataRead;
     }
 
-    if (!wasOpen) close();
     if (!arenaBacked) free(buffer);
     return StreamReadResult::Success;
   }
@@ -732,13 +748,11 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
       fileReadBuffer = static_cast<uint8_t*>(malloc(chunkSize));
       if (!fileReadBuffer) {
         LOG_ERR(TAG, "Failed to allocate memory for zip file read buffer");
-        if (!wasOpen) close();
         return StreamReadResult::AllocFailed;
       }
       outputBuffer = static_cast<uint8_t*>(malloc(chunkSize));
       if (!outputBuffer) {
         free(fileReadBuffer);
-        if (!wasOpen) close();
         return StreamReadResult::AllocFailed;
       }
     }
@@ -756,7 +770,6 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
         free(outputBuffer);
         free(fileReadBuffer);
       }
-      if (!wasOpen) close();
       return StreamReadResult::AllocFailed;
     }
     ctx.reader.setReadCallback(zipReadCallback);
@@ -818,7 +831,6 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
       }
     }
 
-    if (!wasOpen) close();
     if (!arenaBacked) {
       free(outputBuffer);
       free(fileReadBuffer);
@@ -826,7 +838,6 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
     return result;
   }
 
-  if (!wasOpen) close();
   LOG_ERR(TAG, "Unsupported compression method");
   return StreamReadResult::UnsupportedMethod;
 }

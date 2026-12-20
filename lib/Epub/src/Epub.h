@@ -2,6 +2,7 @@
 
 #include <HomeThumbnail.h>
 #include <Print.h>
+#include <ZipFile.h>
 
 #include <cstdint>
 #include <functional>
@@ -13,8 +14,6 @@
 #include "Epub/css/CssParser.h"
 
 class BuildArena;
-class ZipFile;
-enum class StreamReadResult : uint8_t;
 
 class Epub {
  public:
@@ -62,8 +61,14 @@ class Epub {
   bool loadMetadataOnly();
   uint32_t sourceFingerprint() const { return sourceFingerprint_; }
   bool hasCachedMetadata() const { return bookMetadataCache && bookMetadataCache->isLoaded(); }
+  struct ChapterSource {
+    explicit ChapterSource(const Epub& book) : entry(book.getPath()) {}
+    ZipFile::Entry entry;
+    std::string href;
+  };
   bool prepareChapterHtml(int spineIndex, uint32_t sourceFingerprint, std::string& preparedPath,
-                          uint8_t* decompressBuffer, BuildArena* scratch, const std::function<bool()>& shouldAbort);
+                          uint8_t* decompressBuffer, BuildArena* scratch, const std::function<bool()>& shouldAbort,
+                          ChapterSource* chapter = nullptr);
   bool prepareCssStyles(uint32_t sourceFingerprint, uint8_t* decompressBuffer = nullptr, BuildArena* scratch = nullptr,
                         const std::function<bool()>& shouldAbort = {});
   bool clearCache() const;

@@ -75,8 +75,11 @@ class ZipFile {
                         const std::function<bool()>& shouldAbort = nullptr);
   long getDataOffset(const FileStatSlim& fileStat);
   bool loadZipDetails();
+  StreamReadResult streamEntry(const FileStatSlim& fileStat, Print& out, size_t chunkSize, uint8_t* dictBuffer,
+                               const std::function<bool()>& shouldAbort, BuildArena* scratch);
 
  public:
+  class Entry;
   explicit ZipFile(std::string filePath) : filePath(std::move(filePath)) {}
   ~ZipFile() = default;
   // Zip file can be opened and closed by hand in order to allow for quick calculation of inflated file size
@@ -104,4 +107,18 @@ class ZipFile {
                                             uint8_t* dictBuffer = nullptr,
                                             const std::function<bool()>& shouldAbort = nullptr,
                                             BuildArena* scratch = nullptr);
+};
+
+// Keep the directory entry and its file handle together until the first read.
+class ZipFile::Entry {
+  ZipFile archive;
+  FileStatSlim stat{};
+
+ public:
+  explicit Entry(const std::string& path) : archive(path) {}
+  ~Entry() { archive.close(); }
+  bool open(const std::string& name, size_t& size, const std::function<bool()>& shouldAbort);
+  bool isOpen() const { return archive.isOpen(); }
+  bool read(Print& out, size_t chunkSize, uint8_t* dictBuffer, BuildArena* scratch,
+            const std::function<bool()>& shouldAbort);
 };
