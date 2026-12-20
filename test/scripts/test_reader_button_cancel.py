@@ -81,6 +81,7 @@ struct ReaderState {
   } bookStatsView_, menuView_, tocView_;
   StateTransition update(Core&);
   void render(Core&);
+  bool openingMessageVisible_ = false;
   void beginCacheWait(Core&);
   void endCacheWait(Core&);
   void exitTocMode();

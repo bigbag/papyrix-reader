@@ -62,6 +62,7 @@ BootMode detectBootMode() {
     strncpy(cachedTransition.bookPath, core.settings.pendingBookPath, sizeof(cachedTransition.bookPath) - 1);
     cachedTransition.bookPath[sizeof(cachedTransition.bookPath) - 1] = '\0';
     transitionCached = true;
+    cachedTransition.openingBook = true;
 
     // A restart before the first page returns to the UI.
     core.settings.pendingTransition = 1;

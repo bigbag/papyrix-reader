@@ -77,8 +77,12 @@ using GfxRenderer = Renderer;
 struct BitmapTurnCache { explicit BitmapTurnCache(Renderer&) {} };
 struct Fonts { void unloadReaderFonts() {} } FONT_MANAGER;
 struct ReadingStats { void load() {} } READING_STATS;
-namespace ui { template<class... T> void render(T&...) {} template<class... T> void centeredMessage(T&&...) {} }
 namespace ui {
+template<class... T> void render(T&...) {}
+void centeredMessage(Renderer& renderer, const Theme&, int, const char*) {
+  renderer.clearScreen();
+  renderer.displayBuffer();
+}
 @TAP_GUARD@;
 @MENU_VIEW@;
 void render(Renderer& renderer, const Theme&, ReaderMenuView&) { renderer.displayBuffer(); }
@@ -141,6 +145,7 @@ struct ModeTransition {
   BootMode mode = BootMode::UI;
   ReturnTo returnTo = ReturnTo::HOME;
   char bookPath[1024] = {};
+  bool openingBook = false;
   bool isValid() const { return magic == MAGIC; }
 };
 struct SaveResult { bool ok_ = true; bool ok() const { return ok_; } };
@@ -326,6 +331,8 @@ struct ReaderState {
   unsigned bookmarkWrites = 0;
   void saveBookmarks(Core&) { ++bookmarkWrites; }
   void renderCurrentPage(Core&);
+  bool openingMessageVisible_ = false;
+  void beginCacheWait(Core&);
   void endCacheWait(Core&);
   void renderCachedPage(Core&, bool);
   void renderXtcPage(Core&);
@@ -420,6 +427,7 @@ void coldBoot() { core.settings = disk; cachedTransition = {}; transitionCached 
 void reset() {
   nowMs = 1000;
   core = {};
+  cachedTransition = {};
   SdMan.coverAvailable = false;
   strcpy(core.settings.lastBookPath, "/good.epub");
   disk = core.settings;
@@ -601,6 +609,28 @@ int main() {
   check(indexed.update(core).next == StateId::Reader && ESP.count == 0,
         "completed indexing stays in the reader without a restart");
   puts("PASS: indexing cancellation reboots into UI without replacing saved reading progress");
+  for (bool fromLibrary : {false, true}) {
+    for (bool illustrated : {false, true}) {
+      reset();
+      if (fromLibrary) saveTransition(BootMode::READER, "/new.epub", ReturnTo::HOME);
+      coldBoot();
+      check(detectBootMode() == BootMode::READER, "open the selected or last book");
+      ReaderState reader;
+      reader.openingMessageVisible_ = getTransition().openingBook;
+      reader.pageCache_->illustrated = illustrated;
+      reader.pagesUntilFullRefresh_ = 4;
+      reader.beginCacheWait(core);
+      reader.beginCacheWait(core);
+      check(core.input.pageButtonsBlocked, "block page turns during opening");
+      reader.render(core);
+      check(!core.input.pageButtonsBlocked, "restore input after the page");
+      check(reader.renderer_.frames == (fromLibrary ? "P" : illustrated ? "__P" : "_P"),
+            "only a library open already has a wait message");
+      reader.beginCacheWait(core);
+      check(reader.renderer_.frames.back() == '_', "later cache waits still show Indexing");
+      reader.endCacheWait(core);
+    }
+  }
   for (bool waiting : {false, true}) {
     for (bool illustrated : {false, true}) {
       for (int interval : {0, 1, 5}) {
@@ -1071,6 +1101,7 @@ int main() {
   check(recovered.cacheBuildCalls == 1, "a corrupt page causes one rebuild");
   reset();
   ReaderState persistent;
+  persistent.openingMessageVisible_ = true;
   persistent.pageCache_->readable = false;
   persistent.chapterPages = 1;
   persistent.rebuiltPageReadable = false;
@@ -1079,6 +1110,10 @@ int main() {
         "persistent page corruption shows a stable error");
   check(persistent.cacheBuildCalls == 1, "persistent page corruption permits one rebuild");
   check(persistent.pageCache_ != nullptr, "persistent page corruption retains the rebuilt cache");
+  persistent.renderer_.frames.clear();
+  persistent.beginCacheWait(core);
+  check(persistent.renderer_.frames == "_", "show Indexing again after a failed first page");
+  persistent.endCacheWait(core);
   check(ProgressManager::writes == 0 && RecentBooksStore::instance().adds == 0,
         "persistent page corruption does not save new progress or recents");
   puts("PASS: distant pages, bounded cache failures, and corrupt-page recovery preserve reading state");
@@ -1100,6 +1135,7 @@ def main():
                       "void ReaderState::applyNavResult(", "bool ReaderState::canShowCover(", "bool ReaderState::tryRenderCover(",
                       "void ReaderState::renderCachedPage(", "void ReaderState::renderXtcPage(",
                       "bool ReaderState::ensurePageCached(", "void ReaderState::exit(", "void ReaderState::exitToUI(",
+                      "void ReaderState::beginCacheWait(",
                       "void ReaderState::endCacheWait(", "StateTransition ReaderState::update(",
                       "void ReaderState::enterMenuMode(", "void ReaderState::exitMenuMode(",
                       "void ReaderState::restoreOverlayBackground(", "void ReaderState::showBookmarkNotification(",

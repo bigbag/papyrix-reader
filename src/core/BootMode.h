@@ -25,6 +25,7 @@ struct ModeTransition {
   BootMode mode;                        // Target boot mode
   ReturnTo returnTo;                    // Where to return when exiting reader
   char bookPath[BufferSize::FilePath];  // Path to open in reader mode
+  bool openingBook = false;
 
   static constexpr uint32_t MAGIC = 0xB007BADE;  // "BOOT BADE" validation marker
 

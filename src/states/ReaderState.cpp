@@ -963,6 +963,8 @@ void ReaderState::enter(Core& core) {
     return;
   }
 
+  openingMessageVisible_ = transition.openingBook;
+
   // Start background caching, cover generation, and thumbnail generation.
   // This runs once per book open regardless of starting position.
   startBackgroundCaching(core);
@@ -1206,6 +1208,7 @@ void ReaderState::render(Core& core) {
   } else {
     renderCurrentPage(core);
   }
+  openingMessageVisible_ = false;
   endCacheWait(core);
 
   needsRender_ = false;
@@ -1740,7 +1743,7 @@ void ReaderState::renderCachedPage(Core& core, bool fromCover) {
 
   const bool aaEnabled =
       core.settings.textAntiAliasing && renderer_.supportsGrayscale() && renderer_.fontSupportsGrayscale(fontId);
-  if (cacheWaitActive_ && !aaEnabled && page->hasImages() &&
+  if (cacheWaitActive_ && !openingMessageVisible_ && !aaEnabled && page->hasImages() &&
       (pagesUntilFullRefresh_ > 1 || core.settings.getPagesPerRefreshValue() == 0)) {
     // Clear the Indexing message before a differential image update.
     renderer_.displayBuffer(papyrix::hal::Display::FAST_REFRESH, core.settings.sunlightFadingFix != 0);
@@ -1822,6 +1825,7 @@ void ReaderState::beginCacheWait(Core& core) {
   if (cacheWaitActive_) return;
   cacheWaitActive_ = true;
   core.input.setPageButtonsBlocked(true);
+  if (openingMessageVisible_) return;
   const Theme& theme = THEME_MANAGER.current();
   ui::centeredMessage(renderer_, theme, core.settings.getReaderFontId(theme), tr(INDEXING));
 }

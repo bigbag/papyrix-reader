@@ -64,6 +64,7 @@ class ReaderState : public State {
   bool needsRender_;
   bool suppressRender_ = false;
   bool cacheWaitActive_ = false;
+  bool openingMessageVisible_ = false;
   bool contentLoaded_;
   bool loadFailed_ = false;  // Track if content loading failed (for error state transition)
 
