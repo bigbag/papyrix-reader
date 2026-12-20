@@ -858,6 +858,10 @@ void ReaderState::enter(Core& core) {
   } else {
     sourceFingerprint_ = fileFingerprint(contentPath_);
   }
+  if (sourceFingerprint_ && (epubProvider || core.content.metadata().type == ContentType::Html)) {
+    constexpr uint32_t kHtmlLayoutRevision = 0x48544D01u;
+    sourceFingerprint_ ^= kHtmlLayoutRevision;
+  }
   if (sourceFingerprint_ == 0) {
     sourceFingerprint_ = fingerprintOrSession(sourceFingerprint_);
     LOG_WRN(TAG, "Content fingerprint unavailable; using session cache ID for %s", contentPath_);
@@ -1643,6 +1647,13 @@ void ReaderState::renderCachedPage(Core& core, bool fromCover) {
 
   const bool previousPage = currentSectionPage_ == INT16_MAX;
   ensureSectionCacheLoaded();
+  if (type == ContentType::Html && pageCache_ && pageCache_->lutOffset() && !pageCache_->isPartial() &&
+      pageCache_->pageCount() == 0) {
+    renderer_.drawCenteredText(core.settings.getReaderFontId(theme), 300, tr(END_OF_BOOK), theme.primaryTextBlack,
+                               BOLD);
+    renderer_.displayBuffer();
+    return;
+  }
 
   // Skip complete empty sections in-place (e.g. image-only FB2). Must not rely on
   // a deferred re-render: render() always clears needsRender_ after this returns.

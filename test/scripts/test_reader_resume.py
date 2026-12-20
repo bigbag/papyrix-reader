@@ -58,7 +58,8 @@ struct Renderer {
   bool drawn = false;
   std::string frames;
   template<class... T> void clearScreen(T...) { drawn = false; }
-  template<class... T> void drawCenteredText(T...) {}
+  std::string message;
+  void drawCenteredText(int, int, const char* text, bool, int) { message = text; }
   template<class... T> void displayBuffer(T...) { ++displays; frames += drawn ? 'P' : '_'; }
   template<class... T> void fillRect(T...) {}
   bool supportsGrayscale() { return false; }
@@ -714,6 +715,13 @@ int main() {
     state.render(core);
     check(strcmp(disk.lastBookPath, "/good.epub") == 0, "overlay does not register a book");
   }
+  reset();
+  core.content.meta.type = ContentType::Html;
+  ReaderState hidden;
+  hidden.pageCache_->count = 0;
+  hidden.render(core);
+  check(hidden.renderer_.message == "END_OF_BOOK" && !hidden.hasRenderedPage_,
+        "a complete HTML document without visible content is not a page read failure");
   reset();
   ReaderState empty;
   empty.globalSectionPageMetrics_.resize(1);

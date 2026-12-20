@@ -150,14 +150,17 @@ int main() {
     auto epub = std::make_shared<Epub>(bookPath, "/lookup");
     unsigned opens = 0;
     SdMan.setReadObserver([&](const char* path) { if (std::string_view(path) == bookPath) ++opens; });
-    runner.expectTrue(epub->load() && epub->prepareCssStyles(config.sourceFingerprint), "Load metadata and styles");
+    runner.expectTrue(epub->load() && epub->prepareCssStyles(epub->sourceFingerprint()), "Load metadata and styles");
     runner.expectEq(4u, opens, "One open for the fingerprint, container, package and stylesheet each");
     if (large) {
-      SdMan.registerFile(epub->getCachePath() + "/chapters/11_0.xhtml", "<html><p class=\"\" = 'intro'>");
+      SdMan.registerFile(epub->getCachePath() + "/chapters/" + std::to_string(epub->sourceFingerprint()) + "_0.xhtml",
+                         "<html><p class=\"\" = 'intro'>");
     }
     for (bool warm : {false, true}) {
       opens = 0;
-      EpubChapterParser parser(epub, 0, renderer, config);
+      auto layout = config;
+      if (warm) ++layout.sourceFingerprint;
+      EpubChapterParser parser(epub, 0, renderer, layout);
       unsigned pages = 0;
       runner.expectTrue(parser.parsePages([&](auto) { ++pages; }) && pages == 1, "Read a complete styled page");
       runner.expectEq(large && warm ? 0u : 1u, opens, "Read size and contents together, or reuse prepared XHTML");
@@ -519,7 +522,7 @@ int main() {
     SdMan.registerFile(bookPath, storedChapter("<html><body><p>Cancelled chapter.</p></body></html>"));
     auto epub = std::make_shared<Epub>(bookPath, "/size-abort");
     runner.expectTrue(epub->load(), "Size cancellation book loads");
-    runner.expectTrue(epub->prepareCssStyles(config.sourceFingerprint), "Size cancellation styles prepared");
+    runner.expectTrue(epub->prepareCssStyles(epub->sourceFingerprint()), "Size cancellation styles prepared");
     EpubChapterParser parser(epub, 0, renderer, config, "");
     bool opened = false;
     size_t readsAtOpen = 0;

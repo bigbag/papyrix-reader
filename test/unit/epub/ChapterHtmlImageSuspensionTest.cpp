@@ -75,7 +75,7 @@ bool parse(GfxRenderer& renderer, const RenderConfig& config, const std::string&
            const ReadItem& readItem = [](const std::string&, Print&, size_t, BuildArena*) {
              return StreamReadResult::NotFound;
            },
-           bool* retryRequested = nullptr) {
+           bool* retryRequested = nullptr, const CssParser* css = nullptr) {
   SdMan.registerFile(CHAPTER, "<html><body>" + body + "</body></html>");
   unsigned created = 0;
   bool full = false;
@@ -87,7 +87,7 @@ bool parse(GfxRenderer& renderer, const RenderConfig& config, const std::string&
         full = batch != 0 && ++created >= batch;
         return !full;
       },
-      nullptr, "/book/", CACHE, readItem);
+      nullptr, "/book/", CACHE, readItem, css);
   if (!parser.parseAndBuildPages()) return false;
   for (unsigned guard = 0; parser.isSuspended() && guard < 128; ++guard) {
     created = 0;
@@ -176,6 +176,32 @@ int main() {
   const RenderConfig config(1, 1.0f, 0, 1, 0, false, true, 300, 120);
   cacheImage("tall.png", 90);
   cacheImage("small.png", 40);
+  {
+    CssParser css;
+    SdMan.registerFile("/book/style.css", ".omit { display: none; }");
+    runner.expectTrue(css.parseFile("/book/style.css"), "Read hidden element styles");
+    const std::string visible = filler(5) + "<p>beforeafter</p><img src='small.png'/>";
+    const std::string markup =
+        filler(5) + "<p>before<script>code</script><style>.unused{}</style>"
+        "<img style='display:none' src='missing.png'/><img class='omit' src='tall.png'/>"
+        "<table class='omit'><tr><td>cell</td></tr></table>after</p>"
+        "<img class='omit' style='display:block' src='small.png'/>";
+    Pages reference;
+    runner.expectTrue(parse(renderer, config, visible, 0, reference), "Read visible text and image");
+    runner.expectTrue(reference.size() > 1, "A single-page batch must resume");
+    for (unsigned batch : {0u, 1u}) {
+      Pages actual;
+      unsigned reads = 0;
+      const auto readImage = [&](const std::string&, Print&, size_t, BuildArena*) {
+        ++reads;
+        return StreamReadResult::NotFound;
+      };
+      runner.expectTrue(parse(renderer, config, markup, batch, actual, readImage, nullptr, &css),
+                        "Read the chapter with hidden objects");
+      runner.expectEq(0u, reads, "Skip hidden resources before extraction");
+      runner.expectTrue(snapshot(actual) == snapshot(reference), "Hidden content leaves no text, placeholder or gap");
+    }
+  }
   {
     const std::string markup =
         "<img src='tall.png'/><p style='margin-top:56px;padding-top:56px'>after</p>";

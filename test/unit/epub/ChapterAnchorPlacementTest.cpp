@@ -213,6 +213,20 @@ int main() {
        },
        [](const Pages& pages) { return pageOfWord(pages, "HDTARGET"); },
        {"hid"}},
+      {"hidden objects",
+       [](unsigned n) {
+         return filler(n) + "<img id='diagram' style='display:none' src='tall.png'/>"
+                            "<table id='data' style='display:none'/><p>VISIBLE zz yy xx</p>" + filler(2);
+       },
+       [](const Pages& pages) { return pageOfWord(pages, "VISIBLE"); },
+       {"diagram", "data"}},
+      {"page break objects",
+       [](unsigned n) {
+         return filler(n) + "<img epub:type='pagebreak' id='first' src='tall.png'/>"
+                            "<table id='second' role='doc-pagebreak'/><p>VISIBLE zz yy xx</p>" + filler(2);
+       },
+       [](const Pages& pages) { return pageOfWord(pages, "VISIBLE"); },
+       {"first", "second"}},
       {"tall image",
        [](unsigned n) {
          return filler(n) + "<div id=\"fig\"><img src=\"tall.png\"/></div><p>afterword</p>" + filler(2);

@@ -45,7 +45,7 @@ constexpr int NUM_ITALIC_TAGS = sizeof(ITALIC_TAGS) / sizeof(ITALIC_TAGS[0]);
 const char* IMAGE_TAGS[] = {"img"};
 constexpr int NUM_IMAGE_TAGS = sizeof(IMAGE_TAGS) / sizeof(IMAGE_TAGS[0]);
 
-const char* SKIP_TAGS[] = {"head"};
+const char* SKIP_TAGS[] = {"head", "script", "style"};
 constexpr int NUM_SKIP_TAGS = sizeof(SKIP_TAGS) / sizeof(SKIP_TAGS[0]);
 
 bool isWhitespace(const char c) { return c == ' ' || c == '\r' || c == '\n' || c == '\t'; }
@@ -194,7 +194,6 @@ void ChapterHtmlSlimParser::startNewTextBlock(const TextBlock::BLOCK_STYLE style
 
 void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
-  (void)atts;
 
   // Prevent stack overflow from deeply nested XML
   if (self->depth >= MAX_XML_DEPTH) {
@@ -228,18 +227,92 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     }
   }
 
-  if (matches(name, IMAGE_TAGS, NUM_IMAGE_TAGS)) {
+  if (matches(name, SKIP_TAGS, NUM_SKIP_TAGS)) {
+    // start skip
+    self->skipUntilDepth = self->depth;
+    self->depth += 1;
+    return;
+  }
+
+  // Skip empty anchor tags with aria-hidden (Pandoc line number anchors)
+  // These appear as: <a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>
+  if (strcmp(name, "a") == 0 && atts != nullptr) {
+    for (int i = 0; atts[i]; i += 2) {
+      if (strcmp(atts[i], "aria-hidden") == 0 && strcmp(atts[i + 1], "true") == 0) {
+        self->skipUntilDepth = self->depth;
+        self->depth += 1;
+        return;
+      }
+    }
+  }
+
+  // Extract class, style, dir, and id attributes
+  std::string classAttr;
+  std::string styleAttr;
+  std::string dirAttr;
+  std::string idAttr;
+  bool pageBreak = false;
+  if (atts != nullptr) {
+    for (int i = 0; atts[i]; i += 2) {
+      if (strcmp(atts[i], "class") == 0) {
+        classAttr = atts[i + 1];
+      } else if (strcmp(atts[i], "style") == 0) {
+        styleAttr = atts[i + 1];
+      } else if (strcmp(atts[i], "dir") == 0) {
+        dirAttr = atts[i + 1];
+      } else if (strcmp(atts[i], "id") == 0 && atts[i + 1][0] != '\0') {
+        idAttr = atts[i + 1];
+      } else if ((strcmp(atts[i], "role") == 0 && strcmp(atts[i + 1], "doc-pagebreak") == 0) ||
+                 (strcmp(atts[i], "epub:type") == 0 && strcmp(atts[i + 1], "pagebreak") == 0)) {
+        pageBreak = true;
+      }
+    }
+  }
+
+  const bool image = matches(name, IMAGE_TAGS, NUM_IMAGE_TAGS);
+  const bool table = strcmp(name, "table") == 0;
+  if (pageBreak) {
+    if (image || table) self->deferAnchor(std::move(idAttr));
+    self->skipUntilDepth = self->depth;
+    self->depth += 1;
+    return;
+  }
+
+  // Query CSS for combined style (tag + classes + inline)
+  CssStyle cssStyle;
+  if (self->cssParser_) {
+    cssStyle = self->cssParser_->getCombinedStyle(name, classAttr);
+  }
+  // Inline styles override stylesheet rules (static method, no instance needed)
+  if (!styleAttr.empty()) {
+    cssStyle.applyOver(CssParser::parseInlineStyle(styleAttr));
+  }
+  // HTML dir attribute overrides CSS direction (case-insensitive per HTML spec)
+  if (!dirAttr.empty() && strcasecmp(dirAttr.c_str(), "rtl") == 0) {
+    cssStyle.direction = TextDirection::Rtl;
+    cssStyle.defined.direction = 1;
+  } else if (!dirAttr.empty() && strcasecmp(dirAttr.c_str(), "ltr") == 0) {
+    cssStyle.direction = TextDirection::Ltr;
+    cssStyle.defined.direction = 1;
+  }
+
+  // Skip elements with display:none
+  if (cssStyle.hasDisplay() && cssStyle.display == CssDisplay::None) {
+    if (image || table) self->deferAnchor(std::move(idAttr));
+    self->skipUntilDepth = self->depth;
+    self->depth += 1;
+    return;
+  }
+
+  if (image) {
     std::string srcAttr;
     std::string altText;
-    std::string idAttr;
     if (atts != nullptr) {
       for (int i = 0; atts[i]; i += 2) {
         if (strcmp(atts[i], "src") == 0 && atts[i + 1][0] != '\0') {
           srcAttr = atts[i + 1];
         } else if (strcmp(atts[i], "alt") == 0 && atts[i + 1][0] != '\0') {
           altText = atts[i + 1];
-        } else if (strcmp(atts[i], "id") == 0 && atts[i + 1][0] != '\0') {
-          idAttr = atts[i + 1];
         }
       }
     }
@@ -340,17 +413,9 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   // Special handling for tables - show placeholder text instead of dropping silently
   // TODO: Render tables - parse table structure (thead, tbody, tr, td, th), calculate
   // column widths, handle colspan/rowspan, and render as formatted text grid.
-  if (strcmp(name, "table") == 0) {
+  if (table) {
     // For now, add placeholder text. Defer it when the batch limit suspended
     // startNewTextBlock(), so it lands in the deferred centered block on resume.
-    std::string idAttr;
-    if (atts != nullptr) {
-      for (int i = 0; atts[i]; i += 2) {
-        if (strcmp(atts[i], "id") == 0 && atts[i + 1][0] != '\0') {
-          idAttr = atts[i + 1];
-        }
-      }
-    }
     // Same ordering rule as images: commit the buffered word before the id.
     self->flushPartWordBuffer();
     self->deferAnchor(std::move(idAttr));
@@ -362,81 +427,6 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     }
 
     // Skip table contents
-    self->skipUntilDepth = self->depth;
-    self->depth += 1;
-    return;
-  }
-
-  if (matches(name, SKIP_TAGS, NUM_SKIP_TAGS)) {
-    // start skip
-    self->skipUntilDepth = self->depth;
-    self->depth += 1;
-    return;
-  }
-
-  // Skip blocks with role="doc-pagebreak" and epub:type="pagebreak"
-  if (atts != nullptr) {
-    for (int i = 0; atts[i]; i += 2) {
-      if (strcmp(atts[i], "role") == 0 && strcmp(atts[i + 1], "doc-pagebreak") == 0 ||
-          strcmp(atts[i], "epub:type") == 0 && strcmp(atts[i + 1], "pagebreak") == 0) {
-        self->skipUntilDepth = self->depth;
-        self->depth += 1;
-        return;
-      }
-    }
-  }
-
-  // Skip empty anchor tags with aria-hidden (Pandoc line number anchors)
-  // These appear as: <a href="#cb1-1" aria-hidden="true" tabindex="-1"></a>
-  if (strcmp(name, "a") == 0 && atts != nullptr) {
-    for (int i = 0; atts[i]; i += 2) {
-      if (strcmp(atts[i], "aria-hidden") == 0 && strcmp(atts[i + 1], "true") == 0) {
-        self->skipUntilDepth = self->depth;
-        self->depth += 1;
-        return;
-      }
-    }
-  }
-
-  // Extract class, style, dir, and id attributes
-  std::string classAttr;
-  std::string styleAttr;
-  std::string dirAttr;
-  std::string idAttr;
-  if (atts != nullptr) {
-    for (int i = 0; atts[i]; i += 2) {
-      if (strcmp(atts[i], "class") == 0) {
-        classAttr = atts[i + 1];
-      } else if (strcmp(atts[i], "style") == 0) {
-        styleAttr = atts[i + 1];
-      } else if (strcmp(atts[i], "dir") == 0) {
-        dirAttr = atts[i + 1];
-      } else if (strcmp(atts[i], "id") == 0 && atts[i + 1][0] != '\0') {
-        idAttr = atts[i + 1];
-      }
-    }
-  }
-
-  // Query CSS for combined style (tag + classes + inline)
-  CssStyle cssStyle;
-  if (self->cssParser_) {
-    cssStyle = self->cssParser_->getCombinedStyle(name, classAttr);
-  }
-  // Inline styles override stylesheet rules (static method, no instance needed)
-  if (!styleAttr.empty()) {
-    cssStyle.applyOver(CssParser::parseInlineStyle(styleAttr));
-  }
-  // HTML dir attribute overrides CSS direction (case-insensitive per HTML spec)
-  if (!dirAttr.empty() && strcasecmp(dirAttr.c_str(), "rtl") == 0) {
-    cssStyle.direction = TextDirection::Rtl;
-    cssStyle.defined.direction = 1;
-  } else if (!dirAttr.empty() && strcasecmp(dirAttr.c_str(), "ltr") == 0) {
-    cssStyle.direction = TextDirection::Ltr;
-    cssStyle.defined.direction = 1;
-  }
-
-  // Skip elements with display:none
-  if (cssStyle.hasDisplay() && cssStyle.display == CssDisplay::None) {
     self->skipUntilDepth = self->depth;
     self->depth += 1;
     return;

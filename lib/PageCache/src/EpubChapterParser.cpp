@@ -117,10 +117,10 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
 
   const bool resume = initialized_ && liveParser_ && liveParser_->isSuspended();
   if (!resume) {
-    if (!epub_->prepareCssStyles(config_.sourceFingerprint, activeDict_, &scratch, activeAbort_)) return false;
+    const uint32_t source = epub_->sourceFingerprint();
+    if (!epub_->prepareCssStyles(source, activeDict_, &scratch, activeAbort_)) return false;
     Epub::ChapterSource chapter(*epub_);
-    epub_->prepareChapterHtml(spineIndex_, config_.sourceFingerprint, parseHtmlPath_, activeDict_, &scratch,
-                              activeAbort_, &chapter);
+    epub_->prepareChapterHtml(spineIndex_, source, parseHtmlPath_, activeDict_, &scratch, activeAbort_, &chapter);
     if (activeAbort_ && activeAbort_()) return false;
     const auto& localPath = chapter.href;
     if (localPath.empty()) return false;
