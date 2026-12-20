@@ -432,7 +432,7 @@ int main(int argc, char* argv[]) {
     printf("FB2: \"%s\" by %s (%u sections, %d TOC entries)\n", fb2file.getTitle().c_str(),
            fb2file.getAuthor().c_str(), static_cast<unsigned>(sectionCount), fb2file.tocCount());
 
-    config.sourceFingerprint = fb2file.sourceFingerprint();
+    config.sourceFingerprint = fb2file.layoutFingerprint();
     int totalPages = 0;
     for (uint16_t s = 0; s < sectionCount; s++) {
       Fb2Parser parser(fb2file, s, gfx, config);

@@ -854,7 +854,7 @@ void ReaderState::enter(Core& core) {
   if (epubProvider) {
     sourceFingerprint_ = epubProvider->getEpub()->sourceFingerprint();
   } else if (fb2Provider) {
-    sourceFingerprint_ = fb2Provider->getFb2()->sourceFingerprint();
+    sourceFingerprint_ = fb2Provider->getFb2()->layoutFingerprint();
   } else {
     sourceFingerprint_ = fileFingerprint(contentPath_);
   }

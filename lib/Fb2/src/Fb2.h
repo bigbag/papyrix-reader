@@ -134,6 +134,7 @@ class Fb2 {
   const std::string& getCachePath() const { return cachePath; }
   const std::string& getPath() const { return filepath; }
   uint32_t sourceFingerprint() const { return sourceFingerprint_; }
+  uint32_t layoutFingerprint() const { return sourceFingerprint_ ^ 0x46424C01u; }
   const char* xmlEncoding() const { return explicitEncoding_; }
   std::shared_ptr<ImageBlock> loadImage(const std::string& id, const RenderConfig& config,
                                         const std::function<bool()>& shouldAbort, bool repair, bool& retry) const;

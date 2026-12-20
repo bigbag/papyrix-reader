@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstring>
 #include <Fb2.h>
 #include <Fb2Parser.h>
@@ -102,6 +103,11 @@ int main() {
     runner.expectEqual("before#after#", result, "cached pages retain text on both sides of an inline image");
     Fb2 reopened(path, "/cache");
     runner.expectTrue(reopened.load(), "reopen a book with indexed sections");
+    auto revised = config;
+    revised.sourceFingerprint = reopened.layoutFingerprint();
+    PageCache previous(dir + "/pages_0.bin");
+    runner.expectTrue(!previous.load(revised) && SdMan.exists(firstImage),
+                      "Reject old page layouts without invalidating the converted image");
     Fb2Parser replay(reopened, 0, renderer, config);
     std::string full;
     int sourceReads = 0;
@@ -296,6 +302,21 @@ int main() {
     std::string text;
     runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == word,
                       "keep the first character at the probe boundary");
+  }
+  {
+    std::string word;
+    for (int i = 0; i < 67; ++i) word += "中";
+    word += " " + std::string(199, 'a') + "Я " + std::string(198, 'b') + "𐐀";
+    SdMan.registerFile(path, bookXml("<p>" + word + "</p>"));
+    Fb2 textBook(path, "/cache");
+    runner.expectTrue(textBook.load(), "Index a chapter with long UTF-8 words");
+    auto wide = config;
+    wide.viewportWidth = 4000;
+    Fb2Parser parser(textBook, 0, renderer, wide);
+    std::string text;
+    word.erase(std::remove(word.begin(), word.end(), ' '), word.end());
+    runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == word,
+                      "Keep complete two, three and four byte characters at word boundaries");
   }
   {
     SdMan.registerFile(path, bookXml("<title><p>Chapter</p></title><poem><title><p>Poem</p></title></poem>"

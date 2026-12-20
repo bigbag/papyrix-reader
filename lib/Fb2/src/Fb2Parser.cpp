@@ -510,8 +510,10 @@ void XMLCALL Fb2Parser::characterData(void* userData, const XML_Char* s, int len
       continue;
     }
 
-    if (self->partWordBufferIndex_ >= MAX_WORD_SIZE) {
-      self->flushPartWordBuffer();
+    if (self->partWordBufferIndex_ > MAX_WORD_SIZE - 4) {
+      const auto byte = static_cast<unsigned char>(s[i]);
+      const int length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+      if (self->partWordBufferIndex_ + length > MAX_WORD_SIZE) self->flushPartWordBuffer();
     }
 
     self->partWordBuffer_[self->partWordBufferIndex_++] = s[i];
