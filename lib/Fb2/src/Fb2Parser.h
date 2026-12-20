@@ -59,8 +59,9 @@ class Fb2Parser : public ContentParser {
   bool inSubtitle_ = false;
   bool inParagraph_ = false;
   int bodyCount_ = 0;
-  int sectionCounter_ = 0;
-  bool firstSection_ = true;
+  int leavesToSkip_ = 0;
+  int leafDepth_ = -1;
+  bool stopAfterLeaf_ = false;
 
   // Word buffer
   static constexpr int MAX_WORD_SIZE = 200;

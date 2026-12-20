@@ -32,7 +32,7 @@
 #include <string_view>
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 10;
+constexpr uint8_t kMetaCacheVersion = 11;
 constexpr char kMetaCacheFile[] = "/meta.bin";
 constexpr char kImageIndex[] = "/images.idx";
 constexpr size_t kImageBuckets = 64;
@@ -301,6 +301,9 @@ void XMLCALL Fb2::startElement(void* userData, const XML_Char* name, const XML_C
     scan.introStart = 0;
     self->lastSectionDepth_ = scan.depth;
     self->sectionCounter_++;
+    const bool shared = !self->sectionOffsets_.empty() && self->sectionOffsets_.back().startOffset == offset;
+    const uint8_t omitted = shared ? self->omittedDepths_.back() : static_cast<uint8_t>(scan.depth - 3);
+    self->omittedDepths_.push_back(omitted);
     self->sectionOffsets_.push_back({offset, 0});
   } else if (strcmp(tag, "title") == 0 && self->inBody && self->lastSectionDepth_ &&
              scan.depth == self->lastSectionDepth_ + 1 &&
@@ -442,6 +445,7 @@ bool Fb2::parseXmlStream(bool* indexed) {
   for (;;) {
     sectionCounter_ = 0;
     sectionOffsets_.clear();
+    omittedDepths_.clear();
     introductions_.clear();
     lastSectionDepth_ = 0;
     tocItems_.clear();
@@ -571,16 +575,20 @@ void Fb2::filterNestedSections() {
   for (size_t i = 0; i < sectionOffsets_.size(); ++i) {
     while (toc < tocItems_.size() && tocItems_[toc].sectionIndex == static_cast<int>(i))
       tocItems_[toc++].sectionIndex = static_cast<int>(leaf);
-    if (!parentSections_[i]) sectionOffsets_[leaf++] = sectionOffsets_[i];
+    if (!parentSections_[i]) {
+      omittedDepths_[leaf] = omittedDepths_[i];
+      sectionOffsets_[leaf++] = sectionOffsets_[i];
+    }
   }
   sectionOffsets_.resize(leaf);
+  omittedDepths_.resize(leaf);
 }
 
 size_t Fb2::sectionBytes(size_t section, size_t* firstIntro) const {
   const auto& leaf = sectionOffsets_[section];
-  const auto previousEnd = section ? sectionOffsets_[section - 1].endOffset : 0;
-  auto it = std::upper_bound(introductions_.begin(), introductions_.end(), previousEnd,
-                             [](uint32_t end, const SectionOffset& range) { return end < range.endOffset; });
+  const auto previousStart = section ? sectionOffsets_[section - 1].startOffset : 0;
+  auto it = std::lower_bound(introductions_.begin(), introductions_.end(), previousStart,
+                             [](const SectionOffset& range, uint32_t start) { return range.startOffset < start; });
   if (firstIntro) *firstIntro = static_cast<size_t>(it - introductions_.begin());
   size_t bytes = leaf.endOffset - leaf.startOffset;
   for (; it != introductions_.end() && it->endOffset <= leaf.startOffset; ++it)
@@ -925,6 +933,7 @@ uint32_t Fb2::rangeChecksum() const {
   uint32_t hash = updateFnv1aValue(kFnvBasis, prologBytes_);
   hash = updateFnv1aValue(hash, static_cast<uint32_t>(sectionOffsets_.size()));
   for (const auto& range : sectionOffsets_) hash = updateFnv1aValue(hash, range);
+  for (const auto depth : omittedDepths_) hash = updateFnv1aValue(hash, depth);
   for (const auto& range : introductions_) hash = updateFnv1aValue(hash, range);
   return hash;
 }
@@ -1026,8 +1035,14 @@ bool Fb2::loadMetaCache(bool metadataOnly, bool& sameSource) {
   uint32_t leadingCount, checksum;
   uint8_t forceUtf8;
   if (!serialization::readPodChecked(file, sectionOffsetCount) || sectionOffsetCount > sectionCount ||
-      !readRanges(sectionOffsets_, sectionOffsetCount) || !serialization::readPodChecked(file, prologBytes_) ||
-      prologBytes_ > fileSize || !serialization::readPodChecked(file, forceUtf8) || forceUtf8 > 1 ||
+      !readRanges(sectionOffsets_, sectionOffsetCount)) {
+    file.close();
+    return false;
+  }
+  omittedDepths_.resize(sectionOffsetCount);
+  if ((sectionOffsetCount && file.read(omittedDepths_.data(), sectionOffsetCount) != sectionOffsetCount) ||
+      !serialization::readPodChecked(file, prologBytes_) || prologBytes_ > fileSize ||
+      !serialization::readPodChecked(file, forceUtf8) || forceUtf8 > 1 ||
       !serialization::readPodChecked(file, leadingCount) || !readRanges(introductions_, leadingCount) ||
       !serialization::readPodChecked(file, checksum) || checksum != rangeChecksum()) {
     file.close();
@@ -1073,6 +1088,7 @@ bool Fb2::saveMetaCache() {
   const uint16_t sectionOffsetCount = static_cast<uint16_t>(sectionOffsets_.size());
   ok = ok && serialization::writePodChecked(file, sectionOffsetCount);
   for (const auto& off : sectionOffsets_) ok = ok && serialization::writePodChecked(file, off);
+  if (ok && sectionOffsetCount) ok = file.write(omittedDepths_.data(), sectionOffsetCount) == sectionOffsetCount;
   ok = ok && serialization::writePodChecked(file, prologBytes_) &&
        serialization::writePodChecked(file, static_cast<uint8_t>(explicitEncoding_ != nullptr)) &&
        serialization::writePodChecked(file, static_cast<uint32_t>(introductions_.size()));

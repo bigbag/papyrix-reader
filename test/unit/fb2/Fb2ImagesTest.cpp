@@ -229,14 +229,61 @@ int main() {
     runner.expectTrue(!parser.hasMoreContent() && text == "A#B", "render the image after a deferred XML token");
   }
   {
-    SdMan.registerFile(path, "<!DOCTYPE FictionBook [<!ENTITY pair '<section/><section/>'>]>"
-                             "<FictionBook><body>&pair;</body></FictionBook>");
+    SdMan.registerFile(path, "<!DOCTYPE FictionBook [<!ENTITY pair '<section><title><p>Part</p></title>"
+                             "<section><p>A</p><binary>AA==</binary></section><section/><section><p>B</p></section></section>"
+                             "<section><p>C</p></section>'>]><FictionBook><body>&pair;</body></FictionBook>");
     Fb2 first(path, "/cache"), warm(path, "/cache");
     runner.expectTrue(first.load(), "index sibling sections in one entity");
     int opens = 0;
     SdMan.setReadObserver([&](const char* name) { if (std::string(name) == path) ++opens; });
     runner.expectTrue(warm.load() && opens == 1, "reuse shared entity offsets without a full book scan");
     SdMan.setReadObserver({});
+    for (const auto* bookWithPair : {&first, &warm}) {
+      runner.expectTrue(bookWithPair->getSectionCount() == 4, "Keep each chapter in the shared source range");
+      const char* expected[] = {"PartA", "", "B", "C"};
+      for (int i = 0; i < 4; ++i) {
+        Fb2Parser parser(*bookWithPair, i, renderer, config);
+        std::string text;
+        for (int page = 0; page < 10 && parser.hasMoreContent(); ++page) {
+          if (!parser.parsePages([&](auto p) { text += contents(*p); }, bookWithPair == &warm ? 1 : 0)) break;
+        }
+        runner.expectTrue(!parser.hasMoreContent() && text == expected[i], "Render only the selected entity chapter");
+      }
+    }
+  }
+  for (const auto* gap : {"", "\n"}) {
+    auto xml = bookXml(std::string("&pair;") + gap + "<section><p>C</p></section>");
+    xml.insert(xml.find("<FictionBook"), "<!DOCTYPE FictionBook [<!ENTITY pair \"<section><p>A</p></section>"
+                                         "<section><p>B</p></section><image href='#art'/>\">]>");
+    SdMan.registerFile(path, xml);
+    for (unsigned batch : {0u, 1u}) {
+      Fb2 combined(path, "/cache");
+      runner.expectTrue(combined.load(), "Open an introduction at the end of a shared range");
+      Fb2Parser parser(combined, 2, renderer, config);
+      std::string text;
+      for (int i = 0; i < 5 && parser.hasMoreContent(); ++i) {
+        if (!parser.parsePages([&](auto p) { text += contents(*p); }, batch)) break;
+      }
+      runner.expectTrue(!parser.hasMoreContent() && text == "#C", "Read only the trailing image and next chapter");
+    }
+  }
+  for (int parents : {0, 1}) {
+    std::string nested;
+    for (int i = 0; i < 97 - parents; ++i) nested += "<section>";
+    nested += "<section/><section/>";
+    for (int i = 0; i < 97 - parents; ++i) nested += "</section>";
+    auto xml = parents ? bookXml("&pair;") : std::string("<FictionBook><body>&pair;</body></FictionBook>");
+    xml.insert(xml.find("<FictionBook"), "<!DOCTYPE FictionBook [<!ENTITY pair '" + nested +
+                                          "<section><p>Middle</p></section><section><p>Last</p></section>'>]>");
+    SdMan.registerFile(path, xml);
+    for (int pass = 0; pass < 2; ++pass) {
+      Fb2 deep(path, "/cache");
+      runner.expectTrue(deep.load() && deep.getSectionCount() == 3, "Index only sections below the depth limit");
+      Fb2Parser parser(deep, 1, renderer, config);
+      std::string text;
+      runner.expectTrue(parser.parsePages([&](auto p) { text += contents(*p); }) && text == "Middle",
+                        "Count omitted parents when selecting a shared chapter");
+    }
   }
   {
     SdMan.registerFile(path, "<FictionBook><body><section><p>Text</p></section><section/></body></FictionBook>");
@@ -255,7 +302,7 @@ int main() {
     Fb2 nested(path, "/cache");
     runner.expectTrue(nested.load() && nested.getSectionCount() == 2, "scan adjacent sections after a UTF-8 BOM");
     auto metadata = SdMan.getWrittenData(dir + "/meta.bin");
-    const size_t suffix = 3 * sizeof(uint32_t) + sizeof(uint8_t);
+    const size_t suffix = 3 * sizeof(uint32_t) + sizeof(uint8_t) + nested.getSectionCount();
     if (metadata.size() < sizeof(uint32_t) + suffix || nested.getSectionCount() != 2) return 1;
     const uint32_t shortened = nested.getSectionOffsets().back().endOffset - 1;
     memcpy(&metadata[metadata.size() - suffix - sizeof(shortened)], &shortened, sizeof(shortened));

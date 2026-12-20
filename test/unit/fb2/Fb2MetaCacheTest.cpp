@@ -19,7 +19,7 @@
 #include "Serialization.h"
 
 namespace {
-constexpr uint8_t kMetaCacheVersion = 10;
+constexpr uint8_t kMetaCacheVersion = 11;
 }
 
 struct SectionOffset {
@@ -64,6 +64,7 @@ static void writeMetaCache(FsFile& file, const std::string& title, const std::st
     serialization::writePod(file, off.startOffset);
     serialization::writePod(file, off.endOffset);
   }
+  for (size_t i = 0; i < sectionOffsets.size(); ++i) serialization::writePod(file, uint8_t{0});
   serialization::writePod(file, uint32_t{0});
   serialization::writePod(file, uint8_t{0});
   serialization::writePod(file, uint32_t{0});
@@ -145,6 +146,10 @@ static bool readMetaCache(FsFile& file, MetaCacheData& data) {
         break;
       }
       data.sectionOffsets.push_back(off);
+    }
+    for (uint16_t i = 0; i < sectionOffsetCount; ++i) {
+      uint8_t depth;
+      if (!serialization::readPodChecked(file, depth)) return false;
     }
   }
 

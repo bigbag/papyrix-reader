@@ -111,8 +111,8 @@ void Fb2Parser::reset() {
   inSubtitle_ = false;
   inParagraph_ = false;
   bodyCount_ = 0;
-  sectionCounter_ = 0;
-  firstSection_ = true;
+  leavesToSkip_ = 0;
+  leafDepth_ = -1;
   partWordBufferIndex_ = 0;
   pendingText_.reset();
   replayRequired_ = false;
@@ -239,7 +239,17 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
       return false;
     }
 
+    // Expat gives all sections in one entity the byte range of the reference.
     fileSize_ = book_.sectionBytes(section_, &nextIntro_) + book_.prologBytes() + sizeof(start) + sizeof(end) - 2;
+    const auto first = nextIntro_ < intros.size() && intros[nextIntro_].endOffset <= section.startOffset
+                           ? intros[nextIntro_].startOffset
+                           : section.startOffset;
+    leavesToSkip_ = 0;
+    for (int i = section_; i > 0 && sections[i - 1].startOffset >= first; --i) ++leavesToSkip_;
+    stopAfterLeaf_ = static_cast<size_t>(section_) + 1 < sections.size() &&
+                     sections[section_ + 1].startOffset == section.startOffset;
+    for (size_t i = nextIntro_; i < intros.size() && intros[i].startOffset <= section.startOffset; ++i)
+      if (intros[i].startOffset == section.startOffset) stopAfterLeaf_ = true;
     readingSection_ = false;
     remaining_ = 0;
     xmlParser_ = XML_ParserCreate(book_.xmlEncoding());
@@ -367,28 +377,15 @@ void XMLCALL Fb2Parser::startElement(void* userData, const XML_Char* name, const
     return;
   }
 
-  if (strcmp(localName, "section") == 0) {
-    self->sectionCounter_++;
-    if (!self->firstSection_) {
-      // Flush current content before new section
-      self->flushPartWordBuffer();
-      if (self->currentTextBlock_ && !self->currentTextBlock_->isEmpty()) {
-        self->makePages();
-      }
-      // Section break: start new page
-      if (self->currentPage_ && !self->currentPage_->elements.empty()) {
-        self->emitPage();
-      }
-      self->startNewPage();
-    }
-    self->firstSection_ = false;
-    // Record anchor for TOC navigation: section_N → page where this section starts
-    self->anchorMap_.emplace_back("section_" + std::to_string(self->sectionCounter_ - 1), self->pagesCreated_);
-    if (self->maxPages_ > 0 && self->pagesCreated_ >= self->maxPages_ && !self->stopRequested_) {
-      self->hitMaxPages_ = true;
-      self->stopRequested_ = true;
-      XML_StopParser(self->xmlParser_, XML_TRUE);
-    }
+  const bool section = strcmp(localName, "section") == 0;
+  if (section && self->depth_ + self->book_.omittedDepth(self->section_ - std::max(0, self->leavesToSkip_)) < 99)
+    self->leafDepth_ = self->depth_;
+  if (self->leavesToSkip_ != 0) {
+    ++self->depth_;
+    return;
+  }
+  if (section) {
+    if (self->anchorMap_.empty()) self->anchorMap_.emplace_back("section_0", self->pagesCreated_);
   } else if (strcmp(localName, "title") == 0) {
     self->inTitle_ = true;
     self->boldUntilDepth_ = std::min(self->boldUntilDepth_, self->depth_);
@@ -458,6 +455,20 @@ void XMLCALL Fb2Parser::endElement(void* userData, const XML_Char* name) {
   auto* self = static_cast<Fb2Parser*>(userData);
   const char* localName = stripNamespace(name);
 
+  if (self->inBody_ && self->depth_ - 1 == self->leafDepth_ && strcmp(localName, "section") == 0) {
+    self->leafDepth_ = -1;
+    if (self->leavesToSkip_ > 0 || self->stopAfterLeaf_) --self->leavesToSkip_;
+  }
+  if (self->skipUntilDepth_ == self->depth_ - 1) {
+    self->skipUntilDepth_ = INT_MAX;
+    --self->depth_;
+    return;
+  }
+  if (self->leavesToSkip_ != 0 && self->inBody_ && strcmp(localName, "body") != 0) {
+    --self->depth_;
+    return;
+  }
+
   if (strcmp(localName, "emphasis") == 0 || strcmp(localName, "code") == 0 || strcmp(localName, "strong") == 0) {
     self->flushPartWordBuffer();
   }
@@ -469,11 +480,6 @@ void XMLCALL Fb2Parser::endElement(void* userData, const XML_Char* name) {
   }
   if (self->depth_ <= self->italicUntilDepth_) {
     self->italicUntilDepth_ = INT_MAX;
-  }
-
-  if (self->skipUntilDepth_ == self->depth_) {
-    self->skipUntilDepth_ = INT_MAX;
-    return;
   }
 
   if (!self->inBody_) {
@@ -515,7 +521,7 @@ void XMLCALL Fb2Parser::characterData(void* userData, const XML_Char* s, int len
   auto* self = static_cast<Fb2Parser*>(userData);
 
   if (self->skipUntilDepth_ < self->depth_) return;
-  if (!self->inBody_) return;
+  if (!self->inBody_ || self->leavesToSkip_ != 0) return;
 
   if (self->layoutAborted_ || self->replayRequired_) return;
   const int consumed = self->stopRequested_ ? 0 : self->consumeText(s, len);
