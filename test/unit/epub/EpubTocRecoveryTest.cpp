@@ -978,6 +978,24 @@ int main() {
                       "Manifest_RetryRestoresLastChapter_" + fault);
   }
 
+  for (bool nav : {true, false}) {
+    SdMan.reset();
+    EpubSpec spec;
+    spec.title = "TOC limit";
+    spec.withNav = nav;
+    spec.withNcx = !nav;
+    auto& links = nav ? spec.navTocHrefs : spec.ncxSrcs;
+    for (int i = 1; i <= 501; ++i) links.push_back("ch1.xhtml#part" + std::to_string(i));
+    SdMan.registerFile("/books/anchors.epub", makeEpub(spec));
+    Epub book("/books/anchors.epub", "/anchors");
+    runner.expectTrue(book.load() && book.getSpineItemsCount() == 4 && book.getTocItemsCount() == 500,
+                      "TocLimit_ExtraAnchorsDoNotBlockOpening");
+    Epub reopened("/books/anchors.epub", "/anchors");
+    runner.expectTrue(reopened.load(false) && reopened.getTocItem(499).anchor == "part500" &&
+                          reopened.getSpineItem(3).href == "OEBPS/ch4.xhtml",
+                      "TocLimit_LastSupportedAnchorAndLastChapterSurviveReopen");
+  }
+
   for (int chapters : {500, 501, 505}) {
     SdMan.reset();
     testResetLargestFreeBlock();

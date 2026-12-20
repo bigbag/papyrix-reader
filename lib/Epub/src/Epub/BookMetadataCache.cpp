@@ -482,6 +482,7 @@ void BookMetadataCache::createTocEntry(const std::string& title, const std::stri
     LOG_ERR(TAG, "createTocEntry called but not in build mode");
     return;
   }
+  if (buildFailed || tocCount >= kMaxEntries) return;
 
   int spineIndex = -1;
   if (!spineFile.seek(0)) {
