@@ -179,7 +179,8 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     self->state = IN_MANIFEST;
     if (self->cache) {
       if (!SdMan.openFileForWrite("COF", self->cachePath + itemCacheFile, self->tempItemStore)) {
-        LOG_ERR(TAG, "Couldn't open temp items file for writing. This is probably going to be a fatal error.");
+        LOG_ERR(TAG, "Cannot open the manifest for writing");
+        XML_StopParser(self->parser, XML_FALSE);
       }
     }
     return;
@@ -189,7 +190,8 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     self->state = IN_SPINE;
     if (self->cache) {
       if (!SdMan.openFileForRead("COF", self->cachePath + itemCacheFile, self->tempItemStore)) {
-        LOG_ERR(TAG, "Couldn't open temp items file for reading. This is probably going to be a fatal error.");
+        LOG_ERR(TAG, "Cannot open the manifest for reading");
+        XML_StopParser(self->parser, XML_FALSE);
       }
     }
     return;
@@ -238,8 +240,11 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
 
     if (self->cache) {
       const uint32_t offset = static_cast<uint32_t>(self->tempItemStore.position());
-      serialization::writeString(self->tempItemStore, itemId);
-      serialization::writeString(self->tempItemStore, href);
+      if (!serialization::writeStringChecked(self->tempItemStore, itemId) ||
+          !serialization::writeStringChecked(self->tempItemStore, href)) {
+        XML_StopParser(self->parser, XML_FALSE);
+        return;
+      }
       self->manifestCompact_.push_back({fnvHash32(itemId.c_str()), offset});
     }
 
@@ -288,11 +293,15 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
           auto it =
               std::lower_bound(self->manifestCompact_.begin(), self->manifestCompact_.end(), ManifestIndexEntry{h, 0});
           while (it != self->manifestCompact_.end() && it->idHash == h) {
-            self->tempItemStore.seek(it->fileOffset);
             std::string storedId;
             std::string href;
-            if (serialization::readString(self->tempItemStore, storedId) &&
-                serialization::readString(self->tempItemStore, href) && storedId == atts[i + 1]) {
+            if (!self->tempItemStore.seek(it->fileOffset) ||
+                !serialization::readString(self->tempItemStore, storedId) ||
+                !serialization::readString(self->tempItemStore, href)) {
+              XML_StopParser(self->parser, XML_FALSE);
+              return;
+            }
+            if (storedId == atts[i + 1]) {
               self->cache->createSpineEntry(href);
               break;
             }
@@ -394,7 +403,10 @@ void XMLCALL ContentOpfParser::endElement(void* userData, const XML_Char* name) 
   if (self->state == IN_MANIFEST && (strcmp(name, "manifest") == 0 || strcmp(name, "opf:manifest") == 0)) {
     self->state = IN_PACKAGE;
     if (self->cache) {
-      self->tempItemStore.close();
+      if (!self->tempItemStore.close()) {
+        XML_StopParser(self->parser, XML_FALSE);
+        return;
+      }
       std::sort(self->manifestCompact_.begin(), self->manifestCompact_.end());
     }
     return;

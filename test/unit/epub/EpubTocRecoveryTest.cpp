@@ -948,6 +948,36 @@ int main() {
     expectCssStyles(runner, reopened, "AbortCss_SaveRetry");
   }
 
+  for (const std::string fault : {"write", "close", "seek", "read", "openRead", "spineClose"}) {
+    SdMan.reset();
+    SdMan.registerFile("/books/manifest.epub", makeEpub(goodSpec("Manifest")));
+    Epub book("/books/manifest.epub", "/manifest");
+    const std::string items = book.getCachePath() + "/.items.bin";
+    const std::string spine = book.getCachePath() + "/spine.bin.tmp";
+    if (fault == "spineClose") SdMan.setPathCloseResult(spine, false);
+    if (fault == "write") SdMan.setPathWriteLimit(items, 100);
+    if (fault == "close") SdMan.setPathCloseResult(items, false);
+    SdMan.setReadObserver([&](const char* path) {
+      if (fault == "openRead" && items == path) SdMan.setOpenFileForReadFailCount(1);
+      if (fault == "seek") SdMan.setFailSeekAfter(items == path ? 1 : SIZE_MAX);
+      if (fault == "read") SdMan.setReadLimit(items == path ? 32 : SIZE_MAX);
+    });
+    runner.expectFalse(book.load(), "Manifest_RejectsFailed_" + fault);
+    runner.expectFalse(SdMan.exists(book.getCachePath() + "/book.bin"), "Manifest_NoPartialCache_" + fault);
+    runner.expectFalse(SdMan.exists(items), "Manifest_RemovesTemporary_" + fault);
+    runner.expectFalse(SdMan.exists(spine), "Manifest_RemovesSpine_" + fault);
+    SdMan.setReadObserver(nullptr);
+    SdMan.clearPathWriteLimit(items);
+    SdMan.setPathCloseResult(items, true);
+    SdMan.setPathCloseResult(spine, true);
+    SdMan.setFailSeekAfter(SIZE_MAX);
+    SdMan.setReadLimit(SIZE_MAX);
+    Epub retry("/books/manifest.epub", "/manifest");
+    runner.expectTrue(retry.load() && retry.getSpineItemsCount() == 4 &&
+                          retry.getSpineItem(3).href == "OEBPS/ch4.xhtml",
+                      "Manifest_RetryRestoresLastChapter_" + fault);
+  }
+
   for (int chapters : {500, 501, 505}) {
     SdMan.reset();
     testResetLargestFreeBlock();

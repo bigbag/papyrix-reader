@@ -559,12 +559,10 @@ bool Epub::load(const bool buildIfMissing) {
     LOG_ERR(TAG, "Could not begin writing content.opf pass");
     return false;
   }
-  if (!parseContentOpf(bookMetadata)) {
-    LOG_ERR(TAG, "Could not parse content.opf");
-    return false;
-  }
-  if (!bookMetadataCache->endContentOpfPass()) {
-    LOG_ERR(TAG, "Could not end writing content.opf pass");
+  const bool parsed = parseContentOpf(bookMetadata);
+  if (!bookMetadataCache->endContentOpfPass() || !parsed) {
+    LOG_ERR(TAG, "Could not build the spine from content.opf");
+    bookMetadataCache->cleanupTmpFiles();
     return false;
   }
 

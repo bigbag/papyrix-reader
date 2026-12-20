@@ -38,10 +38,9 @@ bool BookMetadataCache::beginContentOpfPass() {
 }
 
 bool BookMetadataCache::endContentOpfPass() {
-  const bool success = !buildFailed && spineFile.sync();
-  spineFile.close();
-  if (!success) buildFailed = true;
-  return success;
+  if (!spineFile.sync()) buildFailed = true;
+  if (!spineFile.close()) buildFailed = true;
+  return !buildFailed;
 }
 
 bool BookMetadataCache::beginTocPass() {
