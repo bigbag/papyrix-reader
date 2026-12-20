@@ -2030,7 +2030,7 @@ void ReaderState::renderStatusBar(Core& core, int marginRight, int marginBottom,
       int rangeStart = INT_MIN;
       int rangeEnd = INT_MAX;
       int tocIndex = findCurrentTocEntry(core, &rangeStart, &rangeEnd);
-      if (tocIndex >= 0) {
+      if (tocIndex >= 0 && !cachedChapterTitle_[0]) {
         auto result = core.content.getTocEntry(tocIndex);
         if (result.ok()) {
           strncpy(cachedChapterTitle_, result.value.title, sizeof(cachedChapterTitle_) - 1);
@@ -2836,9 +2836,12 @@ void ReaderState::enterTocMode(Core& core) {
     tocView_.selected = current < tocView_.chapterCount ? current : 0;
     tocView_.scrollOffset = tocView_.selected;
   } else {
-    populateTocView(core);
-    int currentIdx = findCurrentTocEntry(core);
-    if (currentIdx >= 0) tocView_.setCurrentChapter(static_cast<uint16_t>(currentIdx));
+    tocView_.clear();
+    tocView_.currentChapter = UINT16_MAX;
+    if (core.content.metadata().type != ContentType::Epub) populateTocView(core);
+    const int currentIdx = findCurrentTocEntry(core, nullptr, nullptr, &tocView_);
+    if (currentIdx >= 0 && currentIdx < tocView_.chapterCount)
+      tocView_.setCurrentChapter(static_cast<uint16_t>(currentIdx));
   }
 
   tocView_.buttons = ui::ButtonBar(tr(BACK), tr(GO), "<<", ">>");
@@ -2957,24 +2960,6 @@ bool ReaderState::resolveFb2Chapters(Core& core) {
 }
 
 void ReaderState::populateTocView(Core& core) {
-  tocView_.clear();
-
-  // EPUB: bulk sequential read (single seek instead of per-entry disk I/O)
-  if (core.content.metadata().type == ContentType::Epub) {
-    auto* provider = core.content.asEpub();
-    if (provider && provider->getEpub()) {
-      std::vector<BookMetadataCache::TocEntry> entries;
-      if (provider->getEpub()->getTocItems(entries, ui::ChapterListView::MAX_CHAPTERS)) {
-        for (const auto& entry : entries) {
-          tocView_.addChapter(entry.title.c_str(), entry.spineIndex >= 0 ? static_cast<uint16_t>(entry.spineIndex) : 0,
-                              entry.level);
-        }
-        return;
-      }
-    }
-  }
-
-  // Fallback for non-EPUB or if bulk read fails
   const uint16_t count = core.content.tocCount();
   for (uint16_t i = 0; i < count && i < ui::ChapterListView::MAX_CHAPTERS; i++) {
     auto result = core.content.getTocEntry(i);
@@ -2985,7 +2970,7 @@ void ReaderState::populateTocView(Core& core) {
   }
 }
 
-int ReaderState::findCurrentTocEntry(Core& core, int* outRangeStart, int* outRangeEnd) {
+int ReaderState::findCurrentTocEntry(Core& core, int* outRangeStart, int* outRangeEnd, ui::ChapterListView* view) {
   ContentType type = core.content.metadata().type;
 
   if (type == ContentType::Epub) {
@@ -2993,27 +2978,29 @@ int ReaderState::findCurrentTocEntry(Core& core, int* outRangeStart, int* outRan
     if (!provider || !provider->getEpub()) return -1;
     auto epub = provider->getEpubShared();
 
-    // Start with spine-level match as fallback
-    int bestMatch = epub->getTocIndexForSpineIndex(currentSpineIndex_);
+    int bestMatch = -1;
     int bestMatchPage = -1;
     int nextEntryPage = INT_MAX;  // smallest entryPage > currentSectionPage_ in this spine
     bool hasUnresolvedAnchor = false;
 
-    // Load anchor map once from disk (avoids reopening file per TOC entry)
-    std::string cachePath = epubSectionCachePath(epub->getCachePath(), currentSpineIndex_);
-    const auto vp = getReaderViewport(core.settings.statusBar != 0);
-    const auto config = makeRenderConfig(core, THEME_MANAGER.current(), vp);
-    auto anchors = loadAnchorMap(cachePath, config);
-
-    // Refine: find the latest TOC entry whose anchor page <= current page
-    const int tocCount = epub->getTocItemsCount();
-
-    for (int i = 0; i < tocCount; i++) {
-      auto tocItem = epub->getTocItem(i);
-      if (tocItem.spineIndex != currentSpineIndex_) continue;
+    std::vector<std::pair<std::string, uint32_t>> anchors;
+    bool anchorsLoaded = false;
+    int next = 0;
+    auto visit = [&](const BookMetadataCache::TocEntry& tocItem) {
+      const int i = next++;
+      if (view) {
+        view->addChapter(tocItem.title.c_str(), tocItem.spineIndex >= 0 ? tocItem.spineIndex : 0, tocItem.level);
+      }
+      if (tocItem.spineIndex != currentSpineIndex_) return;
 
       int entryPage = 0;  // No anchor = start of spine
       if (!tocItem.anchor.empty()) {
+        if (!anchorsLoaded) {
+          const auto vp = getReaderViewport(core.settings.statusBar != 0);
+          const auto config = makeRenderConfig(core, THEME_MANAGER.current(), vp);
+          anchors = loadAnchorMap(epubSectionCachePath(epub->getCachePath(), currentSpineIndex_), config);
+          anchorsLoaded = true;
+        }
         int anchorPage = -1;
         for (const auto& a : anchors) {
           if (a.first == tocItem.anchor) {
@@ -3023,7 +3010,7 @@ int ReaderState::findCurrentTocEntry(Core& core, int* outRangeStart, int* outRan
         }
         if (anchorPage < 0) {
           hasUnresolvedAnchor = true;
-          continue;
+          return;
         }
         entryPage = anchorPage;
       }
@@ -3031,10 +3018,25 @@ int ReaderState::findCurrentTocEntry(Core& core, int* outRangeStart, int* outRan
       if (entryPage <= currentSectionPage_ && entryPage >= bestMatchPage) {
         bestMatch = i;
         bestMatchPage = entryPage;
+        if (!view) utf8SafeCopy(cachedChapterTitle_, sizeof(cachedChapterTitle_), tocItem.title.c_str());
       } else if (entryPage > currentSectionPage_ && entryPage < nextEntryPage) {
         nextEntryPage = entryPage;
       }
+    };
+    if (!epub->readToc(visit)) {
+      // A bad starting offset can shift every row in a partial scan.
+      if (view)
+        view->clear();
+      else
+        cachedChapterTitle_[0] = '\0';
+      next = 0;
+      bestMatch = bestMatchPage = -1;
+      nextEntryPage = INT_MAX;
+      hasUnresolvedAnchor = false;
+      const int count = epub->getTocItemsCount();
+      while (next < count) visit(epub->getTocItem(next));
     }
+    if (bestMatch < 0) bestMatch = epub->getTocIndexForSpineIndex(currentSpineIndex_);
 
     if (outRangeStart) *outRangeStart = (bestMatchPage >= 0) ? bestMatchPage : INT_MIN;
     // Unresolved anchors mean an unknown chapter boundary may exist above currentSectionPage_;

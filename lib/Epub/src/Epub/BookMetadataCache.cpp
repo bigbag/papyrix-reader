@@ -653,23 +653,18 @@ bool BookMetadataCache::readEntryPosition(const uint32_t lutEntryOffset, uint32_
   return true;
 }
 
-bool BookMetadataCache::readTocEntries(std::vector<TocEntry>& entries, int maxCount) {
-  entries.clear();
+bool BookMetadataCache::readTocEntries(const std::function<void(const TocEntry&)>& visit, int maxCount) {
   if (!loaded || tocCount == 0) return false;
 
   const int count = (maxCount > 0 && maxCount < tocCount) ? maxCount : tocCount;
-  entries.reserve(static_cast<size_t>(count));
 
   uint32_t firstTocPos = 0;
   if (!readEntryPosition(lutOffset + sizeof(uint32_t) * spineCount, firstTocPos)) return false;
 
   for (int i = 0; i < count; i++) {
-    auto entry = readTocEntry(bookFile);
-    if (entry.title.empty() && entry.href.empty()) {
-      entries.clear();
-      return false;
-    }
-    entries.push_back(std::move(entry));
+    const auto entry = readTocEntry(bookFile);
+    if (entry.title.empty() && entry.href.empty()) return false;
+    visit(entry);
   }
 
   return true;

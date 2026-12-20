@@ -2,6 +2,7 @@
 
 #include <SDCardManager.h>
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -110,7 +111,7 @@ class BookMetadataCache {
   bool load();
   SpineEntry getSpineEntry(int index);
   TocEntry getTocEntry(int index);
-  bool readTocEntries(std::vector<TocEntry>& entries, int maxCount);
+  bool readTocEntries(const std::function<void(const TocEntry&)>& visit, int maxCount = 0);
   int getSpineCount() const { return spineCount; }
   int getTocCount() const { return tocCount; }
   bool isLoaded() const { return loaded; }

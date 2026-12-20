@@ -1086,9 +1086,8 @@ BookMetadataCache::TocEntry Epub::getTocItem(const int tocIndex) const {
   return bookMetadataCache->getTocEntry(tocIndex);
 }
 
-bool Epub::getTocItems(std::vector<BookMetadataCache::TocEntry>& entries, int maxCount) const {
-  if (!bookMetadataCache || !bookMetadataCache->isLoaded()) return false;
-  return bookMetadataCache->readTocEntries(entries, maxCount);
+bool Epub::readToc(const std::function<void(const BookMetadataCache::TocEntry&)>& visit) const {
+  return bookMetadataCache && bookMetadataCache->readTocEntries(visit);
 }
 
 int Epub::getTocItemsCount() const {

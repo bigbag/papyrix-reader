@@ -159,6 +159,10 @@ TestBookData makeLargeTestBook(int spineCount, int tocCount) {
   return data;
 }
 
+bool collectToc(BookMetadataCache& cache, std::vector<BookMetadataCache::TocEntry>& entries, int limit) {
+  return cache.readTocEntries([&](const auto& entry) { entries.push_back(entry); }, limit);
+}
+
 }  // namespace
 
 int main() {
@@ -229,7 +233,7 @@ int main() {
     cache.load();
 
     std::vector<BookMetadataCache::TocEntry> entries;
-    runner.expectTrue(cache.readTocEntries(entries, 256), "BulkToc_Success");
+    runner.expectTrue(collectToc(cache, entries, 256), "BulkToc_Success");
     runner.expectEq(size_t(4), entries.size(), "BulkToc_Count");
 
     runner.expectEqual("Introduction", entries[0].title, "BulkToc_0_Title");
@@ -257,7 +261,7 @@ int main() {
     cache.load();
 
     std::vector<BookMetadataCache::TocEntry> entries;
-    runner.expectTrue(cache.readTocEntries(entries, 2), "BulkToc_MaxCount_Success");
+    runner.expectTrue(collectToc(cache, entries, 2), "BulkToc_MaxCount_Success");
     runner.expectEq(size_t(2), entries.size(), "BulkToc_MaxCount_Count");
     runner.expectEqual("Introduction", entries[0].title, "BulkToc_MaxCount_0");
     runner.expectEqual("Main Content", entries[1].title, "BulkToc_MaxCount_1");
@@ -274,7 +278,7 @@ int main() {
     cache.load();
 
     std::vector<BookMetadataCache::TocEntry> entries;
-    runner.expectTrue(cache.readTocEntries(entries, 256), "BulkToc_Large_Success");
+    runner.expectTrue(collectToc(cache, entries, 256), "BulkToc_Large_Success");
     runner.expectEq(size_t(256), entries.size(), "BulkToc_Large_Count");
 
     runner.expectEqual("Chapter 0", entries[0].title, "BulkToc_Large_First");
@@ -297,7 +301,7 @@ int main() {
     cache.load();
 
     std::vector<BookMetadataCache::TocEntry> entries;
-    runner.expectFalse(cache.readTocEntries(entries, 256), "BulkToc_Empty_ReturnsFalse");
+    runner.expectFalse(collectToc(cache, entries, 256), "BulkToc_Empty_ReturnsFalse");
     runner.expectEq(size_t(0), entries.size(), "BulkToc_Empty_Count");
   }
 
@@ -308,11 +312,16 @@ int main() {
     auto data = makeLargeTestBook(50, 30);
     SdMan.registerFile("/cache/book.bin", buildBookBin(data));
 
+    SdMan.setFailSeekAfter(2);
+    BookMetadataCache sequential("/cache");
+    runner.expectTrue(sequential.load(), "Open a book with a limited seek budget");
+    SdMan.setFailSeekAfter(SIZE_MAX);
     BookMetadataCache cache("/cache");
     cache.load();
 
     std::vector<BookMetadataCache::TocEntry> bulk;
-    cache.readTocEntries(bulk, 30);
+    if (!runner.expectTrue(collectToc(sequential, bulk, 30) && bulk.size() == 30,
+                           "Read the entire TOC with two seeks")) return 1;
 
     bool allMatch = true;
     for (int i = 0; i < 30; i++) {
@@ -419,7 +428,7 @@ int main() {
     BookMetadataCache cache("/cache");
     runner.expectTrue(cache.load(), "TruncatedTocEntry_LoadsHeader");
     std::vector<BookMetadataCache::TocEntry> entries;
-    runner.expectFalse(cache.readTocEntries(entries, 4), "TruncatedTocEntry_Rejected");
+    runner.expectFalse(collectToc(cache, entries, 4), "TruncatedTocEntry_Rejected");
     runner.expectEq<size_t>(0, entries.size(), "TruncatedTocEntry_ClearsOutput");
   }
 

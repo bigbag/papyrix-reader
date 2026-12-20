@@ -218,7 +218,8 @@ class ReaderState : public State {
   int tocVisibleCount() const;
   bool resolveFb2Chapters(Core& core);
   void populateTocView(Core& core);
-  int findCurrentTocEntry(Core& core, int* outRangeStart = nullptr, int* outRangeEnd = nullptr);
+  int findCurrentTocEntry(Core& core, int* outRangeStart = nullptr, int* outRangeEnd = nullptr,
+                          ui::ChapterListView* view = nullptr);
   void jumpToTocEntry(Core& core, int tocIndex);
 
   // Menu overlay mode

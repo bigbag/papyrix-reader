@@ -93,7 +93,7 @@ class Epub {
   bool getSpineItemSizes(std::vector<size_t>& sizes) const;
   BookMetadataCache::SpineEntry getSpineItem(int spineIndex) const;
   BookMetadataCache::TocEntry getTocItem(int tocIndex) const;
-  bool getTocItems(std::vector<BookMetadataCache::TocEntry>& entries, int maxCount) const;
+  bool readToc(const std::function<void(const BookMetadataCache::TocEntry&)>& visit) const;
   int getSpineItemsCount() const;
   int getTocItemsCount() const;
   int getSpineIndexForTocIndex(int tocIndex) const;
