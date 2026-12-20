@@ -268,9 +268,10 @@ int main() {
     runner.expectTrue(cached.load() && opens == 1, "a complete cache only needs the source fingerprint");
     SdMan.setReadObserver({});
   }
-  {
+  for (const std::string title : {"\xCA\xED\xE8\xE3\xE0", "ASCII title"}) {
     const auto xml = "<?xml version='1.0' encoding='windows-1251'?><!DOCTYPE FictionBook [<!ENTITY ref 'art'>]>"
-                     "<FictionBook><description><title-info><book-title>\xCA\xED\xE8\xE3\xE0</book-title></title-info>"
+                     "<FictionBook><description><title-info><book-title>" + title + "</book-title>"
+                     "<annotation><p><image href='#art'/></p></annotation></title-info>"
                      "</description><body><section>" + std::string(4200, ' ') +
                      "<p>\xCF\xF0\xE8\xE2\xE5\xF2</p><image href='#&ref;'/></section></body>"
                      "<binary id='art'>" + png + "</binary></FictionBook>";
@@ -283,6 +284,18 @@ int main() {
       runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == "Привет#",
                         "cold and warm layouts use the book encoding after a long ASCII prefix");
     }
+  }
+  for (const std::string encoding : {"windows-1251", "ISO-8859-2"}) {
+    const std::string word = encoding == "windows-1251" ? "И" : "ASCII";
+    std::string xml = "<?xml version='1.0' encoding='" + encoding + "'?><FictionBook><body><section><p>";
+    xml.resize(4095, ' ');
+    SdMan.registerFile(path, xml + word + "</p></section></body></FictionBook>");
+    Fb2 book(path, "/cache");
+    runner.expectTrue(book.load(), "open UTF-8 and ASCII files with stale declarations");
+    Fb2Parser parser(book, 0, renderer, config);
+    std::string text;
+    runner.expectTrue(parser.parsePages([&](auto page) { text += contents(*page); }) && text == word,
+                      "keep the first character at the probe boundary");
   }
   {
     SdMan.registerFile(path, bookXml("<title><p>Chapter</p></title><poem><title><p>Poem</p></title></poem>"

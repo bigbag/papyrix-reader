@@ -81,6 +81,8 @@ struct Fb2::Scan {
   size_t pendingCount = 0;
   bool skippedImages = false;
   bool rescanParents = false;
+  bool legacyDeclaration = false;
+  bool useDeclaration = false;
   FsFile index;
   uint32_t buckets[kImageBuckets] = {};
   bool metadataOnly = false;
@@ -467,7 +469,9 @@ bool Fb2::parseXmlStream(bool* indexed) {
 
   parentSections_.reset();
   uint8_t buffer[4096];
-  for (int pass = 0; pass < 2; ++pass) {
+  bool useDeclaration = false;
+  bool haveParentMap = false;
+  for (;;) {
     // Discard partial cache data. Keep the parent map for a book with a long illustrated preface.
     sectionCounter_ = 0;
     sectionOffsets_.clear();
@@ -477,6 +481,14 @@ bool Fb2::parseXmlStream(bool* indexed) {
     tocLut_.clear();
     tocItemCount_ = 0;
     bodyCount_ = 0;
+    inBody = inSectionTitle_ = false;
+    inTitleInfo = inBookTitle = inLang = inCoverPage = false;
+    inAuthor = inFirstName = inLastName = false;
+    currentAuthorFirst.clear();
+    currentAuthorLast.clear();
+    currentSectionTitle_.clear();
+    sectionTitleDepth_ = 0;
+    prologBytes_ = 0;
     coverBinaryOffset_ = -1;
     coverRef.clear();
     coverContentType.clear();
@@ -487,9 +499,16 @@ bool Fb2::parseXmlStream(bool* indexed) {
     Scan scan;
     scan.book = this;
     scan.metadataOnly = !indexed;
-    if (!scanBook(scan, buffer, sizeof(buffer))) return false;
+    scan.useDeclaration = useDeclaration;
+    if (!scanBook(scan, buffer, sizeof(buffer))) {
+      if (useDeclaration || !scan.useDeclaration) return false;
+      useDeclaration = true;
+      parentSections_.reset();
+      continue;
+    }
     if (scan.rescanParents) {
-      if (pass) return false;
+      if (haveParentMap) return false;
+      haveParentMap = true;
       continue;
     }
     if (indexed) *indexed = scan.indexed;
@@ -511,8 +530,8 @@ bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::fun
       return false;
     }
     // Some UTF-8 books declare a legacy encoding.
-    scan.book->explicitEncoding_ =
-        detectEncoding(buffer, peekBytes, scan.book->bomSkip_) == Encoding::Utf8 ? "UTF-8" : nullptr;
+    const auto encoding = detectEncoding(buffer, peekBytes, scan.book->bomSkip_);
+    scan.book->explicitEncoding_ = !scan.useDeclaration && encoding == Encoding::Utf8 ? "UTF-8" : nullptr;
   }
   scan.bomSkip = bomSkip_;
   if (!file.seek(bomSkip_)) {
@@ -532,6 +551,11 @@ bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::fun
         scan.index.write(reinterpret_cast<const uint8_t*>(scan.buckets), sizeof(scan.buckets)) == sizeof(scan.buckets);
   }
   XML_SetUserData(scan.parser, &scan);
+  if (scan.book && explicitEncoding_ && !bomSkip_) {
+    XML_SetXmlDeclHandler(scan.parser, [](void* data, const char*, const char* encoding, int) {
+      static_cast<Scan*>(data)->legacyDeclaration = encoding && !encodingNameEquals(encoding, "utf-8");
+    });
+  }
   XML_SetUnknownEncodingHandler(scan.parser, expatUnknownEncodingHandler, nullptr);
   XML_SetElementHandler(scan.parser, startElement, endElement);
   if (scan.book) XML_SetCharacterDataHandler(scan.parser, characterData);
@@ -550,6 +574,12 @@ bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::fun
     const int done = (file.available() == 0) ? 1 : 0;
     if (XML_Parse(parser, reinterpret_cast<const char*>(buffer), bytesRead, done) == XML_STATUS_ERROR) {
       if (scan.metadataOnly && XML_GetErrorCode(parser) == XML_ERROR_ABORTED) break;
+      // A long ASCII prefix can hide the declared encoding from the probe.
+      if (scan.legacyDeclaration && XML_GetErrorCode(parser) == XML_ERROR_INVALID_TOKEN) {
+        scan.useDeclaration = true;
+        success = false;
+        break;
+      }
       LOG_ERR(TAG, "XML parse error: %s", XML_ErrorString(XML_GetErrorCode(parser)));
       success = false;
       break;
