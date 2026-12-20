@@ -31,6 +31,7 @@ HARNESS = r'''
 #include <memory>
 #include <string>
 #include "content/GlobalPageMetrics.h"
+#include "content/BookmarkManager.h"
 #include "core/ReaderButtonDispatcher.h"
 #include "states/State.h"
 #include "ui/TouchLayout.h"
@@ -249,6 +250,12 @@ struct ReaderState {
   bool cancelIndexingChunk = false;
   uint32_t bookmarkNotifyMs_ = 0, indexingLastRenderMs_ = 0;
   int bookmarkCount_ = 0;
+  Bookmark bookmarks_[BookmarkManager::MAX_BOOKMARKS]{};
+  bool bookmarksLoaded_ = true;
+  char cachedChapterTitle_[64]{};
+  int cachedChapterSpine_ = -1;
+  void populateBookmarkView() {}
+  void jumpToBookmark(Core&, int);
   ReaderButtonDispatcher readerButtons_;
   ui::OverlayTapGuard overlayTapGuard_;
   int currentSpineIndex_ = 0, currentSectionPage_ = 0, lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
@@ -323,7 +330,7 @@ struct ReaderState {
   void recordReadingActivityIfMoved(int, int, uint32_t) {}
   void navigateNextChapter(Core&) { assert(false); }
   void navigatePrevChapter(Core&) { assert(false); }
-  void addBookmark(Core&) { assert(false); }
+  void addBookmark(Core&);
   void showBookmarkNotification(Core&) { assert(false); }
   bool renderCoverPage(Core&) { return coverSucceeds; }
   void loadCacheFromDisk(Core&) {
@@ -391,6 +398,42 @@ void check(bool condition, const char* message) {
 }  // namespace papyrix
 int main() {
   using namespace papyrix;
+  for (auto type : {ContentType::Fb2, ContentType::Epub}) {
+    reset();
+    core.content.meta.type = type;
+    core.content.provider.sections = 3;
+    ReaderState reader;
+    reader.currentSpineIndex_ = reader.lastRenderedSpineIndex_ = 2;
+    reader.lastRenderedSectionPage_ = 1;
+    reader.addBookmark(core);
+    reader.lastRenderedSpineIndex_ = 0;
+    reader.lastRenderedSectionPage_ = 3;
+    reader.addBookmark(core);
+    reader.parser_ = std::make_unique<Parser>();
+    reader.parserSpineIndex_ = 2;
+    reader.jumpToBookmark(core, 0);
+    check(reader.currentSpineIndex_ == 0 && reader.currentSectionPage_ == 3 &&
+              !reader.pageCache_ && !reader.parser_ && reader.parserSpineIndex_ == -1,
+          "bookmarks follow chapter order and discard layout from another chapter");
+    reader.pageCache_ = std::make_unique<Cache>();
+    reader.jumpToBookmark(core, 0);
+    check(reader.pageCache_ != nullptr, "a bookmark in the same chapter reuses its layout");
+    reader.jumpToBookmark(core, 1);
+    check(reader.currentSpineIndex_ == 2 && reader.currentSectionPage_ == 1, "return to a later bookmarked chapter");
+    reader.bookmarks_[0].spineIndex = 3;
+    reader.jumpToBookmark(core, 0);
+    check(reader.currentSpineIndex_ == 2 && reader.currentSectionPage_ == 1, "ignore a chapter removed from the book");
+    reader.pageCache_ = std::make_unique<Cache>();
+    reader.bookmarks_[0].spineIndex = 1;
+    reader.bookmarks_[0].sectionPage = -1;
+    reader.jumpToBookmark(core, 0);
+    check(reader.currentSpineIndex_ == 2 && reader.currentSectionPage_ == 1 && reader.pageCache_,
+          "reject a cover sentinel in a nonzero chapter");
+    reader.bookmarks_[0].spineIndex = 0;
+    reader.jumpToBookmark(core, 0);
+    check(reader.currentSpineIndex_ == 0 && reader.currentSectionPage_ == -1 && !reader.pageCache_,
+          "the real cover bookmark remains available");
+  }
   for (bool cover : {false, true}) {
     for (bool landscape : {false, true}) {
       for (bool pageTaps : {false, true}) {
@@ -897,11 +940,14 @@ def main():
                       "void ReaderState::endCacheWait(", "StateTransition ReaderState::update(",
                       "void ReaderState::enterMenuMode(", "void ReaderState::exitMenuMode(",
                       "void ReaderState::handleMenuInput(", "void ReaderState::handleMenuAction(",
+                      "void ReaderState::addBookmark(", "void ReaderState::jumpToBookmark(",
                       "void ReaderState::enterBookStatsMode("]
     if "void ReaderState::onPageRendered(" in reader:
         reader_methods.append("void ReaderState::onPageRendered(")
     harness = HARNESS.replace("@BOOT@", "\n".join(block(boot, name) for name in boot_methods))
-    harness = harness.replace("@READER@", "\n".join(block(reader, name) for name in reader_methods))
+    bookmarks = (ROOT / "src/content/BookmarkManager.cpp").read_text()
+    reader_methods_code = block(bookmarks, "int BookmarkManager::findAt(")
+    harness = harness.replace("@READER@", reader_methods_code + "\n" + "\n".join(block(reader, name) for name in reader_methods))
     navigation = (ROOT / "src/content/ReaderNavigation.cpp").read_text()
     harness = harness.replace("@PAGE_TURNS@", "\n".join(block(navigation, "ReaderNavigation::NavResult ReaderNavigation::" + name)
                                                        for name in ("prev(", "next(")))

@@ -3510,7 +3510,7 @@ void ReaderState::addBookmark(Core& core) {
   int insertPos = bookmarkCount_;
   for (int i = 0; i < bookmarkCount_; i++) {
     bool insertHere = false;
-    if (type == ContentType::Epub) {
+    if (type == ContentType::Epub || type == ContentType::Fb2) {
       if (bm.spineIndex < bookmarks_[i].spineIndex ||
           (bm.spineIndex == bookmarks_[i].spineIndex && bm.sectionPage < bookmarks_[i].sectionPage)) {
         insertHere = true;
@@ -3577,7 +3577,11 @@ void ReaderState::jumpToBookmark(Core& core, int index) {
   const Bookmark& bm = bookmarks_[index];
   ContentType type = core.content.metadata().type;
 
-  if (type == ContentType::Epub) {
+  if (type == ContentType::Epub || type == ContentType::Fb2) {
+    const int sections = type == ContentType::Fb2 ? core.content.asFb2()->getSectionCount()
+                                                  : core.content.asEpub()->getEpub()->getSpineItemsCount();
+    if (bm.spineIndex < 0 || bm.spineIndex >= sections) return;
+    if (bm.sectionPage < 0 && !ReaderNavigation::isCoverPosition(bm.spineIndex, bm.sectionPage)) return;
     if (bm.spineIndex != currentSpineIndex_) {
       currentSpineIndex_ = bm.spineIndex;
       parser_.reset();
