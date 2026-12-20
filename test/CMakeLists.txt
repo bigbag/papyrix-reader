@@ -75,6 +75,15 @@ FetchContent_Declare(pngle
   URL_HASH SHA256=3c0e6c5a4b70b6e207e7aa2a953caeb4d1360179ed6dbab2a295dca6af8e1b37)
 FetchContent_MakeAvailable(pngle)
 set(PNGLE_DIR "${pngle_SOURCE_DIR}/src")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(PNGLE_PATCH "${PROJECT_ROOT}/scripts/patch_pngle.py")
+set(PNGLE_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/patched-pngle/pngle.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PNGLE_PATCH}" "${PNGLE_DIR}/pngle.c")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${PNGLE_PATCH}" "${PNGLE_DIR}/pngle.c" "${PNGLE_SOURCE}"
+                RESULT_VARIABLE PNGLE_RESULT)
+if(NOT PNGLE_RESULT EQUAL 0)
+  message(FATAL_ERROR "Cannot prepare pngle")
+endif()
 
 foreach(TEST_SRC ${TEST_SOURCES})
   get_filename_component(TEST_NAME ${TEST_SRC} NAME_WE)
@@ -99,7 +108,7 @@ foreach(TEST_SRC ${TEST_SOURCES})
         ${PROJECT_ROOT}/lib/JpegToBmpConverter/src/JpegToBmpConverter.cpp
         ${PROJECT_ROOT}/lib/PngToBmpConverter/src/PngToBmpConverter.cpp
         ${PROJECT_ROOT}/lib/picojpeg/src/picojpeg.c
-        ${PNGLE_DIR}/pngle.c ${PNGLE_DIR}/miniz.c
+        ${PNGLE_SOURCE} ${PNGLE_DIR}/miniz.c
         ${PROJECT_ROOT}/lib/GfxRenderer/src/Bitmap.cpp
         ${PROJECT_ROOT}/lib/GfxRenderer/src/BitmapHelpers.cpp
         ${PROJECT_ROOT}/lib/GfxRenderer/src/PackedCoverReducer.cpp
@@ -769,7 +778,7 @@ foreach(TEST_SRC ${TEST_SOURCES})
     if(TEST_NAME STREQUAL "EpubCoverDiscoveryTest" OR TEST_NAME STREQUAL "Fb2ImagesTest")
       target_sources(${TEST_NAME} PRIVATE
         ${PROJECT_ROOT}/lib/picojpeg/src/picojpeg.c
-        ${PNGLE_DIR}/pngle.c ${PNGLE_DIR}/miniz.c)
+        ${PNGLE_SOURCE} ${PNGLE_DIR}/miniz.c)
       target_include_directories(${TEST_NAME} BEFORE PRIVATE
         ${PROJECT_ROOT}/lib/picojpeg/src ${PNGLE_DIR})
     else()
@@ -896,7 +905,7 @@ foreach(TEST_SRC ${TEST_SOURCES})
       ${PROJECT_ROOT}/lib/PngToBmpConverter/src/PngToBmpConverter.cpp
       ${PROJECT_ROOT}/lib/JpegToBmpConverter/src/JpegToBmpConverter.cpp
       ${PROJECT_ROOT}/lib/picojpeg/src/picojpeg.c
-      ${PNGLE_DIR}/pngle.c ${PNGLE_DIR}/miniz.c
+      ${PNGLE_SOURCE} ${PNGLE_DIR}/miniz.c
       ${PROJECT_ROOT}/lib/FsHelpers/src/FsHelpers.cpp
       ${PROJECT_ROOT}/lib/EpdFont/src/EpdFont.cpp
       ${PROJECT_ROOT}/lib/EpdFont/src/EpdFontFamily.cpp

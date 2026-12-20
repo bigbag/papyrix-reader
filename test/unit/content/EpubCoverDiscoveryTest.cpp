@@ -4,6 +4,7 @@
 #include <Epub.h>
 #include <HardwareIdentity.h>
 #include <HomeThumbnail.h>
+#include <PngToBmpConverter.h>
 #include <SDCardManager.h>
 #include <platform_stubs.h>
 
@@ -152,15 +153,7 @@ void appendPngChunk(std::string& png, const char* type, const std::string& chunk
   png += be32(crc32Of(std::string(type, 4) + chunkData));
 }
 
-// Uniform gray pixels produce stable black or white output.
-std::string buildPng(const uint16_t w, const uint16_t h, const uint8_t gray, const size_t noiseBytes = 0) {
-  std::string raw;
-  raw.reserve((static_cast<size_t>(w) * 3 + 1) * h);
-  for (uint16_t y = 0; y < h; y++) {
-    raw.push_back('\0');
-    raw.append(static_cast<size_t>(w) * 3, gray);
-  }
-
+std::string encodePng(uint16_t w, uint16_t h, const std::string& raw, uint8_t depth, uint8_t type, size_t noiseBytes = 0) {
   std::string zlib;
   zlib.push_back(0x78);
   zlib.push_back(0x01);
@@ -180,8 +173,8 @@ std::string buildPng(const uint16_t w, const uint16_t h, const uint8_t gray, con
 
   std::string png("\x89PNG\r\n\x1a\n", 8);
   std::string ihdr = be32(w) + be32(h);
-  ihdr += '\x08';
-  ihdr += '\x02';  // RGB
+  ihdr += static_cast<char>(depth);
+  ihdr += static_cast<char>(type);
   ihdr += '\0';
   ihdr += '\0';
   ihdr += '\0';
@@ -190,6 +183,16 @@ std::string buildPng(const uint16_t w, const uint16_t h, const uint8_t gray, con
   appendPngChunk(png, "IDAT", zlib);
   appendPngChunk(png, "IEND", "");
   return png;
+}
+
+std::string buildPng(const uint16_t w, const uint16_t h, const uint8_t gray, const size_t noiseBytes = 0) {
+  std::string raw;
+  raw.reserve((static_cast<size_t>(w) * 3 + 1) * h);
+  for (uint16_t y = 0; y < h; y++) {
+    raw.push_back('\0');
+    raw.append(static_cast<size_t>(w) * 3, gray);
+  }
+  return encodePng(w, h, raw, 8, 2, noiseBytes);
 }
 
 // Detects as PNG but fails to decode.
@@ -336,6 +339,26 @@ int main() {
   runner.expectTrue(
       identity.applyBoardSelection({papyrix::board::BoardId::X3, papyrix::board::BoardSelectionSource::Override}, {}),
       "board selected");
+
+  {
+    // Paeth repeats the first row. The next row inverts the alpha channel.
+    const std::string rows("\0\0\0\0\xff\0\0\0\0\0\0\0\xff"
+                           "\4\0\0\0\0\0\0\0\0\0\0\0\0"
+                           "\2\0\0\0\1\0\0\0\xff\0\0\0\1", 39);
+    for (const auto& png : {encodePng(3, 3, rows, 8, 6),
+                            encodePng(3, 3, std::string("\0\x40\4\0\2\x60", 6), 1, 0),
+                            encodePng(3, 3, std::string("\0\0\0\xff\xff\0\0\4\0\0\0\0\0\0\2\xff\xff\1\1\xff\xff", 21), 16, 0)}) {
+      FsFile input;
+      FsFile output;
+      input.setBuffer(png);
+      output.setBuffer("");
+      runner.expectTrue(PngToBmpConverter::pngFileToBmpStreamWithSize(input, output, 3, 3, true),
+                        "Decode odd-width PNG rows across ring boundaries");
+      const auto bmp = output.getBuffer();
+      runner.expectTrue(bmp.size() == 74 && bmp[62] == 0x40 && bmp[66] == 0x40 && uint8_t(bmp[70]) == 0xa0,
+                        "Preserve alternating black and white pixels across Paeth and Up filters");
+    }
+  }
 
   // Use a different image at guessed paths to detect incorrect precedence.
   const auto commonDecoyEntries = std::vector<ZipEntry>{
