@@ -575,12 +575,13 @@ int main() {
     parser.anchors.emplace_back("late", 8);
     state.pageCache_ = std::make_unique<PageCache>(target);
     assert(state.pageCache_->load(config));
-    if (ambiguousCommit) SdMan.setPathSyncResult(target, false);
-    else SdMan.setOpenFileForWriteFailCount(1);
+    const std::string failedWrite = ambiguousCommit ? target : seed.storagePath() + ".anchors.tmp";
+    SdMan.setPathSyncResult(failedWrite, false);
     state.createOrExtendCacheImpl(parser, target, config, true);
-    SdMan.setPathSyncResult(target, true);
+    SdMan.setPathSyncResult(failedWrite, true);
     assert(state.pageCache_ && !state.pageCache_->isPartial() && state.pageCache_->loadPage(9));
     assert(ReaderState::loadAnchorPage(target, "early", config) == -1);
+    assert(ReaderState::loadAnchorPage(target, "late", config) == -1);
     const auto snapshot = state.pageCache_->storagePath();
     PageCache::setFailSerializeInterval(1);
     state.jumpToTocEntry(core, 0);
