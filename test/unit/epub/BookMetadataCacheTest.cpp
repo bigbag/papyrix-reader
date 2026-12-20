@@ -540,6 +540,33 @@ int main() {
     }
   }
 
+  {
+    SdMan.reset();
+    BookMetadataCache cache("/cache");
+    runner.expectTrue(cache.beginWrite() && cache.beginContentOpfPass(), "Start a book without contents");
+    cache.createSpineEntry("chapter.xhtml");
+    runner.expectTrue(cache.endContentOpfPass(), "Save the spine before skipping contents");
+    SdMan.setPathCloseResult("/cache/toc.bin.tmp", false);
+    runner.expectFalse(cache.skipTocPass(), "Reject an empty contents file that fails to close");
+  }
+
+  for (const std::string fault : {"sector", "tail", "sync", "close"}) {
+    SdMan.reset();
+    BookMetadataCache cache("/cache");
+    runner.expectTrue(cache.beginWrite() && cache.beginContentOpfPass(), "Start a book with a contents fault");
+    cache.createSpineEntry("chapter.xhtml");
+    runner.expectTrue(cache.endContentOpfPass(), "Save the spine before the contents fault");
+    const std::string path = "/cache/toc.bin.tmp";
+    if (fault == "sector") SdMan.setPathWriteLimit(path, 511);
+    if (fault == "tail") SdMan.setPathWriteLimit(path, 512);
+    if (fault == "sync") SdMan.setPathSyncResult(path, false);
+    if (fault == "close") SdMan.setPathCloseResult(path, false);
+    runner.expectTrue(cache.beginTocPass(), "Open the contents file before the fault");
+    for (int i = 0; i < 4; ++i) cache.createTocEntry(std::string(110, 'A'), "chapter.xhtml", "", 0);
+    runner.expectFalse(cache.endTocPass(), "Reject incomplete contents: " + fault);
+    runner.expectFalse(cache.endWrite(), "Block publication after a contents fault: " + fault);
+  }
+
   for (bool lowHeap : {false, true}) {
     SdMan.reset();
     auto data = makeLargeTestBook(265, 260);
@@ -550,6 +577,7 @@ int main() {
     runner.expectTrue(cache.endContentOpfPass(), "Save the reading order");
     if (lowHeap) testSetLargestFreeBlock(20 * 1024);
     const auto start = gMockBufferReadCalls;
+    const auto writesBefore = gMockBufferWriteCalls;
     runner.expectTrue(cache.beginTocPass(), "Open the contents list");
     for (auto it = data.toc.rbegin(); it != data.toc.rend(); ++it) {
       cache.createTocEntry(it->title, it->href, it->anchor, it->level);
@@ -560,6 +588,10 @@ int main() {
     testResetLargestFreeBlock();
     const auto reads = gMockBufferReadCalls - start;
     if (!lowHeap) {
+      const auto writes = gMockBufferWriteCalls - writesBefore;
+      const auto bytes = SdMan.getWrittenData("/cache/toc.bin.tmp").size();
+      runner.expectTrue(writes <= (bytes + 511) / 512, "Batch contents links into sectors",
+                        std::to_string(writes) + " writes");
       runner.expectTrue(reads <= 4 * (data.spine.size() + cache.getTocCount()),
                         "Resolve reversed links without repeated spine scans", std::to_string(reads) + " reads");
     }

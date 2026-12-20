@@ -83,6 +83,8 @@ class BookMetadataCache {
   FsFile tocFile;
   std::unique_ptr<BookWriter> passWriter;
 
+  void startPassWriter(FsFile& file);
+  bool finishPassWriter(FsFile& file);
   SpineEntry readSpineEntry(FsFile& file) const;
   TocEntry readTocEntry(FsFile& file) const;
   bool readEntryPosition(uint32_t lutEntryOffset, uint32_t& entryPosition);

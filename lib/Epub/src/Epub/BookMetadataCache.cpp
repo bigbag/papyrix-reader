@@ -74,13 +74,21 @@ bool BookMetadataCache::beginContentOpfPass() {
   return success;
 }
 
-bool BookMetadataCache::endContentOpfPass() {
+void BookMetadataCache::startPassWriter(FsFile& file) {
+  if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= MIN_HEAP_FOR_TOC + sizeof(BookWriter)) {
+    passWriter.reset(new (std::nothrow) BookWriter(file));
+  }
+}
+
+bool BookMetadataCache::finishPassWriter(FsFile& file) {
   if (!buildFailed && passWriter && !passWriter->flush()) buildFailed = true;
   passWriter.reset();
-  if (!spineFile.sync()) buildFailed = true;
-  if (!spineFile.close()) buildFailed = true;
+  if (!buildFailed && !file.sync()) buildFailed = true;
+  if (!file.close()) buildFailed = true;
   return !buildFailed;
 }
+
+bool BookMetadataCache::endContentOpfPass() { return finishPassWriter(spineFile); }
 
 bool BookMetadataCache::beginTocPass() {
   if (buildFailed) return false;
@@ -107,10 +115,8 @@ bool BookMetadataCache::beginTocPass() {
 
 bool BookMetadataCache::endTocPass() {
   spineLookup.reset();
-  const bool success = !buildFailed && tocFile.sync();
-  tocFile.close();
+  const bool success = finishPassWriter(tocFile);
   spineFile.close();
-  if (!success) buildFailed = true;
   return success;
 }
 
@@ -122,10 +128,7 @@ bool BookMetadataCache::skipTocPass() {
     buildFailed = true;
     return false;
   }
-  const bool success = tocFile.sync();
-  tocFile.close();
-  if (!success) buildFailed = true;
-  return success;
+  return finishPassWriter(tocFile);
 }
 
 bool BookMetadataCache::stashTocCandidate() {
@@ -487,9 +490,7 @@ void BookMetadataCache::createSpineEntry(const std::string& href) {
     return;
   }
 
-  if (spineCount == 0 && heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) >= MIN_HEAP_FOR_TOC + sizeof(BookWriter)) {
-    passWriter.reset(new (std::nothrow) BookWriter(spineFile));
-  }
+  if (spineCount == 0) startPassWriter(spineFile);
   const SpineEntry entry(href, -1);
   const bool written = passWriter ? writeSpineEntry(*passWriter, entry) : writeSpineEntry(spineFile, entry);
   if (!written) {
@@ -550,8 +551,10 @@ void BookMetadataCache::createTocEntry(const std::string& title, const std::stri
     }
   }
 
+  if (tocCount == 0) startPassWriter(tocFile);
   const TocEntry entry(title, href, anchor, level, spineIndex);
-  if (!writeTocEntry(tocFile, entry)) {
+  const bool written = passWriter ? writeTocEntry(*passWriter, entry) : writeTocEntry(tocFile, entry);
+  if (!written) {
     buildFailed = true;
     return;
   }
