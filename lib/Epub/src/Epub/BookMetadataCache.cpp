@@ -4,6 +4,8 @@
 #include <Serialization.h>
 #include <esp_heap_caps.h>
 
+#include <algorithm>
+#include <cstring>
 #include <new>
 #include <vector>
 
@@ -17,6 +19,49 @@ constexpr char bookBinBackupFile[] = "/book.bin.bak";
 constexpr char tmpSpineBinFile[] = "/spine.bin.tmp";
 constexpr char tmpTocBinFile[] = "/toc.bin.tmp";
 constexpr char tmpTocAltFile[] = "/toc.bin.tmp.alt";
+
+// SdFat shares one data sector across files. Keep partial output in RAM
+// while the reader switches between input and output files.
+class BookWriter {
+ public:
+  explicit BookWriter(FsFile& file) : file_(file) {}
+
+  size_t write(const uint8_t* data, size_t size) {
+    size_t remaining = size;
+    while (remaining) {
+      const size_t n = std::min(remaining, sizeof(buffer_) - used_);
+      memcpy(buffer_ + used_, data, n);
+      data += n;
+      remaining -= n;
+      used_ += n;
+      if (used_ == sizeof(buffer_) && !flush()) return 0;
+    }
+    return size;
+  }
+
+  bool flush() {
+    if (used_ && file_.write(buffer_, used_) != used_) return false;
+    used_ = 0;
+    return true;
+  }
+
+ private:
+  FsFile& file_;
+  uint8_t buffer_[512];
+  size_t used_ = 0;
+};
+
+template <typename Output>
+bool writeSpineEntry(Output& file, const BookMetadataCache::SpineEntry& entry) {
+  return serialization::writeStringChecked(file, entry.href) && serialization::writePodChecked(file, entry.tocIndex);
+}
+
+template <typename Output>
+bool writeTocEntry(Output& file, const BookMetadataCache::TocEntry& entry) {
+  return serialization::writeStringChecked(file, entry.title) && serialization::writeStringChecked(file, entry.href) &&
+         serialization::writeStringChecked(file, entry.anchor) && serialization::writePodChecked(file, entry.level) &&
+         serialization::writePodChecked(file, entry.spineIndex);
+}
 }  // namespace
 
 /* ============= WRITING / BUILDING FUNCTIONS ================ */
@@ -182,74 +227,63 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
   if (metadataSize > UINT32_MAX - headerSize || lutSize > UINT32_MAX - headerSize - metadataSize) return fail();
   const uint32_t lutOffset = static_cast<uint32_t>(headerSize + metadataSize);
 
-  bool writeOk = serialization::writePodChecked(bookFile, BOOK_CACHE_VERSION) &&
-                 serialization::writePodChecked(bookFile, lutOffset) &&
-                 serialization::writePodChecked(bookFile, spineCount) &&
-                 serialization::writePodChecked(bookFile, tocCount) &&
-                 serialization::writeStringChecked(bookFile, metadata.title) &&
-                 serialization::writeStringChecked(bookFile, metadata.author) &&
-                 serialization::writeStringChecked(bookFile, metadata.language) &&
-                 serialization::writeStringChecked(bookFile, metadata.coverItemHref) &&
-                 serialization::writeStringChecked(bookFile, metadata.textReferenceHref);
-  if (!writeOk || !spineFile.seek(0)) return fail();
+  BookWriter output(bookFile);
+  if (!serialization::writePodChecked(output, BOOK_CACHE_VERSION) ||
+      !serialization::writePodChecked(output, lutOffset) || !serialization::writePodChecked(output, spineCount) ||
+      !serialization::writePodChecked(output, tocCount) || !serialization::writeStringChecked(output, metadata.title) ||
+      !serialization::writeStringChecked(output, metadata.author) ||
+      !serialization::writeStringChecked(output, metadata.language) ||
+      !serialization::writeStringChecked(output, metadata.coverItemHref) ||
+      !serialization::writeStringChecked(output, metadata.textReferenceHref)) {
+    return fail();
+  }
 
   for (uint16_t i = 0; i < spineCount; i++) {
     const uint32_t pos = spineFile.position();
     if (readSpineEntry(spineFile).href.empty() ||
-        !serialization::writePodChecked(bookFile, pos + lutOffset + static_cast<uint32_t>(lutSize))) {
+        !serialization::writePodChecked(output, pos + lutOffset + static_cast<uint32_t>(lutSize))) {
       return fail();
     }
   }
   const uint32_t spineDataSize = spineFile.position();
 
-  if (!tocFile.seek(0)) return fail();
+  std::unique_ptr<int16_t[]> spineToTocIndex;
+  if (tocCount && spineCount) {
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < spineCount * sizeof(int16_t)) return fail();
+    spineToTocIndex.reset(new (std::nothrow) int16_t[spineCount]);
+    if (!spineToTocIndex) return fail();
+    std::fill_n(spineToTocIndex.get(), spineCount, -1);
+  }
   for (uint16_t i = 0; i < tocCount; i++) {
     const uint32_t pos = tocFile.position();
-    if (readTocEntry(tocFile).href.empty() ||
-        !serialization::writePodChecked(bookFile, pos + lutOffset + static_cast<uint32_t>(lutSize) + spineDataSize)) {
+    const auto entry = readTocEntry(tocFile);
+    if (entry.href.empty() ||
+        !serialization::writePodChecked(output, pos + lutOffset + static_cast<uint32_t>(lutSize) + spineDataSize)) {
       return fail();
+    }
+    if (entry.spineIndex >= 0 && entry.spineIndex < spineCount && spineToTocIndex[entry.spineIndex] == -1) {
+      spineToTocIndex[entry.spineIndex] = static_cast<int16_t>(i);
     }
   }
 
   if (!spineFile.seek(0)) return fail();
-  if (tocCount > 0) {
-    std::vector<int16_t> spineToTocIndex(spineCount, -1);
-    if (!tocFile.seek(0)) return fail();
-    for (uint16_t j = 0; j < tocCount; j++) {
-      const auto tocEntry = readTocEntry(tocFile);
-      if (tocEntry.href.empty()) return fail();
-      if (tocEntry.spineIndex >= 0 && static_cast<uint16_t>(tocEntry.spineIndex) < spineCount &&
-          spineToTocIndex[tocEntry.spineIndex] == -1) {
-        spineToTocIndex[tocEntry.spineIndex] = static_cast<int16_t>(j);
-      }
-    }
+  int16_t lastTocIndex = -1;
+  for (uint16_t i = 0; i < spineCount; i++) {
+    auto entry = readSpineEntry(spineFile);
+    if (entry.href.empty()) return fail();
+    if (spineToTocIndex && spineToTocIndex[i] != -1) lastTocIndex = spineToTocIndex[i];
+    entry.tocIndex = lastTocIndex;
+    if (!writeSpineEntry(output, entry)) return fail();
+  }
+  spineToTocIndex.reset();
 
-    int16_t lastSpineTocIndex = -1;
-    for (uint16_t i = 0; i < spineCount; i++) {
-      auto spineEntry = readSpineEntry(spineFile);
-      if (spineEntry.href.empty()) return fail();
-      spineEntry.tocIndex = spineToTocIndex[i];
-      if (spineEntry.tocIndex == -1) spineEntry.tocIndex = lastSpineTocIndex;
-      lastSpineTocIndex = spineEntry.tocIndex;
-      if (!writeSpineEntry(bookFile, spineEntry)) return fail();
-    }
-
-    if (!tocFile.seek(0)) return fail();
-    for (uint16_t i = 0; i < tocCount; i++) {
-      const auto tocEntry = readTocEntry(tocFile);
-      if (tocEntry.href.empty() || !writeTocEntry(bookFile, tocEntry)) return fail();
-    }
-  } else {
-    for (uint16_t i = 0; i < spineCount; i++) {
-      auto spineEntry = readSpineEntry(spineFile);
-      if (spineEntry.href.empty()) return fail();
-      spineEntry.tocIndex = -1;
-      if (!writeSpineEntry(bookFile, spineEntry)) return fail();
-    }
+  if (tocCount && !tocFile.seek(0)) return fail();
+  for (uint16_t i = 0; i < tocCount; i++) {
+    const auto entry = readTocEntry(tocFile);
+    if (entry.href.empty() || !writeTocEntry(output, entry)) return fail();
   }
 
-  if (!bookFile.sync()) return fail();
-  bookFile.close();
+  if (!output.flush() || !bookFile.sync() || !bookFile.close()) return fail();
   spineFile.close();
   tocFile.close();
 
@@ -447,16 +481,6 @@ bool BookMetadataCache::publishBookBin(const std::string& tmpBookPath) {
   }
   SdMan.remove(tmpBookPath.c_str());
   return false;
-}
-
-bool BookMetadataCache::writeSpineEntry(FsFile& file, const SpineEntry& entry) const {
-  return serialization::writeStringChecked(file, entry.href) && serialization::writePodChecked(file, entry.tocIndex);
-}
-
-bool BookMetadataCache::writeTocEntry(FsFile& file, const TocEntry& entry) const {
-  return serialization::writeStringChecked(file, entry.title) && serialization::writeStringChecked(file, entry.href) &&
-         serialization::writeStringChecked(file, entry.anchor) && serialization::writePodChecked(file, entry.level) &&
-         serialization::writePodChecked(file, entry.spineIndex);
 }
 
 void BookMetadataCache::createSpineEntry(const std::string& href) {

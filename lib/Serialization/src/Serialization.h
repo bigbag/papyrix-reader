@@ -15,8 +15,8 @@ static void writePod(FsFile& file, const T& value) {
   file.write(reinterpret_cast<const uint8_t*>(&value), sizeof(T));
 }
 
-template <typename T>
-[[nodiscard]] static bool writePodChecked(FsFile& file, const T& value) {
+template <typename T, typename Output>
+[[nodiscard]] static bool writePodChecked(Output& file, const T& value) {
   return file.write(reinterpret_cast<const uint8_t*>(&value), sizeof(T)) == sizeof(T);
 }
 
@@ -47,7 +47,8 @@ static void writeString(FsFile& file, const std::string& s) {
   file.write(reinterpret_cast<const uint8_t*>(s.data()), len);
 }
 
-[[nodiscard]] static bool writeStringChecked(FsFile& file, const std::string& s) {
+template <typename Output>
+[[nodiscard]] static bool writeStringChecked(Output& file, const std::string& s) {
   if (s.size() > UINT32_MAX) return false;
   const uint32_t len = static_cast<uint32_t>(s.size());
   return writePodChecked(file, len) &&

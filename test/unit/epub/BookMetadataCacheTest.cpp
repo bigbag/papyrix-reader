@@ -487,6 +487,42 @@ int main() {
     runner.expectTrue(SdMan.exists("/cache/book.bin"), "Build_PublishesFinalFile");
   }
 
+  for (const std::string fault : {"none", "sector", "tail", "sync", "close", "read", "heap"}) {
+    SdMan.reset();
+    auto data = makeLargeTestBook(12, 12);
+    data.toc[3].title.assign(180, 'A');
+    data.toc[5].anchor.assign(1080, 'b');
+    const auto expected = buildBookBin(data);
+    BookMetadataCache cache("/cache");
+    runner.expectTrue(cache.beginWrite() && cache.beginContentOpfPass(), "Start multi-sector metadata");
+    for (const auto& entry : data.spine) cache.createSpineEntry(entry.href);
+    runner.expectTrue(cache.endContentOpfPass() && cache.beginTocPass(), "Start multi-sector contents");
+    for (const auto& entry : data.toc) cache.createTocEntry(entry.title, entry.href, entry.anchor, entry.level);
+    runner.expectTrue(cache.endTocPass() && cache.endWrite(), "Finish multi-sector contents");
+
+    const std::string output = "/cache/book.bin.new";
+    const auto saved = buildBookBin(makeTestBook());
+    SdMan.registerFile("/cache/book.bin", saved);
+    if (fault == "sector") SdMan.setPathWriteLimit(output, 511);
+    if (fault == "tail") SdMan.setPathWriteLimit(output, expected.size() - 1);
+    if (fault == "sync") SdMan.setPathSyncResult(output, false);
+    if (fault == "close") SdMan.setPathCloseResult(output, false);
+    const auto tocBytes = SdMan.getWrittenData("/cache/toc.bin.tmp").size();
+    if (fault == "none") SdMan.setReadLimit(2 * tocBytes);
+    if (fault == "read") SdMan.setReadLimit(2 * tocBytes - 1);
+    if (fault == "heap") testSetLargestFreeBlock(0);
+    const bool built = cache.buildBookBin("/book.epub", data.metadata);
+    testResetLargestFreeBlock();
+    runner.expectEq(fault == "none", built, "Assemble with two input passes: " + fault);
+    runner.expectFalse(SdMan.exists(output.c_str()), "Remove unpublished metadata: " + fault);
+    SdMan.setReadLimit(SIZE_MAX);
+    runner.expectTrue(cache.load(), "Load the complete cache after assembly: " + fault);
+    runner.expectEq(fault == "none" ? 12 : 4, cache.getTocCount(), "Publish only complete metadata: " + fault);
+    if (fault == "none") {
+      runner.expectTrue(SdMan.getWrittenData("/cache/book.bin") == expected, "Preserve fields across sectors");
+    }
+  }
+
   for (bool lowHeap : {false, true}) {
     SdMan.reset();
     auto data = makeLargeTestBook(265, 260);

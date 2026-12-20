@@ -70,8 +70,6 @@ class BookMetadataCache {
   FsFile spineFile;
   FsFile tocFile;
 
-  bool writeSpineEntry(FsFile& file, const SpineEntry& entry) const;
-  bool writeTocEntry(FsFile& file, const TocEntry& entry) const;
   SpineEntry readSpineEntry(FsFile& file) const;
   TocEntry readTocEntry(FsFile& file) const;
   bool readEntryPosition(uint32_t lutEntryOffset, uint32_t& entryPosition);
