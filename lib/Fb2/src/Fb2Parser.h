@@ -47,6 +47,7 @@ class Fb2Parser : public ContentParser {
   // Expat state
   XML_Parser xmlParser_ = nullptr;
   bool stopRequested_ = false;
+  bool layoutAborted_ = false;
 
   // XML depth tracking
   int depth_ = 0;

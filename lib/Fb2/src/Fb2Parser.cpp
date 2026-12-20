@@ -101,6 +101,7 @@ void Fb2Parser::reset() {
   isRtl_ = false;
   buildScratch_ = nullptr;
   stopRequested_ = false;
+  layoutAborted_ = false;
   depth_ = 0;
   skipUntilDepth_ = INT_MAX;
   boldUntilDepth_ = INT_MAX;
@@ -191,6 +192,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
 
     if (currentTextBlock_ && !currentTextBlock_->isEmpty()) {
       makePages();
+      if (layoutAborted_) return failParse();
       if (stopRequested_) return true;
     }
     if (pendingSpacing_ > 0) {
@@ -300,6 +302,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
   flushPartWordBuffer();
   if (currentTextBlock_ && !currentTextBlock_->isEmpty()) {
     makePages();
+    if (layoutAborted_) return failParse();
   }
 
   // Emit final page
@@ -561,21 +564,23 @@ void Fb2Parser::makePages() {
   }
 
   const int lineHeight = static_cast<int>(renderer_.getLineHeight(config_.fontId) * config_.lineCompression);
-  bool continueProcessing = true;
-
   const uint32_t layoutStarted = perfMsNow();
-  currentTextBlock_->layoutAndExtractLines(
+  const bool completed = currentTextBlock_->layoutAndExtractLines(
       renderer_, config_.fontId, config_.viewportWidth,
-      [this, &continueProcessing](const std::shared_ptr<TextBlock>& line) {
-        if (!continueProcessing) return;
-        addLineToPage(line);
-        if (hitMaxPages_) {
-          continueProcessing = false;
-        }
+      [this](const std::shared_ptr<TextBlock>& line) { addLineToPage(line); }, true,
+      [this] {
+        if (!hitMaxPages_ && !layoutAborted_ && shouldAbort_) layoutAborted_ = shouldAbort_();
+        return hitMaxPages_ || layoutAborted_;
       },
-      true, [this, &continueProcessing]() -> bool { return !continueProcessing || (shouldAbort_ && shouldAbort_()); },
       buildScratch_);
   readerPerfLog("fb2-layout", layoutStarted);
+  if (!completed && !hitMaxPages_) {
+    layoutAborted_ = true;
+    XML_ParsingStatus status;
+    XML_GetParsingStatus(xmlParser_, &status);
+    if (status.parsing == XML_PARSING) XML_StopParser(xmlParser_, XML_TRUE);
+    return;
+  }
 
   if (!hitMaxPages_) {
     switch (config_.spacingLevel) {
@@ -625,6 +630,7 @@ XML_Status Fb2Parser::processImages(XML_Status status) {
     if (pendingImage_) {
       if (currentTextBlock_) imageTextStyle_ = currentTextBlock_->getStyle();
       makePages();
+      if (layoutAborted_) return XML_STATUS_ERROR;
       if (stopRequested_) break;
       addPendingImage();
       if (stopRequested_) break;
@@ -633,7 +639,7 @@ XML_Status Fb2Parser::processImages(XML_Status status) {
     }
     status = XML_ResumeParser(xmlParser_);
   }
-  return status;
+  return layoutAborted_ ? XML_STATUS_ERROR : status;
 }
 
 void Fb2Parser::addPendingImage() {

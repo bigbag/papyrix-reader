@@ -599,6 +599,23 @@ int main() {
     SdMan.clearPathWriteLimit("/short.bin");
   }
   {
+    SdMan.registerFile(path, "<FictionBook><body><section><p>first</p><p>second</p></section></body></FictionBook>");
+    Fb2 textBook(path, "/cache");
+    runner.expectTrue(textBook.load(), "Index text for a layout cancellation");
+    Fb2Parser parser(textBook, 0, renderer, config);
+    PageCache cache(dir + "/interrupted.bin");
+    int checks = 0;
+    runner.expectTrue(!cache.create(parser, config, 0, 0, [&] { return ++checks == 2; }) &&
+                          !parser.canResume() && !cache.load(config),
+                      "A one-shot layout cancellation cannot publish an incomplete chapter");
+    std::string text;
+    runner.expectTrue(cache.create(parser, config, 0), "Retry the interrupted paragraph");
+    for (unsigned i = 0; i < cache.pageCount(); ++i) {
+      if (auto page = cache.loadPage(i)) text += contents(*page);
+    }
+    runner.expectEqual("firstsecond", text, "Retry includes the cancelled paragraph");
+  }
+  {
     SdMan.registerFile(path, bookXml("<title><p>Part</p></title><section><title><p>First</p></title><p>A</p></section>"
                                      "<section><p>B</p></section><section><title><p>" + std::string(255, 'Z') +
                                      "Я" + std::string(65536, 'Z') +
