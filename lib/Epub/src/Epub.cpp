@@ -1018,11 +1018,6 @@ StreamReadResult Epub::readItemContentsToStreamDetailed(const std::string& itemH
   return ZipFile(filepath).readFileToStreamDetailed(path.c_str(), out, chunkSize, dictBuffer, shouldAbort, scratch);
 }
 
-bool Epub::getItemSize(const std::string& itemHref, size_t* size, const std::function<bool()>& shouldAbort) const {
-  const std::string path = FsHelpers::normalisePath(itemHref);
-  return ZipFile(filepath).getInflatedFileSize(path.c_str(), size, shouldAbort);
-}
-
 bool Epub::getSpineItemSizes(std::vector<size_t>& sizes) const {
   if (!bookMetadataCache || !bookMetadataCache->isLoaded()) return false;
 

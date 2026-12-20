@@ -90,13 +90,11 @@ class ZipFile {
   bool loadAllFileStatSlims();
   const std::unordered_map<std::string, FileStatSlim>& getFileStatSlimCache() const { return fileStatSlimCache; }
   uint16_t getTotalEntries();
-  bool getInflatedFileSize(const char* filename, size_t* size, const std::function<bool()>& shouldAbort = nullptr);
   // Batch lookup: scan ZIP central dir once and fill sizes for matching targets.
   // targets must be sorted by (hash, len). sizes[target.index] receives uncompressedSize.
   // Returns number of targets matched.
   int fillUncompressedSizes(std::vector<SizeTarget>& targets, std::vector<uint32_t>& sizes);
   // Find first existing file from a list of paths. Returns index into paths array, or -1 if none found.
-  // More efficient than calling getInflatedFileSize() for each path individually.
   int findFirstExisting(const char* const* paths, int pathCount, const std::function<bool()>& shouldAbort = nullptr);
   // Due to the memory required to run each of these, it is recommended to not preopen the zip file for multiple
   // These functions will open and close the zip as needed

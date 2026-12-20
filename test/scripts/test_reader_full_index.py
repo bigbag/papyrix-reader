@@ -40,6 +40,7 @@ unsigned parsedPages = 0;
 bool stopsAfterPrefix = false;
 bool imageFailure = false;
 uint32_t chapterPages = 3;
+bool failReload = false;
 bool pressDuringParse = false;
 struct {
   bool back = false;
@@ -47,7 +48,9 @@ struct {
 } inputManager;
 class Parser : public ContentParser {
  public:
-  template<class... Args> explicit Parser(Args&&...) {}
+  template<class... Args> explicit Parser(Args&&...) {
+    if (failReload) SdMan.setOpenFailCount(4);
+  }
   bool parsePages(const std::function<void(std::unique_ptr<Page>)>& emit, uint32_t maxPages,
                   const AbortCallback& abort) override {
     uint32_t made = 0;
@@ -113,13 +116,6 @@ struct Book {
   std::string getCachePath() const { return "/book"; }
   std::string getLanguage() const { return "en"; }
   int getSpineItemsCount() const { return 3; }
-  struct Item { std::string href; };
-  Item getSpineItem(int) const { return {"chapter.xhtml"}; }
-  bool getItemSize(const std::string&, size_t* bytes, const AbortCallback& abort) const {
-    if (abort && abort()) return false;
-    *bytes = 100;
-    return true;
-  }
   void getSpineItemSizes(std::vector<size_t>& sizes) const { sizes.assign(3, 100); }
   struct SectionOffset { size_t startOffset = 0; size_t endOffset = 0; };
   std::vector<SectionOffset> getSectionOffsets() const { return {{0, 100}, {100, 200}, {200, 300}}; }
@@ -284,7 +280,7 @@ int main() {
     ReaderState complete;
     complete.startFullBookIndexing(core);
     complete.processIndexingChunk(core);
-    // Fail exclusive creation and the first read of the existing middle chapter.
+    // Fail the first two reads of the existing middle chapter.
     SdMan.setOpenFailCount(2);
     finish(complete, core);
     check(parsedPages == 6 && SdMan.getWrittenData(completePath) == completeBytes,
@@ -302,9 +298,9 @@ int main() {
     backup.startFullBookIndexing(core);
     finish(backup, core);
     check(parsedPages == 6 && PageCache::probe(path, config).valid,
-          "a valid backup is not hidden by exclusive creation");
+          "indexing reuses a valid backup without a primary");
 
-    if (type == ContentType::Fb2) {
+    {
       SdMan.reset();
       core.settings.showImages = true;
       const auto imageConfig = makeRenderConfig(core, THEME_MANAGER.current(), 0);
@@ -312,8 +308,21 @@ int main() {
       chapterPages = 55;
       ReaderState marked;
       marked.startFullBookIndexing(core);
+      marked.processIndexingChunk(core);
+      check(marked.indexingCache_ && marked.indexingCache_->isPartial() &&
+                marked.indexingCache_->pageCount() == kIndexingChunk,
+            "small source files with many image pages still yield between batches");
       finish(marked, core);
       check(!marked.isFullyIndexed(core), "placeholder counts cannot finish indexing");
+      ReaderState logFailure;
+      logFailure.startFullBookIndexing(core);
+      SdMan.setOpenFailCount(8);  // Fail both log reads, including SD retries.
+      logFailure.processIndexingChunk(core);
+      SdMan.setOpenFailCount(0);
+      PageCache preserved(path);
+      check(preserved.load(imageConfig) && preserved.requiresImageRebuild() && !preserved.isPartial() &&
+            preserved.pageCount() == 55 && preserved.loadPage(54),
+            "an unreadable publication log does not replace a complete chapter with the first batch");
       ReaderState unreadable;
       unreadable.startFullBookIndexing(core);
       SdMan.setReadLimit(36);  // The commit record fits. Both payload header reads fail.
@@ -337,6 +346,41 @@ int main() {
       PageCache repaired(path);
       check(repaired.load(imageConfig) && !repaired.requiresImageRebuild() && retry.isFullyIndexed(core),
             "the next indexing run retries images before publishing exact counts");
+      for (bool backupOnly : {false, true}) {
+        SdMan.reset();
+        Parser parser;
+        PageCache seed(path);
+        imageFailure = backupOnly;
+        check(seed.create(parser, imageConfig, 0), "seed a complete chapter before a short header read");
+        if (backupOnly) {
+          check(SdMan.rename(seed.storagePath().c_str(), (path + ".bak").c_str()) && SdMan.remove(path.c_str()),
+                "retain only the backup");
+        }
+        ReaderState shortRead;
+        shortRead.startFullBookIndexing(core);
+        SdMan.setReadLimit(36);
+        shortRead.processIndexingChunk(core);
+        SdMan.setReadLimit(SIZE_MAX);
+        PageCache after(path);
+        check(after.load(imageConfig) && !after.isPartial() && after.pageCount() == 55 && after.loadPage(54) &&
+                  after.requiresImageRebuild() == backupOnly,
+              "short payload and backup reads preserve the last page");
+      }
+      imageFailure = false;
+      SdMan.reset();
+      chapterPages = 105;
+      Parser prefixParser;
+      PageCache partialSeed(path);
+      check(partialSeed.create(prefixParser, imageConfig, 100), "seed two complete batches");
+      ReaderState partialReload;
+      partialReload.startFullBookIndexing(core);
+      failReload = true;
+      partialReload.processIndexingChunk(core);
+      failReload = false;
+      SdMan.setOpenFailCount(0);
+      PageCache prefix(path);
+      check(prefix.load(imageConfig) && prefix.isPartial() && prefix.pageCount() == 100 && prefix.loadPage(99),
+            "a failed reload after a valid probe preserves both batches");
       chapterPages = 3;
       core.settings.showImages = false;
       SdMan.reset();

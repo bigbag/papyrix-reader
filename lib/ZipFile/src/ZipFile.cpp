@@ -387,16 +387,6 @@ bool ZipFile::close() {
   return true;
 }
 
-bool ZipFile::getInflatedFileSize(const char* filename, size_t* size, const std::function<bool()>& shouldAbort) {
-  FileStatSlim fileStat = {};
-  if (!loadFileStatSlim(filename, &fileStat, shouldAbort)) {
-    return false;
-  }
-
-  *size = static_cast<size_t>(fileStat.uncompressedSize);
-  return true;
-}
-
 int ZipFile::fillUncompressedSizes(std::vector<SizeTarget>& targets, std::vector<uint32_t>& sizes) {
   if (targets.empty()) return 0;
 

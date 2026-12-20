@@ -2577,7 +2577,6 @@ void ReaderState::processIndexingChunk(Core& core) {
 
   // Skip already-complete spines
   bool loadExistingCache = true;
-  bool probedRetry = false;
   while (indexingSpine_ < indexingTotalSpines_) {
     std::string probePath;
     if (type == ContentType::Epub) {
@@ -2591,19 +2590,12 @@ void ReaderState::processIndexingChunk(Core& core) {
       probePath = contentCachePath(core.content.cacheDir(), config.fontId);
     }
     if (probePath.empty()) break;
-    if (!SdMan.exists((probePath + ".bak").c_str())) {
-      // Exclusive creation avoids read retries for a cache that does not exist.
-      auto newCache = SdMan.open(probePath.c_str(), O_WRONLY | O_CREAT | O_EXCL);
-      if (newCache) {
-        newCache.close();
-        loadExistingCache = false;
-        break;
-      }
-    }
     const auto probe = PageCache::probe(probePath, config, shouldAbort);
     if (stopIfAborted()) return;
-    probedRetry = probe.imageRetry;
-    if (!probe.valid || probe.partial || probedRetry) break;
+    if (!probe.valid || probe.partial || probe.imageRetry) {
+      loadExistingCache = probe.valid || probe.lookupFailed;
+      break;
+    }
     noteCurrentExact(probe.pageCount);
     indexingSpine_++;
   }
@@ -2709,7 +2701,7 @@ void ReaderState::processIndexingChunk(Core& core) {
 
   const bool cacheLoaded = loadExistingCache && indexingCache_->load(config, shouldAbort);
   if (stopIfAborted()) return;
-  if (probedRetry && !cacheLoaded) {
+  if (loadExistingCache && !cacheLoaded) {
     skipCurrentSpine();
     needsRender_ = true;
     return;
@@ -2744,19 +2736,6 @@ void ReaderState::processIndexingChunk(Core& core) {
       const auto& section = offsets[indexingSpine_];
       indexingItemBytes = section.endOffset - section.startOffset;
       if (!config.showImages && page_metrics::estimatePagesForBytes(indexingItemBytes) < 30) maxPages = 0;
-    }
-  } else if (type == ContentType::Epub) {
-    auto* provider = core.content.asEpub();
-    if (provider && provider->getEpub()) {
-      auto spineItem = provider->getEpub()->getSpineItem(indexingSpine_);
-      size_t itemSize = 0;
-      if (provider->getEpub()->getItemSize(spineItem.href, &itemSize, shouldAbort)) {
-        indexingItemBytes = itemSize;
-        if (page_metrics::estimatePagesForBytes(itemSize) < 30) {
-          maxPages = 0;
-        }
-      }
-      if (stopIfAborted()) return;
     }
   }
 

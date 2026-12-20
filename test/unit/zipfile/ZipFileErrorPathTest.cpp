@@ -542,7 +542,7 @@ int main() {
     ZipFile zip("/lookup-polling.zip");
     size_t size = 0;
     int checks = 0;
-    runner.expectTrue(zip.getInflatedFileSize("chapter.xhtml", &size, [&] { ++checks; return false; }),
+    runner.expectTrue(ZipFile::Entry("/lookup-polling.zip").open("chapter.xhtml", size, [&] { ++checks; return false; }),
                       "size lookup finds an entry after a long scan");
     runner.expectEq<size_t>(123, size, "size lookup returns the correct size after a long scan");
     runner.expectTrue(checks >= 5 && checks <= 15, "size lookup polls periodically rather than on every entry");
@@ -612,16 +612,16 @@ int main() {
   }
 
   // ========================================================================
-  // getInflatedFileSize - Error Cases
+  // Entry size lookup errors
   // ========================================================================
 
   {
     SdMan.reset();
     std::vector<uint8_t> zipData = createMinimalZip();
     SdMan.setFileData("/test.zip", zipData);
-    ZipFile zip("/test.zip");
+    ZipFile::Entry zip("/test.zip");
     size_t size = 0;
-    runner.expectFalse(zip.getInflatedFileSize("nonexistent.txt", &size), "GetSizeNonExistent_ReturnsFalse");
+    runner.expectFalse(zip.open("nonexistent.txt", size, nullptr), "GetSizeNonExistent_ReturnsFalse");
   }
 
   {
@@ -629,14 +629,14 @@ int main() {
     std::vector<std::pair<std::string, uint32_t>> entries(40, {"other.xhtml", 0});
     entries.emplace_back("chapter.xhtml", 123);
     SdMan.setFileData("/size-abort.zip", createZipWithNamedEntries(entries));
-    ZipFile zip("/size-abort.zip");
+    ZipFile::Entry zip("/size-abort.zip");
     size_t size = 999;
     int checks = 0;
-    runner.expectFalse(zip.getInflatedFileSize("chapter.xhtml", &size, [&checks] { return ++checks >= 4; }),
+    runner.expectFalse(zip.open("chapter.xhtml", size, [&checks] { return ++checks >= 4; }),
                        "size lookup observes cancellation during directory scan");
     runner.expectEq<size_t>(999, size, "cancelled size lookup leaves output unchanged");
     runner.expectFalse(zip.isOpen(), "cancelled size lookup closes archive");
-    runner.expectTrue(zip.getInflatedFileSize("chapter.xhtml", &size), "size lookup succeeds after cancellation");
+    runner.expectTrue(zip.open("chapter.xhtml", size, nullptr), "size lookup succeeds after cancellation");
     runner.expectEq<size_t>(123, size, "size lookup retry returns size");
   }
 

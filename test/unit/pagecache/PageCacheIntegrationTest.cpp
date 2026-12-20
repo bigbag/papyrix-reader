@@ -833,7 +833,7 @@ int main() {
     const auto backup = std::string(path) + ".bak";
     runner.expectTrue(writeSyntheticCache(backup.c_str(), config, 1), "Create a backup without a primary");
     SdMan.setOpenFailCount(2);
-    SdMan.failNextExists(backup);
+    SdMan.setOpenFileForReadFailCount(1);
     runner.expectTrue(!cache.load(config, nullptr, &missing) && !missing, "A failed backup lookup stays retryable");
     runner.expectTrue(cache.load(config) && cache.storagePath() == backup && cache.loadPage(0),
                       "A retry recovers the backup");

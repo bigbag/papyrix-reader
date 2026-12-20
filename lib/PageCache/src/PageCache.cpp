@@ -127,9 +127,12 @@ FsFile openWriteRetry(const std::string& path, int flags) {
   return FsFile();
 }
 
-FsFile openOptionalRead(const std::string& path) {
+FsFile openOptionalRead(const std::string& path, bool* failed = nullptr) {
   FsFile file = SdMan.open(path.c_str(), O_RDONLY);
-  if (!file && SdMan.exists(path.c_str())) SdMan.openFileForRead("CACHE", path, file);
+  if (!file && !SdMan.isMissing(path.c_str())) {
+    SdMan.openFileForRead("CACHE", path, file);
+    if (failed) *failed = !file;
+  }
   return file;
 }
 
@@ -180,7 +183,9 @@ bool findPublication(FsFile& file, size_t end, LogRecord& result, const AbortCal
       // Only fast-path a standalone payload. Scan ambiguous tails for an earlier commit.
       checkedPrefix = true;
       CacheHeader header;
-      if (readCacheHeader(file, header) && (hasLegacyHeader(header.version) || header.version == CACHE_FILE_VERSION) &&
+      const bool read = readCacheHeader(file, header);
+      if (!read && end >= kHeaderSize && file.position() < kHeaderSize) return false;
+      if (read && (hasLegacyHeader(header.version) || header.version == CACHE_FILE_VERSION) &&
           hasValidLutSpan(header, end)) {
         const size_t span = header.lutOffset + header.pageCount * sizeof(uint32_t);
         uint32_t last = 0;
@@ -205,7 +210,9 @@ bool findPublication(FsFile& file, size_t end, LogRecord& result, const AbortCal
 bool resolveCachePath(const std::string& path, std::string& selected, LogRecord& committed,
                       const AbortCallback& shouldAbort = nullptr, bool* missing = nullptr) {
   if (missing) *missing = false;
-  FsFile file = openOptionalRead(path);
+  bool failed = false;
+  FsFile file = openOptionalRead(path, &failed);
+  if (failed) return false;
   if (file) {
     bool legacy = false;
     if (!findPublication(file, file.size(), committed, shouldAbort, &legacy)) return false;
@@ -218,15 +225,15 @@ bool resolveCachePath(const std::string& path, std::string& selected, LogRecord&
       selected = path;
       return true;
     }
-  } else if (SdMan.exists(path.c_str())) {
-    return false;
   }
   const std::string backupPath = path + ".bak";
-  FsFile backup = openOptionalRead(backupPath);
-  if (missing && !file && !backup) *missing = SdMan.isMissing(path.c_str()) && SdMan.isMissing(backupPath.c_str());
+  FsFile backup = openOptionalRead(backupPath, &failed);
+  if (failed) return false;
+  if (missing) *missing = !file && !backup;
   CacheHeader header;
-  if (backup && readCacheHeader(backup, header) && header.version == CACHE_FILE_VERSION &&
-      hasValidLutSpan(header, backup.size())) {
+  const bool read = backup && readCacheHeader(backup, header);
+  if (backup && !read && backup.size() >= kHeaderSize && backup.position() < kHeaderSize) return false;
+  if (read && header.version == CACHE_FILE_VERSION && hasValidLutSpan(header, backup.size())) {
     selected = backupPath;
   }
   return true;
@@ -1064,9 +1071,11 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
   FsFile file;
   std::string selected;
   LogRecord committed{};
-  if (!resolveCachePath(cachePath, selected, committed, shouldAbort) || selected.empty()) return result;
+  result.lookupFailed = !resolveCachePath(cachePath, selected, committed, shouldAbort);
+  if (result.lookupFailed || selected.empty()) return result;
   if (!SdMan.openFileForRead("PROBE", selected, file)) {
-    result.imageRetry = (committed.flags & 2) && !SdMan.isMissing(selected.c_str());
+    result.lookupFailed = !SdMan.isMissing(selected.c_str());
+    result.imageRetry = result.lookupFailed && (committed.flags & 2);
     return result;
   }
 
@@ -1080,7 +1089,8 @@ PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const Rend
   const bool read = readCacheHeader(file, header);
   applyRecord(committed, header);
   if (!read || header.version != CACHE_FILE_VERSION || config != header.config || !hasValidLutSpan(header, fileSize)) {
-    if (!read && file.position() < kHeaderSize) result.imageRetry = header.imageRetry != 0;
+    result.lookupFailed = !read && file.position() < kHeaderSize;
+    result.imageRetry = result.lookupFailed && header.imageRetry != 0;
     file.close();
     return result;
   }
