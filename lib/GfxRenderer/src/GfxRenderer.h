@@ -45,6 +45,7 @@ class GfxRenderer {
   RenderMode renderMode;
   Orientation orientation;
   mutable bool darkBackground_ = false;
+  mutable bool frameBufferBorrowed_ = false;
   uint8_t* frameBuffer = nullptr;
   uint8_t* bwBufferChunks[BW_BUFFER_NUM_CHUNKS] = {nullptr};
   std::map<int, EpdFontFamily> fontMap;
@@ -272,6 +273,8 @@ class GfxRenderer {
 
   // Low level functions
   uint8_t* getFrameBuffer() const;
+  void markFrameBufferBorrowed() { frameBufferBorrowed_ = true; }
+  bool frameBufferBorrowed() const { return frameBufferBorrowed_; }
   size_t getBufferSize() const;
   void grayscaleRevert() const;
   void getOrientedViewableTRBL(int* outTop, int* outRight, int* outBottom, int* outLeft) const;

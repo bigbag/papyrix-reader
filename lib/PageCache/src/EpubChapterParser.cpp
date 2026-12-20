@@ -88,6 +88,7 @@ bool EpubChapterParser::parsePages(const std::function<void(std::unique_ptr<Page
                                    const AbortCallback& shouldAbort) {
   const uint32_t scratchStarted = millis();
   ParserScratch scratchBuffer(renderer_.getFrameBuffer(), renderer_.getBufferSize());
+  if (scratchBuffer.data() == renderer_.getFrameBuffer()) renderer_.markFrameBufferBorrowed();
   BuildArena scratch(scratchBuffer.data(), scratchBuffer.capacity());
   ScratchReporter scratchReporter(TAG, scratch, scratchStarted);
   activeDict_ = scratchBuffer.data();

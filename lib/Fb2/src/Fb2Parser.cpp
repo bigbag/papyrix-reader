@@ -140,6 +140,7 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
                            const AbortCallback& shouldAbort) {
   const uint32_t scratchStarted = millis();
   ParserScratch scratchBuffer(renderer_.getFrameBuffer(), renderer_.getBufferSize());
+  if (scratchBuffer.data() == renderer_.getFrameBuffer()) renderer_.markFrameBufferBorrowed();
   BuildArena scratch(scratchBuffer.data(), scratchBuffer.capacity());
   ScratchReporter scratchReporter(TAG, scratch, scratchStarted);
   buildScratch_ = &scratch;

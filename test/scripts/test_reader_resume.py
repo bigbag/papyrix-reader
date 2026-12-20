@@ -56,8 +56,11 @@ struct Renderer {
   int getScreenHeight() const { return height; }
   int displays = 0;
   bool drawn = false;
+  bool scratch = false;
+  int footer = 0;
+  bool frameBufferBorrowed() const { return scratch; }
   std::string frames;
-  template<class... T> void clearScreen(T...) { drawn = false; }
+  template<class... T> void clearScreen(T...) { drawn = false; scratch = false; footer = 0; }
   std::string message;
   void drawCenteredText(int, int, const char* text, bool, int) { message = text; }
   template<class... T> void displayBuffer(T...) { ++displays; frames += drawn ? 'P' : '_'; }
@@ -78,7 +81,12 @@ namespace ui { template<class... T> void render(T&...) {} template<class... T> v
 namespace ui {
 @TAP_GUARD@;
 @MENU_VIEW@;
+void render(Renderer& renderer, const Theme&, ReaderMenuView&) { renderer.displayBuffer(); }
 void readerTouchHints(const GfxRenderer&, bool) {}
+struct ReaderStatusBarData { int totalPages = 0; };
+void readerStatusBar(Renderer& r, const Theme&, int, int, int, const ReaderStatusBarData& data) {
+  r.footer = data.totalPages;
+}
 template<class... T> void overlayBox(T&&...) {}
 }
 struct Page {
@@ -92,6 +100,7 @@ struct Cache {
   bool readable = true;
   bool illustrated = false;
   unsigned count = 1;
+  unsigned reads = 0;
   bool partial = false;
   bool retryImages = false;
   bool loaded = true;
@@ -102,7 +111,15 @@ struct Cache {
   uint32_t generation() const { return 0; }
   bool needsExtension(uint32_t page) const { return partial && page + 3 >= count; }
   void clear() {}
-  std::unique_ptr<Page> loadPage(uint32_t) { return readable ? std::make_unique<Page>(Page{illustrated}) : nullptr; }
+  std::unique_ptr<Page> loadPage(uint32_t) {
+    ++reads;
+    return readable ? std::make_unique<Page>(Page{illustrated}) : nullptr;
+  }
+  struct Snapshot {
+    Cache* displayed = nullptr;
+    void capture(Cache& cache) { displayed = &cache; }
+    std::unique_ptr<Page> loadPage(uint32_t page) { return displayed ? displayed->loadPage(page) : nullptr; }
+  };
 };
 struct Parser { bool canResume() { return false; } };
 struct Task { bool isRunning() { return false; } };
@@ -250,6 +267,8 @@ struct ReaderState {
   bool forceDoubleRefresh_ = false, hasCover_ = false, coverSucceeds = false;
   bool thumbnailDone_ = true, coverDone_ = true, canStop = true;
   bool initialImageRetryPending_ = false;
+  PageCache::Snapshot displayedCache_;
+  ui::ReaderStatusBarData displayedStatus_{};
   bool cacheWaitActive_ = false;
   uint8_t pagesUntilFullRefresh_ = 4;
   bool loadFailed_ = false, indexingCancelled_ = false, indexingFailed_ = false, suppressRender_ = false;
@@ -336,8 +355,15 @@ struct ReaderState {
   void navigateNextChapter(Core&);
   void navigatePrevChapter(Core&);
   void addBookmark(Core&);
-  void showBookmarkNotification(Core&) { assert(false); }
-  bool renderCoverPage(Core&) { return coverSucceeds; }
+  void restoreOverlayBackground(Core&);
+  void showBookmarkNotification(Core&);
+  bool renderCoverPage(Core&, bool present = true) {
+    if (coverSucceeds) {
+      renderer_.drawn = true;
+      if (present) renderer_.displayBuffer();
+    }
+    return coverSucceeds;
+  }
   bool canShowCover(Core&) const;
   bool tryRenderCover(Core&);
   int firstReadable = 0;
@@ -378,7 +404,10 @@ struct ReaderState {
   }
   bool ensurePageCached(Core&, uint32_t page);
   void renderPageContents(Core&, Page&, int, int, int, int) { renderer_.drawn = true; }
-  void renderStatusBar(Core&, int, int, int) {}
+  void renderStatusBar(Core&, int, int, int) {
+    displayedStatus_.totalPages = pageCache_->count;
+    renderer_.footer = displayedStatus_.totalPages;
+  }
   void renderIndexingScreen(Core&) {}
   void renderBookmarkOverlay(Core&) {}
   void renderTocOverlay(Core&) {}
@@ -406,6 +435,56 @@ void check(bool condition, const char* message) {
 }  // namespace papyrix
 int main() {
   using namespace papyrix;
+  for (auto type : {ContentType::Fb2, ContentType::Epub}) {
+    for (bool parsed : {false, true}) {
+      reset();
+      core.content.meta.type = type;
+      ReaderState reader;
+      reader.pageCache_->partial = true;
+      reader.pageCache_->count = 5;
+      reader.render(core);
+      reader.renderer_.scratch = parsed;
+      reader.renderer_.drawn = !parsed;
+      reader.enterMenuMode(core);
+      reader.render(core);
+      check(!reader.renderer_.scratch && reader.renderer_.frames == "PP",
+            "the first menu preserves the page instead of displaying background parser bytes");
+      check(reader.pageCache_->reads == (parsed ? 2u : 1u) && !reader.cacheBuildCalls,
+            "restore only the borrowed frame without indexing another batch");
+      reader.needsRender_ = true;
+      reader.render(core);
+      check(reader.pageCache_->reads == (parsed ? 2u : 1u), "moving the selection reuses the restored page");
+    }
+  }
+  for (bool cover : {false, true}) {
+    reset();
+    core.content.meta.type = ContentType::Epub;
+    ReaderState reader;
+    reader.hasRenderedPage_ = reader.renderer_.scratch = true;
+    reader.coverSucceeds = cover;
+    reader.lastRenderedSectionPage_ = reader.currentSectionPage_ = cover ? -1 : 0;
+    reader.pageCache_->readable = false;
+    reader.showBookmarkNotification(core);
+    check(!reader.renderer_.scratch && reader.renderer_.frames == (cover ? "P" : "_"),
+          "bookmark notification restores the cover or uses a clean background after a read error");
+  }
+  for (int pending : {0, 1}) {
+    reset();
+    ReaderState reader;
+    reader.render(core);
+    auto displayed = std::move(reader.pageCache_);
+    reader.pageCache_ = std::make_unique<Cache>();
+    reader.pageCache_->readable = false;
+    reader.pageCache_->count = 3;
+    reader.currentSectionPage_ = pending;
+    reader.renderer_.scratch = true;
+    reader.renderer_.drawn = false;
+    reader.enterMenuMode(core);
+    reader.render(core);
+    check(reader.renderer_.frames == "PP" && displayed->reads == 2 && !reader.pageCache_->reads,
+          "queued navigation and a new layout preserve the last displayed page under the menu");
+    check(reader.renderer_.footer == 1, "the popup retains the footer of the displayed layout");
+  }
   for (auto type : {ContentType::Fb2, ContentType::Epub}) {
     reset();
     core.content.meta.type = type;
@@ -1023,6 +1102,7 @@ def main():
                       "bool ReaderState::ensurePageCached(", "void ReaderState::exit(", "void ReaderState::exitToUI(",
                       "void ReaderState::endCacheWait(", "StateTransition ReaderState::update(",
                       "void ReaderState::enterMenuMode(", "void ReaderState::exitMenuMode(",
+                      "void ReaderState::restoreOverlayBackground(", "void ReaderState::showBookmarkNotification(",
                       "void ReaderState::handleMenuInput(", "void ReaderState::handleMenuAction(",
                       "void ReaderState::addBookmark(", "void ReaderState::jumpToBookmark(",
                       "void ReaderState::enterBookStatsMode("]

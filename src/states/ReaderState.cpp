@@ -657,6 +657,14 @@ void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& 
     return;
   }
 
+  // A second replacement would delete the layout under the visible page.
+  if (needsCreate && hasRenderedPage_ && lastRenderedSectionPage_ >= 0 &&
+      currentSpineIndex_ == lastRenderedSpineIndex_ &&
+      (!loaded || pageCache_->generation() != lastRenderedGeneration_)) {
+    if (!loaded && !hadSnapshot) pageCache_.reset();
+    return;
+  }
+
   if (needsCreate || needsExtend) {
     // Heap-aware abort callback: stop if user cancels OR heap drops so low
     // that even a minimal Page allocation would fail.
@@ -1204,6 +1212,9 @@ void ReaderState::render(Core& core) {
 }
 
 void ReaderState::onPageRendered(Core& core) {
+  const auto type = core.content.metadata().type;
+  if (pageCache_ && currentSectionPage_ >= 0 && (type == ContentType::Fb2 || type == ContentType::Epub))
+    displayedCache_.capture(*pageCache_);
   lastRenderedSpineIndex_ = currentSpineIndex_;
   lastRenderedSectionPage_ = currentSectionPage_;
   lastRenderedPage_ = currentPage_;
@@ -1764,7 +1775,7 @@ void ReaderState::renderCachedPage(Core& core, bool fromCover) {
 
       // Step 2: Re-render with images and display again (images appear clean)
       renderPageContents(core, *page, vp.marginTop, vp.marginRight, vp.marginBottom, vp.marginLeft);
-      renderStatusBar(core, vp.marginRight, vp.marginBottom, vp.marginLeft);
+      ui::readerStatusBar(renderer_, theme, vp.marginLeft, vp.marginRight, vp.marginBottom, displayedStatus_);
       if (PAPYRIX_CAP_TOUCH) ui::readerTouchHints(renderer_, theme.primaryTextBlack);
       renderer_.displayBuffer(papyrix::hal::Display::FAST_REFRESH, turnOffScreen);
     } else {
@@ -1780,14 +1791,14 @@ void ReaderState::renderCachedPage(Core& core, bool fromCover) {
     renderer_.clearScreen(0x00);
     renderer_.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
     page->render(renderer_, fontId, vp.marginLeft, vp.marginTop, theme.primaryTextBlack);
-    renderStatusBar(core, vp.marginRight, vp.marginBottom, vp.marginLeft);
+    ui::readerStatusBar(renderer_, theme, vp.marginLeft, vp.marginRight, vp.marginBottom, displayedStatus_);
     if (PAPYRIX_CAP_TOUCH) ui::readerTouchHints(renderer_, true);
     renderer_.copyGrayscaleLsbBuffers();
 
     renderer_.clearScreen(0x00);
     renderer_.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
     page->render(renderer_, fontId, vp.marginLeft, vp.marginTop, theme.primaryTextBlack);
-    renderStatusBar(core, vp.marginRight, vp.marginBottom, vp.marginLeft);
+    ui::readerStatusBar(renderer_, theme, vp.marginLeft, vp.marginRight, vp.marginBottom, displayedStatus_);
     if (PAPYRIX_CAP_TOUCH) ui::readerTouchHints(renderer_, true);
     renderer_.copyGrayscaleMsbBuffers();
 
@@ -1798,7 +1809,7 @@ void ReaderState::renderCachedPage(Core& core, bool fromCover) {
     // Re-render BW instead of restoring from backup (saves 48KB peak allocation)
     renderer_.clearScreen(theme.backgroundColor);
     renderPageContents(core, *page, vp.marginTop, vp.marginRight, vp.marginBottom, vp.marginLeft);
-    renderStatusBar(core, vp.marginRight, vp.marginBottom, vp.marginLeft);
+    ui::readerStatusBar(renderer_, theme, vp.marginLeft, vp.marginRight, vp.marginBottom, displayedStatus_);
     if (PAPYRIX_CAP_TOUCH) ui::readerTouchHints(renderer_, theme.primaryTextBlack);
     renderer_.cleanupGrayscaleWithFrameBuffer();
   }
@@ -1967,7 +1978,7 @@ void ReaderState::renderStatusBar(Core& core, int marginRight, int marginBottom,
   ContentType type = core.content.metadata().type;
 
   // Build status bar data
-  ui::ReaderStatusBarData data{};
+  auto& data = displayedStatus_;
   data.mode = core.settings.statusBar;
   data.title = core.content.metadata().title;
   if (data.mode == Settings::StatusFilename) {
@@ -2093,9 +2104,8 @@ RenderConfig ReaderState::makeRenderConfig(Core& core, const Theme& theme, const
   return config;
 }
 
-bool ReaderState::renderCoverPage(Core& core) {
-  LOG_DBG(TAG, "Generating cover for reader...");
-  std::string coverPath = core.content.generateCover(true);  // Always 1-bit in reader (saves ~48KB grayscale buffer)
+bool ReaderState::renderCoverPage(Core& core, bool present) {
+  const std::string coverPath = present ? core.content.generateCover(true) : core.content.getCoverPath();
   if (coverPath.empty()) {
     LOG_DBG(TAG, "No cover available, skipping cover page");
     return false;
@@ -2106,11 +2116,12 @@ bool ReaderState::renderCoverPage(Core& core) {
   int pagesUntilRefresh = pagesUntilFullRefresh_;
   const bool turnOffScreen = core.settings.sunlightFadingFix != 0;
 
-  bool rendered = CoverHelpers::renderCoverFromBmp(
-      renderer_, coverPath, vp.marginTop, vp.marginRight, vp.marginBottom, vp.marginLeft, pagesUntilRefresh,
-      core.settings.getPagesPerRefreshValue(), turnOffScreen, PAPYRIX_CAP_TOUCH ? ui::readerTouchHints : nullptr);
+  bool rendered =
+      CoverHelpers::renderCoverFromBmp(renderer_, coverPath, vp.marginTop, vp.marginRight, vp.marginBottom,
+                                       vp.marginLeft, pagesUntilRefresh, core.settings.getPagesPerRefreshValue(),
+                                       turnOffScreen, PAPYRIX_CAP_TOUCH ? ui::readerTouchHints : nullptr, present);
 
-  forceDoubleRefresh_ = true;
+  if (present) forceDoubleRefresh_ = true;
   return rendered;
 }
 
@@ -3172,8 +3183,27 @@ void ReaderState::exitToUI(Core& core) {
 // Menu Overlay Mode
 // ============================================================================
 
+void ReaderState::restoreOverlayBackground(Core& core) {
+  if (!renderer_.frameBufferBorrowed()) return;
+
+  const Theme& theme = THEME_MANAGER.current();
+  renderer_.clearScreen(theme.backgroundColor);
+  if (!hasRenderedPage_) return;
+  if (ReaderNavigation::isCoverPosition(lastRenderedSpineIndex_, lastRenderedSectionPage_)) {
+    renderCoverPage(core, false);
+    return;
+  }
+  auto page = displayedCache_.loadPage(lastRenderedSectionPage_);
+  if (!page) return;
+  const auto vp = getReaderViewport(core.settings.statusBar != 0);
+  renderPageContents(core, *page, vp.marginTop, vp.marginRight, vp.marginBottom, vp.marginLeft);
+  ui::readerStatusBar(renderer_, theme, vp.marginLeft, vp.marginRight, vp.marginBottom, displayedStatus_);
+  if (PAPYRIX_CAP_TOUCH) ui::readerTouchHints(renderer_, theme.primaryTextBlack);
+}
+
 void ReaderState::enterMenuMode(Core& core) {
   if (!stopBackgroundCaching()) return;
+  restoreOverlayBackground(core);
   menuView_.hasTouch = PAPYRIX_CAP_TOUCH != 0;
   menuView_.showBack = PAPYRIX_CAP_TOUCH == 0;
   menuView_.hasFrontLight = core.frontLight.isAvailable();
@@ -3436,6 +3466,7 @@ void ReaderState::addBookmark(Core& core) {
     LOG_DBG(TAG, "Bookmark already exists at index %d", existing);
     return;
   }
+  if (!stopBackgroundCaching()) return;
 
   Bookmark bm;
   memset(&bm, 0, sizeof(bm));
@@ -3493,6 +3524,7 @@ void ReaderState::addBookmark(Core& core) {
 }
 
 void ReaderState::showBookmarkNotification(Core& core) {
+  restoreOverlayBackground(core);
   const Theme& theme = THEME_MANAGER.current();
   ui::overlayBox(renderer_, theme, theme.uiFontId, renderer_.getScreenHeight() / 2 - 20, tr(BOOKMARK_ADDED));
   renderer_.displayBuffer();

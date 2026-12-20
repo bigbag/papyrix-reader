@@ -224,7 +224,13 @@ class GfxRenderer {
              &data[row * imageWidthBytes], copyBytes);
     }
   }
-  void clearScreen(uint8_t color = 0xFF) const { memset(frameBuffer_, color, papyrix::hal::Display::BUFFER_SIZE); }
+  mutable bool borrowed = false;
+  void markFrameBufferBorrowed() { borrowed = true; }
+  bool frameBufferBorrowed() const { return borrowed; }
+  void clearScreen(uint8_t color = 0xFF) const {
+    borrowed = false;
+    memset(frameBuffer_, color, papyrix::hal::Display::BUFFER_SIZE);
+  }
   void invertScreen() const {
     for (uint8_t& byte : frameBuffer_) byte = static_cast<uint8_t>(~byte);
   }

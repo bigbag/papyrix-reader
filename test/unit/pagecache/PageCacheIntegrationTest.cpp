@@ -766,9 +766,18 @@ int main() {
     CountingParser second(3, true);
     runner.expectTrue(cache.create(second, config, 1) && cache.extend(second, 2), "extend recovery generation");
     const std::string recovery = cache.storagePath();
+    PageCache::Snapshot displayed;
+    displayed.capture(cache);
+    auto payload = SdMan.getWrittenData(recovery);
+    if (payload.size() <= 22) return 1;
+    payload[22] = static_cast<char>(0xff);
+    SdMan.registerFile(recovery, payload);
+    runner.expectTrue(cache.loadPage(2) != nullptr, "The committed partial flag takes precedence over the payload");
     SdMan.registerFile(recovery + ".anchors", "anchors");
     CountingParser third(4, false);
     runner.expectTrue(cache.create(third, config, 0), "publish third generation");
+    runner.expectTrue(displayed.loadPage(2) && !displayed.loadPage(3),
+                      "The overlay reads the displayed layout after a replacement");
     runner.expectFalse(SdMan.exists(oldest), "only the preceding generation stays on disk");
     std::string log = SdMan.getWrittenData(path);
     log.back() ^= 1;

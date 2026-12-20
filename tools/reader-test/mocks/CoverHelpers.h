@@ -16,7 +16,7 @@ struct CenteredRect {
 inline CenteredRect calculateCenteredRect(int, int, int, int, int, int) { return {0, 0, 0, 0}; }
 
 inline bool renderCoverFromBmp(GfxRenderer&, const std::string&, int, int, int, int, int&, int, bool,
-                               void (*)(const GfxRenderer&, bool)) {
+                               void (*)(const GfxRenderer&, bool), bool = true) {
   return false;
 }
 

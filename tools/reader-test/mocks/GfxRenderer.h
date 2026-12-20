@@ -285,6 +285,7 @@ class GfxRenderer {
 
   // Low level
   uint8_t* getFrameBuffer() const { return frameBuffer_; }
+  void markFrameBufferBorrowed() {}
   static size_t getBufferSize() { return EInkDisplay::BUFFER_SIZE; }
   void grayscaleRevert() const {}
   void getOrientedViewableTRBL(int* outTop, int* outRight, int* outBottom, int* outLeft) const {

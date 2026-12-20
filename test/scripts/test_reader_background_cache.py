@@ -155,6 +155,7 @@ class ReaderState {
   bool needsRender_ = false;
   struct TocView { struct Chapter { int pageNum = 0; } chapters[1]; int chapterCount = 1; } tocView_;
   int lastRenderedSpineIndex_ = 0, lastRenderedSectionPage_ = 0;
+  uint32_t lastRenderedGeneration_ = 0;
   int parserSpineIndex_ = 0, textStartIndex_ = 0;
   bool coverDone_ = true, thumbnailDone_ = true;
   char contentPath_[1] = {};
@@ -505,6 +506,24 @@ int main() {
     assert(!firstOpen.pageCache_ && firstOpen.initialImageRetryPending_);
   }
 
+  for (bool failRead : {false, true}) {
+    SdMan.reset();
+    ReaderState state;
+    Parser first;
+    PageCache cache(path);
+    assert(cache.create(first, config, 5));
+    PageCache::Snapshot displayed;
+    displayed.capture(cache);
+    state.hasRenderedPage_ = true;
+    state.lastRenderedGeneration_ = cache.generation();
+    Parser replacement;
+    assert(cache.create(replacement, config, 5));
+    Parser retry;
+    state.cacheTask_.stopAfter = UINT_MAX;
+    if (failRead) SdMan.setOpenFileForReadFailCount(1);
+    state.backgroundCacheImpl(retry, path, config, 0, false);
+    assert(displayed.loadPage(4));
+  }
   {
     SdMan.reset();
     Parser parser;

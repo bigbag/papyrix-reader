@@ -119,6 +119,18 @@ class PageCache {
    */
   std::unique_ptr<Page> loadPage(uint32_t pageNum);
 
+  // Keep the displayed page readable when a background rebuild replaces its layout.
+  class Snapshot {
+    std::string path_;
+    uint32_t count_ = 0;
+    uint32_t lut_ = 0;
+    bool partial_ = false;
+
+   public:
+    void capture(const PageCache& cache);
+    std::unique_ptr<Page> loadPage(uint32_t pageNum) const;
+  };
+
   /**
    * Clear cache from disk.
    * @return true on success

@@ -14,7 +14,7 @@ namespace CoverHelpers {
 
 bool renderCoverFromBmp(GfxRenderer& renderer, const std::string& bmpPath, int marginTop, int marginRight,
                         int marginBottom, int marginLeft, int& pagesUntilFullRefresh, int pagesPerRefreshValue,
-                        bool turnOffScreen, void (*drawOverlay)(const GfxRenderer&, bool)) {
+                        bool turnOffScreen, void (*drawOverlay)(const GfxRenderer&, bool), bool present) {
   FsFile coverFile;
   if (!SdMan.openFileForRead("CVR", bmpPath, coverFile)) {
     LOG_ERR(TAG, "Failed to open cover BMP: %s", bmpPath.c_str());
@@ -39,6 +39,10 @@ bool renderCoverFromBmp(GfxRenderer& renderer, const std::string& bmpPath, int m
   renderer.clearScreen(0xFF);
   renderer.drawBitmap(bitmap, rect.x, rect.y, rect.width, rect.height);
   if (drawOverlay) drawOverlay(renderer, true);
+  if (!present) {
+    coverFile.close();
+    return true;
+  }
 
   if (pagesPerRefreshValue == 0) {
     renderer.displayBuffer(papyrix::hal::Display::FAST_REFRESH, turnOffScreen);

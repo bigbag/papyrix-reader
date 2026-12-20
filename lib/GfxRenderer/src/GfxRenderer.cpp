@@ -595,6 +595,7 @@ static void logRenderTime() {
 }
 
 void GfxRenderer::clearScreen(const uint8_t color) const {
+  frameBufferBorrowed_ = false;
   renderStartMs = millis();
   if (renderMode == BW) darkBackground_ = color == 0x00;
   display_.clearScreen(color);

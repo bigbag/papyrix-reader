@@ -1,6 +1,7 @@
 #pragma once
 
 #include <BackgroundTask.h>
+#include <PageCache.h>
 
 #include <cstdint>
 #include <functional>
@@ -21,7 +22,6 @@
 
 class ContentParser;
 class GfxRenderer;
-class PageCache;
 class Page;
 struct RenderConfig;
 struct Theme;
@@ -76,6 +76,8 @@ class ReaderState : public State {
   int lastRenderedSectionPage_ = 0;
   uint32_t lastRenderedPage_ = 0;
   uint32_t lastRenderedGeneration_ = 0;
+  PageCache::Snapshot displayedCache_;
+  ui::ReaderStatusBarData displayedStatus_{};
   bool lastRenderedAtSectionEnd_ = false;
   int emptyTailStart_ = -1;
   bool hasRenderedPage_ = false;
@@ -129,7 +131,8 @@ class ReaderState : public State {
   void renderCurrentPage(Core& core);
   void renderCachedPage(Core& core, bool fromCover);
   void renderXtcPage(Core& core);
-  bool renderCoverPage(Core& core);
+  bool renderCoverPage(Core& core, bool present = true);
+  void restoreOverlayBackground(Core& core);
   bool canShowCover(Core& core) const;
   bool tryRenderCover(Core& core);
   void onPageRendered(Core& core);

@@ -52,6 +52,7 @@ class GfxRenderer {
   void restoreBwBuffer() {}
 
   uint8_t* getFrameBuffer() { return nullptr; }
+  void markFrameBufferBorrowed() {}
   size_t getBufferSize() const { return 48000; }
 
  private:

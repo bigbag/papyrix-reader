@@ -998,16 +998,17 @@ bool PageCache::extend(ContentParser& parser, uint16_t additionalPages, const Ab
   return result;
 }
 
-std::unique_ptr<Page> PageCache::loadPage(uint32_t pageNum) {
-  if (pageNum >= pageCount_) {
-    LOG_ERR(TAG, "Page %u out of range (max %u)", pageNum, pageCount_);
+static std::unique_ptr<Page> readCachedPage(FsFile& file_, const std::string& path, uint32_t count,
+                                            uint32_t committedLut, bool partial, uint32_t pageNum) {
+  if (pageNum >= count) {
+    LOG_ERR(TAG, "Page %u out of range (max %u)", pageNum, count);
     return nullptr;
   }
 
   for (int attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) delay(50);
 
-    if (!SdMan.openFileForRead("CACHE", storagePath_, file_)) {
+    if (!SdMan.openFileForRead("CACHE", path, file_)) {
       continue;
     }
 
@@ -1015,11 +1016,10 @@ std::unique_ptr<Page> PageCache::loadPage(uint32_t pageNum) {
 
     CacheHeader header;
     const bool read = readCacheHeader(file_, header);
-    if (hasGeneration_) {
-      header.pageCount = pageCount_;
-      header.lutOffset = lutOffset_;
-      header.partial = isPartial_;
-      header.imageRetry = imageRetryRequired_;
+    if (committedLut) {
+      header.pageCount = count;
+      header.lutOffset = committedLut;
+      header.partial = partial;
     }
     if (!read || header.version != CACHE_FILE_VERSION || pageNum >= header.pageCount ||
         !hasValidLutSpan(header, fileSize)) {
@@ -1075,6 +1075,22 @@ std::unique_ptr<Page> PageCache::loadPage(uint32_t pageNum) {
   }
 
   return nullptr;
+}
+
+std::unique_ptr<Page> PageCache::loadPage(uint32_t pageNum) {
+  return readCachedPage(file_, storagePath_, pageCount_, hasGeneration_ ? lutOffset_ : 0, isPartial_, pageNum);
+}
+
+void PageCache::Snapshot::capture(const PageCache& cache) {
+  if (path_ != cache.storagePath_) path_ = cache.storagePath_;
+  count_ = cache.pageCount_;
+  lut_ = cache.hasGeneration_ ? cache.lutOffset_ : 0;
+  partial_ = cache.isPartial_;
+}
+
+std::unique_ptr<Page> PageCache::Snapshot::loadPage(uint32_t pageNum) const {
+  FsFile file;
+  return readCachedPage(file, path_, count_, lut_, partial_, pageNum);
 }
 
 PageCache::ProbeResult PageCache::probe(const std::string& cachePath, const RenderConfig& config,
