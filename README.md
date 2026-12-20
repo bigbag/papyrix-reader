@@ -433,6 +433,10 @@ Preserve the meaning and time of historical events. Do not rewrite release histo
 
 ---
 
+## License
+
+Original PapyriX work uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). [CrossPoint code](src/core/CROSSMUX_LICENSE) and other third-party material retain their original licenses.
+
 PapyriX is a fork of [CrossPoint Reader](https://github.com/daveallie/crosspoint-reader) by Dave Allie.
 
 The IPP print server core ([lib/Ipp](lib/Ipp)) comes from the [crosspoint-reader fork](https://github.com/NishantJoshi00/crosspoint-reader) by [Nishant Joshi](https://nishantjosh.dev), commit [`df0d5e3`](https://github.com/NishantJoshi00/crosspoint-reader/commit/df0d5e367b08e206ab914dcff10a2d255d67bcdb).

@@ -12,7 +12,7 @@
  * - Book metadata handling
  *
  * @author PapyriX Project
- * @license MIT
+ * @license LicenseRef-MITNC-1.0
  */
 
 #ifndef CALIBRE_WIRELESS_H

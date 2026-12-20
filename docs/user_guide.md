@@ -707,7 +707,7 @@ Open **Apps → Sokoban**. Move the cat to push every box onto a target. You can
 
 The board uses square cells. It is centered in the available width and uses up to two thirds of the screen height.
 
-The game includes 12 levels from Papwick under the project MIT license. The levels use two to five boxes. All levels are available through **Choose level**.
+The game includes 12 levels from Papwick under the [MIT license](../src/apps/PAPWICK_LICENSE). The levels use two to five boxes. All levels are available through **Choose level**.
 
 On button-only devices, press a direction button to move one cell. Held buttons and swipes do not make extra moves. Press and release **Confirm** to undo. Hold Confirm to open the menu without undo.
 
