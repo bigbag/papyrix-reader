@@ -826,6 +826,27 @@ int main() {
 
   {
     SdMan.reset();
+    constexpr const char* path = "/cache/first-open.bin";
+    PageCache cache(path);
+    bool missing = false;
+    runner.expectTrue(!cache.load(config, nullptr, &missing) && missing, "Both cache files are absent");
+    const auto backup = std::string(path) + ".bak";
+    runner.expectTrue(writeSyntheticCache(backup.c_str(), config, 1), "Create a backup without a primary");
+    SdMan.setOpenFailCount(2);
+    SdMan.failNextExists(backup);
+    runner.expectTrue(!cache.load(config, nullptr, &missing) && !missing, "A failed backup lookup stays retryable");
+    runner.expectTrue(cache.load(config) && cache.storagePath() == backup && cache.loadPage(0),
+                      "A retry recovers the backup");
+    SdMan.remove(backup.c_str());
+    runner.expectTrue(writeSyntheticCache(path, config, 1), "Create a chapter after a miss");
+    SdMan.setFailBufferReadAfter(0);
+    runner.expectTrue(!cache.load(config, nullptr, &missing) && !missing, "An SD error is not a cache miss");
+    SdMan.setFailBufferReadAfter(SIZE_MAX);
+    runner.expectTrue(cache.load(config) && cache.loadPage(0), "Retry reads the original chapter");
+  }
+
+  {
+    SdMan.reset();
     constexpr const char* path = "/cache/legacy-backup.bin";
     const std::string backup = std::string(path) + ".bak";
     runner.expectTrue(writeSyntheticCache(backup.c_str(), config, 1), "legacy backup is created");

@@ -203,7 +203,8 @@ bool findPublication(FsFile& file, size_t end, LogRecord& result, const AbortCal
 
 // A successful lookup with no selected path means there is no committed cache.
 bool resolveCachePath(const std::string& path, std::string& selected, LogRecord& committed,
-                      const AbortCallback& shouldAbort = nullptr) {
+                      const AbortCallback& shouldAbort = nullptr, bool* missing = nullptr) {
+  if (missing) *missing = false;
   FsFile file = openOptionalRead(path);
   if (file) {
     bool legacy = false;
@@ -222,6 +223,7 @@ bool resolveCachePath(const std::string& path, std::string& selected, LogRecord&
   }
   const std::string backupPath = path + ".bak";
   FsFile backup = openOptionalRead(backupPath);
+  if (missing && !file && !backup) *missing = SdMan.isMissing(path.c_str()) && SdMan.isMissing(backupPath.c_str());
   CacheHeader header;
   if (backup && readCacheHeader(backup, header) && header.version == CACHE_FILE_VERSION &&
       hasValidLutSpan(header, backup.size())) {
@@ -337,10 +339,10 @@ bool PageCache::loadRaw() {
   return true;
 }
 
-bool PageCache::load(const RenderConfig& config, const AbortCallback& shouldAbort) {
+bool PageCache::load(const RenderConfig& config, const AbortCallback& shouldAbort, bool* missing) {
   std::string selected;
   LogRecord committed{};
-  if (!resolveCachePath(cachePath_, selected, committed, shouldAbort) || selected.empty() ||
+  if (!resolveCachePath(cachePath_, selected, committed, shouldAbort, missing) || selected.empty() ||
       !SdMan.openFileForRead("CACHE", selected, file_)) {
     return false;
   }

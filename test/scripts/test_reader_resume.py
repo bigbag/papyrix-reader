@@ -92,6 +92,8 @@ struct Cache {
   unsigned count = 1;
   bool partial = false;
   bool retryImages = false;
+  bool loaded = true;
+  uint32_t lutOffset() const { return loaded ? 100 : 0; }
   bool requiresImageRebuild() const { return retryImages; }
   bool isPartial() const { return partial; }
   unsigned pageCount() const { return count; }
@@ -325,12 +327,18 @@ struct ReaderState {
   void showBookmarkNotification(Core&) { assert(false); }
   bool renderCoverPage(Core&) { return coverSucceeds; }
   void loadCacheFromDisk(Core&) {
-    if (storedChapterPages < 0) return;
+    if (storedChapterPages < 0 && loadMarkedCacheOnBuild) return;
     pageCache_ = std::make_unique<Cache>();
+    if (storedChapterPages < 0) {
+      pageCache_->loaded = false;
+      pageCache_->count = 0;
+      return;
+    }
     pageCache_->count = static_cast<unsigned>(storedChapterPages);
     pageCache_->partial = storedChapterPartial;
   }
   void createOrExtendCache(Core&, bool = false) {
+    if (pageCache_ && !pageCache_->loaded) pageCache_.reset();
     ++cacheBuildCalls;
     if (failCacheBuild) {
       pageCache_.reset();

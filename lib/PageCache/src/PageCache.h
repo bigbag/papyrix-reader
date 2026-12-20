@@ -64,9 +64,10 @@ class PageCache {
   /**
    * Try to load existing cache from disk.
    * @param config Render config to validate against
+   * @param missing True only if the cache and its backup are absent.
    * @return true if valid cache exists and was loaded
    */
-  bool load(const RenderConfig& config, const AbortCallback& shouldAbort = nullptr);
+  bool load(const RenderConfig& config, const AbortCallback& shouldAbort = nullptr, bool* missing = nullptr);
 
   /**
    * Load cache header without config validation (for dump/debug tools).

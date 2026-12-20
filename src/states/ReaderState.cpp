@@ -585,15 +585,14 @@ int ReaderState::calcFirstContentSpine(bool hasCover, int textStartIndex, size_t
 // No mutex needed - main thread owns pageCache_/parser_ when task is stopped
 void ReaderState::createOrExtendCacheImpl(ContentParser& parser, const std::string& cachePath,
                                           const RenderConfig& config, bool required) {
-  bool needsCreate = false;
   bool needsExtend = false;
-  bool fresh = false;
+  bool fresh = pageCache_ && !pageCache_->lutOffset();
 
   if (!pageCache_) {
     pageCache_.reset(new PageCache(cachePath));
     fresh = !pageCache_->load(config);
-    needsCreate = fresh;
   }
+  bool needsCreate = fresh;
   if (!needsCreate) {
     const bool deferRetry = !required && pageCache_->requiresImageRebuild() && hasRenderedPage_ &&
                             lastRenderedSpineIndex_ == currentSpineIndex_ && lastRenderedSectionPage_ >= 0;
@@ -1647,8 +1646,9 @@ void ReaderState::renderCachedPage(Core& core) {
     loadCacheFromDisk(core);
 
     const bool pageIsCached =
-        pageCache_ && (!pageCache_->isPartial() ||
-                       (currentSectionPage_ >= 0 && currentSectionPage_ < static_cast<int>(pageCache_->pageCount())));
+        pageCache_ && pageCache_->lutOffset() &&
+        (!pageCache_->isPartial() ||
+         (currentSectionPage_ >= 0 && currentSectionPage_ < static_cast<int>(pageCache_->pageCount())));
 
     if (!pageIsCached) {
       createOrExtendCache(core, true);
@@ -1936,7 +1936,8 @@ void ReaderState::loadCacheFromDisk(Core& core) {
   // Caller must have stopped background task (we own pageCache_)
   if (!pageCache_) {
     pageCache_.reset(new PageCache(cachePath));
-    if (!pageCache_->load(config)) {
+    bool missing = false;
+    if (!pageCache_->load(config, nullptr, &missing) && !missing) {
       pageCache_.reset();
     }
   }
