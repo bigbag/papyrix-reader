@@ -20,7 +20,8 @@ inline bool renderCoverFromBmp(GfxRenderer&, const std::string&, int, int, int, 
   return false;
 }
 
-inline std::string findCoverImage(const std::string&, const std::string&, const std::function<bool()>& = nullptr) {
+inline std::string findCoverImage(const std::string&, const std::string&, const std::function<bool()>& = nullptr,
+                                  const std::function<bool(const std::string&)>& = nullptr) {
   return "";
 }
 

@@ -167,7 +167,8 @@ class Fb2 {
    * Find a cover image in the same directory as the FB2 file
    * @return Path to cover image, or empty string if not found
    */
-  std::string findCoverImage(const std::function<bool()>& shouldAbort = nullptr) const;
+  std::string findCoverImage(const std::function<bool()>& shouldAbort = nullptr,
+                             const std::function<bool(const std::string&)>& accept = nullptr) const;
 
   // Check if file is loaded
   bool isLoaded() const { return loaded; }

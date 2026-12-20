@@ -3,6 +3,7 @@
 #include <ContentHandle.h>
 #include <BookCache.h>
 #include <Epub.h>
+#include <Fb2.h>
 #include <CoverHelpers.h>
 #include <HomeThumbnail.h>
 #include <HardwareIdentity.h>
@@ -281,7 +282,8 @@ int main() {
     SdMan.clearWrittenFiles();
     SdMan.reset();
     SdMan.registerFile(c.path, c.content);
-    if (c.withSidecar) SdMan.registerFile("/books/cover.bmp", build24bpp(48, 24));
+    if (c.withSidecar) SdMan.registerFile(std::string(c.name) == "fb2" ? "/books/story.bmp" : "/books/cover.bmp",
+                                         build24bpp(48, 24));
 
     papyrix::ContentHandle handle;
     const std::string label = std::string("open ") + c.name;
@@ -404,6 +406,31 @@ int main() {
                              "/progress.bin.r0", "/bookmarks.bin.r1", "/bookmarks.bin.alt"}) {
       runner.expectTrue(SdMan.exists(dir + name), std::string("preserved ") + name);
     }
+  }
+  for (const auto* folder : {"", "/books.v2"}) {
+    SdMan.reset();
+    const auto stem = std::string(folder) + "/story.part";
+    SdMan.registerFile(stem + ".fb2", buildFb2());
+    Fb2 book(stem + ".fb2", "/cache");
+    const auto generic = std::string(folder) + "/cover.bmp";
+    SdMan.registerFile(generic, build24bpp(40, 24));
+    runner.expectTrue(book.load() && book.findCoverImage() == generic, "Use the folder cover without a sidecar");
+    SdMan.registerFile(stem + ".bmp", build24bpp(48, 24));
+    runner.expectTrue(book.findCoverImage() == stem + ".bmp", "Prefer the FB2 filename over the title and folder cover");
+    SdMan.failNextExists(stem + ".bmp");
+    bool attempted = false;
+    SdMan.setReadObserver([&](const char* name) {
+      if (name == stem + ".bmp") {
+        attempted = true;
+        SdMan.setOpenFileForReadFailCount(1);
+      }
+    });
+    runner.expectTrue(!book.generateCoverBmp(true) && attempted && !SdMan.exists(book.getCoverBmpPath()),
+                      "A temporary sidecar read failure does not publish the folder cover");
+    SdMan.setReadObserver({});
+    SdMan.registerFile(stem + ".bmp", "BM");
+    runner.expectTrue(book.generateCoverBmp(true) && home_thumbnail::validateCover(book.getCoverBmpPath()),
+                      "Use the folder cover if the matching BMP is incomplete");
   }
   {
     SdMan.reset();

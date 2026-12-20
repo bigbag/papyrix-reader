@@ -77,28 +77,22 @@ bool renderCoverFromBmp(GfxRenderer& renderer, const std::string& bmpPath, int m
 }
 
 std::string findCoverImage(const std::string& dirPath, const std::string& baseName,
-                           const std::function<bool()>& shouldAbort) {
+                           const std::function<bool()>& shouldAbort,
+                           const std::function<bool(const std::string&)>& accept) {
   // Extensions to search for, in priority order
   const char* extensions[] = {".jpg", ".jpeg", ".png", ".bmp"};
 
-  // Priority 1: Image matching base filename (e.g., book.jpg for book.txt)
-  for (const char* ext : extensions) {
-    if (isAbortRequested(shouldAbort)) return "";
-    std::string imagePath = dirPath + "/" + baseName + ext;
-    if (SdMan.exists(imagePath.c_str()) && ImageConverterFactory::detectFormat(imagePath) != ImageFormat::Unknown) {
-      LOG_DBG(TAG, "Found cover image: %s", imagePath.c_str());
-      return imagePath;
+  for (const char* stem : {baseName.c_str(), "cover"}) {
+    for (const char* ext : extensions) {
+      if (isAbortRequested(shouldAbort)) return "";
+      std::string imagePath = dirPath + "/" + stem + ext;
+      if (accept ? SdMan.isMissing(imagePath.c_str()) : !SdMan.exists(imagePath.c_str())) continue;
+      if (accept ? accept(imagePath) : ImageConverterFactory::detectFormat(imagePath) != ImageFormat::Unknown) {
+        LOG_DBG(TAG, "Found cover image: %s", imagePath.c_str());
+        return imagePath;
+      }
     }
-  }
-
-  // Priority 2: Generic cover image in same directory
-  for (const char* ext : extensions) {
-    if (isAbortRequested(shouldAbort)) return "";
-    std::string imagePath = dirPath + "/cover" + ext;
-    if (SdMan.exists(imagePath.c_str()) && ImageConverterFactory::detectFormat(imagePath) != ImageFormat::Unknown) {
-      LOG_DBG(TAG, "Found cover image: %s", imagePath.c_str());
-      return imagePath;
-    }
+    if (baseName == "cover") break;
   }
 
   return "";

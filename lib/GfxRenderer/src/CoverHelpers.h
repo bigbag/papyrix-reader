@@ -59,7 +59,8 @@ bool renderCoverFromBmp(GfxRenderer& renderer, const std::string& bmpPath, int m
 // Looks for: baseName.jpg, baseName.jpeg, baseName.png, baseName.bmp, cover.jpg, etc.
 // Returns empty string if no cover found
 std::string findCoverImage(const std::string& dirPath, const std::string& baseName,
-                           const std::function<bool()>& shouldAbort = nullptr);
+                           const std::function<bool()>& shouldAbort = nullptr,
+                           const std::function<bool(const std::string&)>& accept = nullptr);
 
 // Convert an image file (JPG, PNG, or BMP) to BMP format
 // For BMP input, just copies the file

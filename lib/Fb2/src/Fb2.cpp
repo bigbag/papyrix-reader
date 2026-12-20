@@ -50,6 +50,12 @@ bool readImageIndexHeader(FsFile& file, uint32_t& fingerprint) {
   return file && serialization::readPodChecked(file, fingerprint) && serialization::readPodChecked(file, size) &&
          size >= kImageHeaderSize && size == file.size();
 }
+
+std::string bookStem(const std::string& path, size_t slash) {
+  const auto start = slash == std::string::npos ? 0 : slash + 1;
+  const auto dot = path.rfind('.');
+  return path.substr(start, dot != std::string::npos && dot > start ? dot - start : std::string::npos);
+}
 }  // namespace
 
 std::string Fb2::metaCachePath() const { return cachePath + kMetaCacheFile; }
@@ -59,21 +65,7 @@ Fb2::Fb2(std::string filepath, const std::string& cacheDir)
   // Create cache key based on filepath (same as Epub/Xtc/Txt)
   cachePath = cacheDir + "/fb2_" + std::to_string(std::hash<std::string>{}(this->filepath));
 
-  // Extract title from filename
-  size_t lastSlash = this->filepath.find_last_of('/');
-  size_t lastDot = this->filepath.find_last_of('.');
-
-  if (lastSlash == std::string::npos) {
-    lastSlash = 0;
-  } else {
-    lastSlash++;
-  }
-
-  if (lastDot == std::string::npos || lastDot <= lastSlash) {
-    title = this->filepath.substr(lastSlash);
-  } else {
-    title = this->filepath.substr(lastSlash, lastDot - lastSlash);
-  }
+  title = bookStem(this->filepath, this->filepath.rfind('/'));
 }
 
 struct Fb2::Scan {
@@ -675,15 +667,11 @@ void Fb2::setupCacheDir() const {
 
 std::string Fb2::getCoverBmpPath() const { return cachePath + "/cover.bmp"; }
 
-std::string Fb2::findCoverImage(const std::function<bool()>& shouldAbort) const {
-  // Extract directory path
-  size_t lastSlash = filepath.find_last_of('/');
-  std::string dirPath = (lastSlash == std::string::npos) ? "/" : filepath.substr(0, lastSlash);
-  if (dirPath.empty()) {
-    dirPath = "/";
-  }
-
-  return CoverHelpers::findCoverImage(dirPath, title, shouldAbort);
+std::string Fb2::findCoverImage(const std::function<bool()>& shouldAbort,
+                                const std::function<bool(const std::string&)>& accept) const {
+  const auto slash = filepath.rfind('/');
+  const auto directory = slash == std::string::npos ? std::string{} : filepath.substr(0, slash);
+  return CoverHelpers::findCoverImage(directory, bookStem(filepath, slash), shouldAbort, accept);
 }
 
 namespace {
@@ -915,27 +903,32 @@ bool Fb2::generateCoverBmp(const bool use1BitDithering, const std::function<bool
   if (SdMan.exists(coverBmpPath.c_str())) SdMan.remove(coverBmpPath.c_str());
   if (SdMan.exists(failedMarkerPath.c_str())) return false;
 
-  auto sourcePath = findCoverImage(stop);
-  if (stop()) return false;
-  const bool temporary = sourcePath.empty();
   bool retry = false;
+  bool external = false;
+  const auto convert = [&](const std::string& path) {
+    return CoverHelpers::convertImageToBmp(path, coverBmpPath, TAG, use1BitDithering, stop, &retry);
+  };
+  const auto source = findCoverImage([&]() { return retry || stop(); },
+                                     [&](const std::string& path) {
+                                       external = true;
+                                       return convert(path);
+                                     });
   const auto failed = [&]() {
-    if (temporary && !retry && !stop()) {
+    if (!external && !retry && !stop()) {
       FsFile marker;
       if (SdMan.openFileForWrite(TAG, failedMarkerPath, marker)) marker.close();
     }
     return false;
   };
-  if (temporary) {
+  if (source.empty()) {
+    if (retry || stop()) return false;
     setupCacheDir();
-    sourcePath = cachePath + "/.cover-source.tmp";
-    if (!extractEmbeddedCover(sourcePath, stop, &retry)) return failed();
+    const auto temp = cachePath + "/.cover-source.tmp";
+    if (!extractEmbeddedCover(temp, stop, &retry)) return failed();
+    const bool converted = convert(temp);
+    SdMan.remove(temp.c_str());
+    if (!converted) return failed();
   }
-
-  const bool converted = CoverHelpers::convertImageToBmp(sourcePath, coverBmpPath, TAG, use1BitDithering, stop, &retry);
-  if (temporary) SdMan.remove(sourcePath.c_str());
-
-  if (!converted) return failed();
   if (stop()) {
     SdMan.remove(coverBmpPath.c_str());
     return false;
