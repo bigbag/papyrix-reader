@@ -171,7 +171,7 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat, con
     return false;
   }
 
-  if (!loadZipDetails()) {
+  if (!loadZipDetails(shouldAbort)) {
     if (!wasOpen) {
       close();
     }
@@ -273,7 +273,7 @@ long ZipFile::getDataOffset(const FileStatSlim& fileStat) {
   return result;
 }
 
-bool ZipFile::loadZipDetails() {
+bool ZipFile::loadZipDetails(const std::function<bool()>& shouldAbort) {
   if (zipDetails.isSet) {
     return true;
   }
@@ -294,10 +294,9 @@ bool ZipFile::loadZipDetails() {
     return false;  // Minimum EOCD size is 22 bytes
   }
 
-  // We scan the last 1KB (or the whole file if smaller) for the EOCD signature
-  // 0x06054b50 is stored as 0x50, 0x4b, 0x05, 0x06 in little-endian
-  const int scanRange = fileSize > 1024 ? 1024 : fileSize;
-  const auto buffer = static_cast<uint8_t*>(malloc(scanRange));
+  constexpr size_t recordSize = 22;
+  const size_t capacity = std::min<size_t>(fileSize, 1024);
+  const auto buffer = static_cast<uint8_t*>(malloc(capacity));
   if (!buffer) {
     lookupResult = StreamReadResult::AllocFailed;
     LOG_ERR(TAG, "Failed to allocate memory for EOCD scan buffer");
@@ -307,56 +306,48 @@ bool ZipFile::loadZipDetails() {
     return false;
   }
 
-  if (!file.seek(fileSize - scanRange) || file.read(buffer, scanRange) != static_cast<size_t>(scanRange)) {
-    lookupResult = StreamReadResult::ReadError;
-    LOG_ERR(TAG, "Failed to read EOCD scan range");
-    free(buffer);
-    if (!wasOpen) close();
-    return false;
-  }
-
-  // Scan backwards for the signature
-  int foundOffset = -1;
-  for (int i = scanRange - 22; i >= 0; i--) {
-    constexpr uint8_t signature[4] = {0x50, 0x4b, 0x05, 0x06};  // Little-endian EOCD signature
-    if (memcmp(&buffer[i], signature, 4) == 0) {
-      foundOffset = i;
+  const size_t first = fileSize - std::min<size_t>(fileSize, UINT16_MAX + recordSize);
+  size_t end = fileSize;
+  const uint8_t* record = nullptr;
+  while (true) {
+    const size_t count = std::min(capacity, end - first);
+    const size_t start = end - count;
+    if (!file.seek(start) || file.read(buffer, count) != count) {
+      lookupResult = StreamReadResult::ReadError;
       break;
     }
-  }
-
-  if (foundOffset == -1) {
-    lookupResult = StreamReadResult::InvalidOffset;
-    LOG_ERR(TAG, "EOCD signature not found in zip file");
-    free(buffer);
-    if (!wasOpen) {
-      close();
+    for (size_t i = count - recordSize + 1; i-- > 0;) {
+      if (buffer[i] != 0x50 || readLe32(buffer + i) != 0x06054b50) continue;
+      const size_t offset = start + i;
+      if (readLe16(buffer + i + 20) != fileSize - offset - recordSize) continue;
+      const uint32_t directory = readLe32(buffer + i + 16);
+      if (directory > offset || readLe32(buffer + i + 12) != offset - directory ||
+          readLe16(buffer + i + 10) > MAX_ZIP_ENTRIES)
+        continue;
+      record = buffer + i;
+      break;
     }
-    return false;
+    if (record) break;
+    if (start == first) {
+      lookupResult = StreamReadResult::InvalidOffset;
+      break;
+    }
+    if (shouldAbort && shouldAbort()) {
+      lookupResult = StreamReadResult::Aborted;
+      break;
+    }
+    // A record can cross the boundary between two reads.
+    end = start + recordSize - 1;
   }
-
-  // Now extract the values we need from the EOCD record
-  // Relative positions within EOCD:
-  // Offset 10: Total number of entries (2 bytes)
-  // Offset 16: Offset of start of central directory with respect to the starting disk number (4 bytes)
-  const uint16_t totalEntries = readLe16(&buffer[foundOffset + 10]);
-  const uint32_t centralDirSize = readLe32(&buffer[foundOffset + 12]);
-  const uint32_t centralDirOffset = readLe32(&buffer[foundOffset + 16]);
-  const size_t eocdOffset = fileSize - scanRange + static_cast<size_t>(foundOffset);
-  const bool validDirectory = totalEntries <= MAX_ZIP_ENTRIES && centralDirOffset <= eocdOffset &&
-                              centralDirSize <= eocdOffset - centralDirOffset;
-  if (!validDirectory) {
-    lookupResult = StreamReadResult::InvalidOffset;
-    LOG_ERR(TAG, "Invalid central directory: entries=%u offset=%u size=%u", totalEntries, centralDirOffset,
-            centralDirSize);
+  if (!record) {
     free(buffer);
     if (!wasOpen) close();
     return false;
   }
 
-  zipDetails.totalEntries = totalEntries;
-  zipDetails.centralDirOffset = centralDirOffset;
-  centralDirEnd = static_cast<size_t>(centralDirOffset) + centralDirSize;
+  zipDetails.totalEntries = readLe16(record + 10);
+  zipDetails.centralDirOffset = readLe32(record + 16);
+  centralDirEnd = zipDetails.centralDirOffset + readLe32(record + 12);
   zipDetails.isSet = true;
 
   free(buffer);
@@ -423,7 +414,7 @@ int ZipFile::findFirstExisting(const char* const* paths, int pathCount, const st
   if (!paths || pathCount <= 0 || pathCount > 65535 || (shouldAbort && shouldAbort())) return -1;
 
   const bool wasOpen = isOpen();
-  if ((!wasOpen && !open()) || !loadZipDetails()) {
+  if ((!wasOpen && !open()) || !loadZipDetails(shouldAbort)) {
     if (!wasOpen) close();
     return -1;
   }

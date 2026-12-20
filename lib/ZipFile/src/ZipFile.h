@@ -74,7 +74,7 @@ class ZipFile {
   bool loadFileStatSlim(const char* filename, FileStatSlim* fileStat,
                         const std::function<bool()>& shouldAbort = nullptr);
   long getDataOffset(const FileStatSlim& fileStat);
-  bool loadZipDetails();
+  bool loadZipDetails(const std::function<bool()>& shouldAbort = nullptr);
   StreamReadResult streamEntry(const FileStatSlim& fileStat, Print& out, size_t chunkSize, uint8_t* dictBuffer,
                                const std::function<bool()>& shouldAbort, BuildArena* scratch);
 

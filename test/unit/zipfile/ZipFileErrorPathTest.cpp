@@ -78,6 +78,38 @@ class MockPrint : public Print {
 int main() {
   TestUtils::TestRunner runner("ZipFileErrorPath");
 
+  for (unsigned length : {1002u, 1003u, 1024u, 65535u}) {
+    SdMan.reset();
+    auto data = createStoredZip("chapter.xhtml", "content");
+    data[data.size() - 2] = static_cast<uint8_t>(length);
+    data.back() = static_cast<uint8_t>(length >> 8);
+    data.resize(data.size() + length, 'x');
+    memcpy(data.data() + data.size() - 60, "PK\x05\x06", 4);
+    if (length == 65535) {
+      auto* embedded = data.data() + data.size() - 2048;
+      memcpy(embedded, "PK\x05\x06", 4);
+      memset(embedded + 4, 0, 16);
+      embedded[20] = 0xea;
+      embedded[21] = 0x07;
+    }
+    SdMan.setFileData("/comment.zip", data);
+    ZipFile zip("/comment.zip");
+    MockPrint output;
+    if (length == 65535) {
+      int checks = 0;
+      runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64, nullptr,
+                                                     [&] { return ++checks == 4; }) == StreamReadResult::Aborted,
+                        "Cancel a long comment scan before extraction");
+      SdMan.setFailBufferReadAfter(gMockBufferReadCalls + 1);
+      runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64) == StreamReadResult::ReadError,
+                        "Report a read failure in the next comment block");
+      SdMan.setFailBufferReadAfter(SIZE_MAX);
+    }
+    runner.expectTrue(zip.readFileToStreamDetailed("chapter.xhtml", output, 64) == StreamReadResult::Success &&
+                          std::string(output.data().begin(), output.data().end()) == "content",
+                      "Read the chapter across comment boundaries and ignore embedded signatures");
+  }
+
   // ========================================================================
   // Basic Open/Close Tests - Error Cases
   // ========================================================================
