@@ -1,7 +1,6 @@
 #include "ContentOpfParser.h"
 
 #include <ExpatEncodingHandler.h>
-#include <FsHelpers.h>
 #include <Logging.h>
 #include <Serialization.h>
 #include <Utf8.h>
@@ -9,6 +8,7 @@
 #include <string_view>
 
 #include "../BookMetadataCache.h"
+#include "ResourceHref.h"
 
 #define TAG "OPF"
 
@@ -222,7 +222,7 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
 
   if (self->state == IN_MANIFEST && (strcmp(name, "item") == 0 || strcmp(name, "opf:item") == 0)) {
     std::string itemId;
-    std::string href;
+    const char* reference = "";
     std::string mediaType;
     std::string properties;
 
@@ -230,15 +230,20 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
       if (strcmp(atts[i], "id") == 0) {
         itemId = atts[i + 1];
       } else if (strcmp(atts[i], "href") == 0) {
-        href = FsHelpers::normalisePath(self->baseContentPath + atts[i + 1]);
+        reference = atts[i + 1];
       } else if (strcmp(atts[i], "media-type") == 0) {
         mediaType = atts[i + 1];
       } else if (strcmp(atts[i], "properties") == 0) {
         properties = atts[i + 1];
       }
     }
+    if (!*reference) return;
+    auto href = epub::resolveHref(self->baseContentPath, reference);
+    const bool local = !href.empty();
 
     if (self->cache) {
+      // Keep external items in the spine because saved positions use its indices.
+      if (!local) href = reference;
       const uint32_t offset = static_cast<uint32_t>(self->tempItemStore.position());
       if (!serialization::writeStringChecked(self->tempItemStore, itemId) ||
           !serialization::writeStringChecked(self->tempItemStore, href)) {
@@ -247,6 +252,7 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
       }
       self->manifestCompact_.push_back({fnvHash32(itemId.c_str()), offset});
     }
+    if (!local) return;
 
     if (itemId == self->coverItemId) {
       self->coverItemHref = href;
@@ -320,7 +326,7 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
       if (strcmp(atts[i], "type") == 0) {
         type = atts[i + 1];
       } else if (strcmp(atts[i], "href") == 0) {
-        guideHref = FsHelpers::normalisePath(self->baseContentPath + atts[i + 1]);
+        guideHref = epub::resolveHref(self->baseContentPath, atts[i + 1]);
       }
     }
     if (!guideHref.empty()) {

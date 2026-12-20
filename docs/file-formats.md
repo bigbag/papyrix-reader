@@ -263,9 +263,9 @@ A CSS preparation failure does not publish new pages with incomplete styles. Fai
 
 ## `book.bin`
 
-### Version 8
+### Version 9
 
-This version stores the original EPUB spine order. PapyriX rebuilds older metadata without a migration step. It keeps the source book, settings, progress, and bookmarks. Page numbers can change after the layout rebuild.
+This version stores resolved ZIP names and separate navigation anchors. PapyriX rebuilds older metadata. It keeps the source book, settings, progress, and bookmarks.
 
 ImHex Pattern:
 
@@ -275,7 +275,7 @@ import std.string;
 import std.core;
 
 // === Configuration ===
-#define EXPECTED_VERSION 8
+#define EXPECTED_VERSION 9
 #define MAX_STRING_LENGTH 65535
 
 // === String Structure ===

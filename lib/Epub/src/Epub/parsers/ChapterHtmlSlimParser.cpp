@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include "LayoutCancellation.h"
+#include "ResourceHref.h"
 
 #define TAG "HTML_PARSER"
 
@@ -307,7 +308,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   }
 
   if (image) {
-    std::string srcAttr;
+    const char* srcAttr = "";
     std::string altText;
     if (atts != nullptr) {
       for (int i = 0; atts[i]; i += 2) {
@@ -323,25 +324,25 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     // any buffered text — adopts it. Visible placement paths defer after
     // draining prior text, so the id names the image or placeholder itself.
 
-    LOG_DBG(TAG, "Found image: src=%s", srcAttr.empty() ? "(empty)" : srcAttr.c_str());
+    const auto path = epub::resolveHref(self->chapterBasePath, srcAttr);
 
     // Silently skip unsupported image formats (GIF, SVG, WebP, etc.)
-    if (!srcAttr.empty() && !ImageConverterFactory::isSupported(srcAttr)) {
-      LOG_DBG(TAG, "Skipping unsupported format: %s", srcAttr.c_str());
+    if (*srcAttr && !ImageConverterFactory::isSupported(path)) {
+      LOG_DBG(TAG, "Skipping unsupported format: %s", path.c_str());
       self->deferAnchor(idAttr);
       self->depth += 1;
       return;
     }
 
     // Try to cache and display the image if we have image support configured
-    if (!srcAttr.empty() && self->readItemFn && !self->imageCachePath.empty()) {
+    if (!path.empty() && self->readItemFn && !self->imageCachePath.empty()) {
       // Check abort before and after image caching (conversion can take 10+ seconds for large JPEGs)
       if (self->checkExternalAbort()) {
         self->deferAnchor(idAttr);
         self->depth += 1;
         return;
       }
-      std::string cachedPath = self->cacheImage(srcAttr);
+      std::string cachedPath = self->cacheImage(path);
       if (self->checkExternalAbort()) {
         self->deferAnchor(idAttr);
         self->depth += 1;
@@ -393,7 +394,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
         }
       }
     } else {
-      LOG_DBG(TAG, "Image skipped: src=%d, readItemFn=%d, imageCachePath=%d", !srcAttr.empty(),
+      LOG_DBG(TAG, "Image skipped: src=%d, readItemFn=%d, imageCachePath=%d", !path.empty(),
               self->readItemFn != nullptr, !self->imageCachePath.empty());
     }
 
@@ -1402,22 +1403,7 @@ bool writePermanentImageMarker(const std::string& path) {
 }
 }  // namespace
 
-std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
-  // Check abort before starting image processing
-  if (checkExternalAbort()) {
-    LOG_DBG(TAG, "Abort requested, skipping image");
-    return "";
-  }
-
-  // Skip data URIs - embedded base64 images can't be extracted and waste memory
-  if (src.length() >= 5 && strncasecmp(src.c_str(), "data:", 5) == 0) {
-    LOG_DBG(TAG, "Skipping embedded data URI image");
-    return "";
-  }
-
-  // Resolve relative path from chapter base
-  std::string resolvedPath = FsHelpers::normalisePath(chapterBasePath + src);
-
+std::string ChapterHtmlSlimParser::cacheImage(const std::string& resolvedPath) {
   const size_t srcHash = std::hash<std::string>{}(resolvedPath);
   char filename[40];
   snprintf(filename, sizeof(filename), "/%zu_%ux%u.bmp", srcHash, static_cast<unsigned>(config.viewportWidth),
@@ -1450,16 +1436,8 @@ std::string ChapterHtmlSlimParser::cacheImage(const std::string& src) {
     return "";
   }
 
-  // Check if format is supported
-  if (!ImageConverterFactory::isSupported(src)) {
-    LOG_DBG(TAG, "Unsupported image format: %s", src.c_str());
-    if (!writePermanentImageMarker(failedMarker)) imageRetryRequired_ = true;
-    consecutiveImageFailures_++;
-    return "";
-  }
-
   // Extract image to temp file (include hash in name for uniqueness)
-  const std::string tempExt = FsHelpers::isPngFile(src) ? ".png" : ".jpg";
+  const std::string tempExt = FsHelpers::isPngFile(resolvedPath) ? ".png" : ".jpg";
   std::string tempPath = imageCachePath + "/.tmp_" + std::to_string(srcHash) + tempExt;
   FsFile tempFile;
   if (!SdMan.openFileForWrite("EHP", tempPath, tempFile)) {

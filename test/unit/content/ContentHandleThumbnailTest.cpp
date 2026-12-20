@@ -331,6 +331,24 @@ int main() {
 
   {
     SdMan.reset();
+    SdMan.registerFile("/upgrade.epub", buildEpub());
+    Epub book("/upgrade.epub", "/cache");
+    runner.expectTrue(book.load() && book.generateCoverBmp(true), "Seed the EPUB before the path upgrade");
+    const auto dir = book.getCachePath();
+    const auto fingerprint = book.sourceFingerprint();
+    SdMan.registerFile(dir + "/.source", std::string(reinterpret_cast<const char*>(&fingerprint), sizeof(fingerprint)));
+    SdMan.registerFile(dir + "/styles.bin", "old rules");
+    SdMan.mkdir((dir + "/chapters").c_str());
+    SdMan.registerFile(dir + "/chapters/old.xhtml", "wrong chapter");
+    SdMan.registerFile(dir + "/progress.bin", "saved");
+    runner.expectTrue(!book.load(false) && book.load() && book.load(false), "Upgrade the same source only once");
+    runner.expectTrue(!SdMan.exists(dir + "/styles.bin") && !SdMan.exists(dir + "/chapters/old.xhtml") &&
+                          !SdMan.exists(book.getCoverBmpPath()) && SdMan.exists(dir + "/progress.bin"),
+                      "Expire resources that used old ZIP names without losing progress");
+  }
+
+  {
+    SdMan.reset();
     constexpr auto path = "/books/changed.epub";
     SdMan.registerFile(path, buildEpub());
     Epub book(path, "/cache");

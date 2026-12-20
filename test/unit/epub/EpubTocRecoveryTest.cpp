@@ -277,6 +277,40 @@ void expectCssStyles(TestUtils::TestRunner& runner, const Epub& epub, const std:
 
 int main() {
   TestUtils::TestRunner runner("EpubTocRecovery");
+  for (bool nav : {false, true}) {
+    SdMan.reset();
+    testResetLargestFreeBlock();
+    EpubSpec spec;
+    spec.ncxSrcs = spec.navTocHrefs = {"../first.xhtml", ".././part%20%23%2520.xhtml#s%C3%A9c"};
+    const std::string opf =
+        "<package><metadata/><manifest>"
+        "<item id='first' href='first.xhtml' media-type='application/xhtml+xml'/>"
+        "<item id='part' href='./part%20%23%2520.xhtml' media-type='application/xhtml+xml'/>"
+        "<item id='external' href='https://example.org/extra' media-type='application/xhtml+xml'/>"
+        "<item id='css' href='./style%201.css' media-type='text/css'/>" +
+        std::string(nav ? "<item id='toc' href='nav/nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>"
+                        : "<item id='toc' href='nav/toc.ncx' media-type='application/x-dtbncx+xml'/>") +
+        "</manifest><spine toc='toc'><itemref idref='first'/><itemref idref='external' linear='no'/>"
+        "<itemref idref='part'/></spine>"
+        "<guide><reference type='text' href='part%20%23%2520.xhtml#start'/></guide></package>";
+    SdMan.setFileData("/refs.epub", buildStoredZip({{"META-INF/container.xml", containerXml()},
+                                                  {"OEBPS/content.opf", opf},
+                                                  {"OEBPS/first.xhtml", chapterHtml(1)},
+                                                  {"OEBPS/part #%20.xhtml", chapterHtml(2)},
+                                                  {"OEBPS/style 1.css", "p { text-align: center; }"},
+                                                  {nav ? "OEBPS/nav/nav.xhtml" : "OEBPS/nav/toc.ncx",
+                                                   nav ? navDocument(spec) : ncxDocument(spec)}}));
+    for (bool build : {true, false}) {
+      Epub epub("/refs.epub", "/refs");
+      runner.expectTrue(epub.load(build) && epub.getSpineItemsCount() == 3, "Preserve positions across external items");
+      runner.expectTrue(epub.getSpineItem(2).href == "OEBPS/part #%20.xhtml" && epub.prepareCssStyles(123),
+                        "Decode the chapter and stylesheet once");
+      runner.expectTrue(epub.getTocItemsCount() == 2 && epub.getTocItem(0).spineIndex == 0 &&
+                            epub.getTocItem(1).spineIndex == 2 && epub.getTocItem(1).anchor == "séc",
+                        "Resolve TOC paths from their own directory and decode the fragment separately");
+      runner.expectEq(2, epub.getSpineIndexForTextReference(), "Match guide targets without their fragment");
+    }
+  }
 
   // ======================== A. Low-heap first open, healthy recovery ========================
   {

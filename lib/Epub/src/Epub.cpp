@@ -22,6 +22,7 @@
 #include "Epub/parsers/ContainerParser.h"
 #include "Epub/parsers/ContentOpfParser.h"
 #include "Epub/parsers/CoverLinkParser.h"
+#include "Epub/parsers/ResourceHref.h"
 #include "Epub/parsers/TocNavParser.h"
 #include "Epub/parsers/TocNcxParser.h"
 
@@ -58,20 +59,13 @@ bool writeTocRetryState(const std::string& dir, const uint8_t state) {
 constexpr size_t MAX_COVER_IMAGE_SIZE = 512 * 1024;
 constexpr size_t MAX_COVER_WRAPPER_SIZE = 64 * 1024;
 
+constexpr uint32_t kResourceRevision = 1;
+
 std::string coverHref(const std::string& document, const std::string& reference) {
   if (reference.size() > 512 || reference.find(':') != std::string::npos || reference.compare(0, 2, "//") == 0) {
     return {};
   }
-  std::string path = reference.substr(0, reference.find_first_of("?#"));
-  if (path.empty()) return reference.empty() ? path : document;
-  if (path.front() == '/') {
-    path.erase(0, 1);
-  } else {
-    path.insert(0, document.substr(0, document.find_last_of('/') + 1));
-  }
-  for (size_t pos = path.find("/./"); pos != std::string::npos; pos = path.find("/./")) path.erase(pos, 2);
-  while (path.compare(0, 2, "./") == 0) path.erase(0, 2);
-  return FsHelpers::normalisePath(path);
+  return epub::resolveHref(document, reference);
 }
 
 uint32_t coverImageArea(const std::string& path, const std::function<bool()>& shouldAbort) {
@@ -226,7 +220,7 @@ bool Epub::parseTocNcxFile() const {
   }
   const auto ncxSize = tempNcxFile.size();
 
-  TocNcxParser ncxParser(contentBasePath, ncxSize, bookMetadataCache.get());
+  TocNcxParser ncxParser(tocNcxItem, ncxSize, bookMetadataCache.get());
 
   if (!ncxParser.setup()) {
     LOG_ERR(TAG, "Could not setup toc ncx parser");
@@ -285,10 +279,7 @@ bool Epub::parseTocNavFile() const {
   }
   const auto navSize = tempNavFile.size();
 
-  // Note: We can't use `contentBasePath` here as the nav file may be in a different folder to the content.opf
-  // and the HTMLX nav file will have hrefs relative to itself
-  const std::string navContentBasePath = tocNavItem.substr(0, tocNavItem.find_last_of('/') + 1);
-  TocNavParser navParser(navContentBasePath, navSize, bookMetadataCache.get());
+  TocNavParser navParser(tocNavItem, navSize, bookMetadataCache.get());
 
   if (!navParser.setup()) {
     LOG_ERR(TAG, "Could not setup toc nav parser");
@@ -500,10 +491,11 @@ bool Epub::resetAndCheckSourceCache() {
   cssFilesKnown_ = false;
   sourceFingerprint_ = papyrix::fileFingerprint(filepath.c_str());
   FsFile stamp = SdMan.open((cachePath + "/.source").c_str());
-  uint32_t saved = 0;
-  if (!stamp || stamp.size() != sizeof(saved) || stamp.read(&saved, sizeof(saved)) != sizeof(saved) || !saved)
+  uint32_t saved[2] = {};
+  if (!stamp || stamp.size() != sizeof(saved) || stamp.read(saved, sizeof(saved)) != sizeof(saved) || !saved[0] ||
+      saved[1] != kResourceRevision)
     return false;
-  if (sourceFingerprint_) return saved == sourceFingerprint_;
+  if (sourceFingerprint_) return saved[0] == sourceFingerprint_;
   return SdMan.isMissing(filepath.c_str());
 }
 
@@ -538,9 +530,9 @@ bool Epub::load(const bool buildIfMissing) {
     FsFile stamp;
     const std::string path = cachePath + "/.source";
     if (!SdMan.openFileForWrite(TAG, path, stamp)) return false;
-    const bool written = stamp.write(reinterpret_cast<const uint8_t*>(&sourceFingerprint_),
-                                     sizeof(sourceFingerprint_)) == sizeof(sourceFingerprint_) &&
-                         stamp.sync();
+    const uint32_t identity[] = {sourceFingerprint_, kResourceRevision};
+    const bool written =
+        stamp.write(reinterpret_cast<const uint8_t*>(identity), sizeof(identity)) == sizeof(identity) && stamp.sync();
     if (!stamp.close() || !written) {
       SdMan.remove(path.c_str());
       return false;
@@ -814,8 +806,8 @@ home_thumbnail::Result Epub::extractCoverSource(const std::string& itemHref,
 
 bool Epub::generateCoverFromItem(const std::string& itemHref, const bool use1BitDithering,
                                  const std::function<bool()>& shouldAbort) const {
-  const std::string href = coverHref("", itemHref);
-  if (href.empty() || CoverHelpers::isAbortRequested(shouldAbort)) return false;
+  const auto& href = itemHref;
+  if (href.empty() || href.size() > 512 || CoverHelpers::isAbortRequested(shouldAbort)) return false;
   const std::string sourcePath = cachePath + "/.cover-source.tmp";
   const auto convert = [&](const std::string& candidate) {
     if (extractCoverSource(candidate, shouldAbort) != home_thumbnail::Result::Ready) return false;
@@ -898,7 +890,7 @@ bool Epub::generateCoverBmp(const bool use1BitDithering, const std::function<boo
         if (!duplicate && generateCoverFromItem(*explicitTargets[i], use1BitDithering, shouldAbort)) return finish();
         if (CoverHelpers::isAbortRequested(shouldAbort)) return false;
       }
-      const std::string navPath = coverHref("", opf.tocNavPath);
+      const auto& navPath = opf.tocNavPath;
       size_t navSize = 0;
       ZipFile::Entry nav(filepath);
       if (!navPath.empty() && nav.open(navPath, navSize, shouldAbort) && navSize <= MAX_COVER_WRAPPER_SIZE) {

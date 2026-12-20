@@ -412,6 +412,11 @@ int main() {
     std::ifstream fixture(TEST_JPEG_FIXTURE, std::ios::binary);
     const std::string jpeg((std::istreambuf_iterator<char>(fixture)), std::istreambuf_iterator<char>());
     runner.expectTrue(!jpeg.empty(), "real JPEG fixture is available");
+    SdMan.registerFile("book/art +#1.jpg", jpeg);
+    Pages linked;
+    runner.expectTrue(parse(renderer, config, "<img src='./art%20+%231.jpg?size=1#pic'/>", 0, linked, readStoredFile) &&
+                          markers(linked, {"IMAGE"}) == std::vector<std::string>{"IMAGE"},
+                      "Decode image references without treating plus as a space");
     SdMan.registerFile("book/rotate.jpg", jpeg);
     unsigned rotationExtractions = 0;
     for (bool portrait : {true, false, true}) {
