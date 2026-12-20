@@ -599,6 +599,187 @@ int main() {
     SdMan.clearPathWriteLimit("/short.bin");
   }
   {
+    std::string body = "<p>";
+    std::string expected;
+    for (int i = 0; i < 20000; ++i) {
+      const auto word = std::to_string(i % 101);
+      body += word + " ";
+      expected += word;
+    }
+    SdMan.registerFile(path, bookXml(body + "end</p><p>after</p>"));
+    Fb2 longBook(path, "/cache");
+    runner.expectTrue(longBook.load(), "Index a long paragraph");
+    auto large = config;
+    large.viewportWidth = 320;
+    large.viewportHeight = 160;
+    large.spacingLevel = 3;
+    std::vector<std::string> reference;
+    for (unsigned batch : {0u, 1u, 5u}) {
+      Fb2Parser parser(longBook, 0, renderer, large);
+      const auto before = gMockBufferReadCalls;
+      std::vector<std::string> pages;
+      const auto emit = [&](auto page) { pages.push_back(contents(*page)); };
+      bool ok = parser.parsePages(emit, batch);
+      if (batch == 1)
+        runner.expectTrue(ok && pages.size() == 1 && gMockBufferReadCalls - before < 5,
+                          "Return the first page before reading the rest of the paragraph");
+      while (ok && parser.hasMoreContent() && pages.size() < 20000) {
+        const auto count = pages.size();
+        ok = parser.parsePages(emit, batch) && (pages.size() > count || !parser.hasMoreContent());
+      }
+      std::string text;
+      for (const auto& page : pages) text += page;
+      runner.expectTrue(ok && text == expected + "endafter", "Keep all words across long paragraph windows");
+      if (!batch) reference = std::move(pages);
+      else runner.expectTrue(pages == reference, "Keep page breaks when resuming a long paragraph");
+    }
+  }
+  {
+    std::string legacy = "<?xml version='1.0' encoding='windows-1251'?><FictionBook><body><section><p>";
+    std::string expected;
+    for (int i = 0; i < 3000; ++i) {
+      legacy += i % 2 ? "\xDF " : "\xFE ";
+      expected += i % 2 ? "Я" : "ю";
+    }
+    SdMan.registerFile(path, legacy + "</p></section></body></FictionBook>");
+    Fb2 converted(path, "/cache");
+    runner.expectTrue(converted.load(), "Index a long Windows-1251 paragraph");
+    Fb2Parser parser(converted, 0, renderer, config);
+    std::string text;
+    for (int i = 0; parser.hasMoreContent() && i < 3000; ++i) {
+      if (!parser.parsePages([&](auto page) { text += contents(*page); }, 1)) break;
+    }
+    runner.expectTrue(!parser.hasMoreContent() && text == expected, "Resume each converted text callback in order");
+  }
+  for (bool byteLimit : {false, true}) {
+    std::string words;
+    if (byteLimit) {
+      for (int i = 0; i < 204; ++i) words += "abcdefghijklmnopqrstabcdefghijklmnopqrst ";
+      words += "abcdefghijklmnopqrstuvwxyzab ";
+    } else {
+      for (int i = 0; i < 255; ++i) words += "a ";
+    }
+    SdMan.registerFile(path, bookXml("<p>" + words + "co&#173;<strong>operate</strong></p>"));
+    Fb2 joined(path, "/cache");
+    runner.expectTrue(joined.load(), "Index a split word at the window boundary");
+    Fb2Parser parser(joined, 0, renderer, config);
+    bool found = false;
+    runner.expectTrue(parser.parsePages([&](auto page) {
+      for (const auto& line : page->elements)
+        for (const auto& word : static_cast<const PageLine&>(*line).getTextBlock().getWords())
+          if (word.word == "cooperate") found = true;
+    }) && found, "Keep a soft hyphen join at a window boundary");
+  }
+  for (bool separate : {false, true}) {
+    std::string body, expected;
+    for (int i = 0; i < 10000; ++i) {
+      body += separate ? "中a&#173; " : "中&#173;";
+      expected += separate ? "中a" : "中";
+    }
+    SdMan.registerFile(path, bookXml("<p>" + body + "end</p>"));
+    Fb2 joined(path, "/cache");
+    runner.expectTrue(joined.load(), "Index repeated CJK joins");
+    Fb2Parser parser(joined, 0, renderer, config);
+    const auto before = gMockBufferReadCalls;
+    std::string text;
+    const auto append = [&](auto page) { text += contents(*page); };
+    bool ok = parser.parsePages(append, 1);
+    runner.expectTrue(ok && !text.empty() && gMockBufferReadCalls - before < 5,
+                      "Repeated soft hyphens do not postpone the first page");
+    while (ok && parser.hasMoreContent()) ok = parser.parsePages(append, 5);
+    runner.expectTrue(ok && text == expected + "end", "Resume every CJK fragment in order");
+  }
+  for (bool cjk : {false, true}) {
+    std::string words;
+    for (int i = 0; i < (cjk ? 190 : 255); ++i) words += "a ";
+    if (cjk) {
+      for (int i = 0; i < 65; ++i) words += "中";
+    }
+    const auto prefix = cjk ? std::string("abc") : std::string(198, 'x');
+    const auto suffix = cjk ? "<strong>de&#173;</strong>f" : "<strong>b</strong>";
+    const auto expected = prefix + (cjk ? "def" : "b");
+    SdMan.registerFile(path, bookXml("<p>" + words + prefix + "&#173;" + suffix + "</p>"));
+    Fb2 joined(path, "/cache");
+    runner.expectTrue(joined.load(), "Index a full word buffer with a trailing soft hyphen");
+    auto wide = config;
+    wide.viewportWidth = 3000;
+    for (unsigned batch : {0u, 1u}) {
+      Fb2Parser parser(joined, 0, renderer, wide);
+      bool found = false;
+      do {
+        if (!parser.parsePages([&](auto page) {
+          for (const auto& line : page->elements)
+            for (const auto& word : static_cast<const PageLine&>(*line).getTextBlock().getWords())
+              if (word.word == expected) found = true;
+        }, batch)) break;
+      } while (parser.hasMoreContent());
+      runner.expectTrue(found, "Join a word after a full UTF-8 buffer");
+    }
+  }
+  {
+    std::string words;
+    for (int i = 0; i < 512; ++i) words += "a ";
+    SdMan.registerFile(path, bookXml("<p>" + words + "كتاب end word</p>"));
+    Fb2 mixed(path, "/cache");
+    runner.expectTrue(mixed.load(), "Index a paragraph with mixed scripts");
+    Fb2Parser parser(mixed, 0, renderer, config);
+    bool consistent = true;
+    runner.expectTrue(parser.parsePages([&](auto page) {
+      for (const auto& line : page->elements) {
+        const auto& run = static_cast<const PageLine&>(*line).getTextBlock().getWords();
+        if (run.size() > 1 && run.front().xPos > run.back().xPos) consistent = false;
+      }
+    }) && consistent, "Do not reverse a paragraph after its first lines are visible");
+  }
+  for (bool cdata : {false, true}) {
+    SdMan.reset();
+    std::string words;
+    for (int i = 0; i < (cdata ? 600 : 9000); ++i) words += "a ";
+    auto xml = bookXml("<image href='#art'/><p>&text;</p>");
+    xml.insert(xml.find("<FictionBook"), "<!DOCTYPE FictionBook [<!ENTITY text '" +
+                   (cdata ? "<![CDATA[" + words + "]]>" : words) + "'>]>");
+    SdMan.registerFile(path, xml);
+    Fb2 illustrated(path, "/cache");
+    runner.expectTrue(illustrated.load(), "Index an illustrated paragraph in an entity");
+    runner.expectTrue(illustrated.extractEmbeddedCover("/entity.png") && SdMan.getWrittenData("/entity.png").size() == 79,
+                      "Finish the deferred binary after a long XML declaration");
+    auto layout = config;
+    layout.viewportHeight = 60;
+    Fb2Parser parser(illustrated, 0, renderer, layout);
+    PageCache cache(dir + "/entity-turn.bin");
+    testSetLargestFreeBlock(32 * 1024);
+    const bool created = cache.create(parser, layout, 5);
+    testResetLargestFreeBlock();
+    runner.expectTrue(created && cache.requiresImageRebuild(), "Cache the image placeholder");
+    parser.reset();
+    PageCache::PageTurn turn;
+    runner.expectTrue(cache.create(parser, layout, 1, 0, nullptr, true, &turn) && turn.resolve(cache, -1) >= 5,
+                      "Recover the reading boundary after a cold entity restart");
+    if (cdata) {
+      bool ok = true;
+      while (ok && cache.isPartial()) ok = cache.extend(parser, 5);
+      std::string text;
+      for (unsigned i = 0; i < cache.pageCount(); ++i)
+        if (auto page = cache.loadPage(i)) text += contents(*page);
+      runner.expectTrue(ok && text == "#" + std::string(600, 'a'), "Finish an entity that contains CDATA");
+    }
+  }
+  {
+    std::string words;
+    for (int i = 0; i < 9000; ++i) words += "a ";
+    SdMan.registerFile(path, "<!DOCTYPE FictionBook [<!ENTITY text '" + words + "'>]>"
+                             "<FictionBook><body><section><p>&text;</p></section></body></FictionBook>");
+    Fb2 expanded(path, "/cache");
+    runner.expectTrue(expanded.load(), "Index a paragraph from a large entity");
+    Fb2Parser parser(expanded, 0, renderer, config);
+    PageCache cache(dir + "/large-entity.bin");
+    testSetLargestFreeBlock(8192);
+    const bool first = cache.create(parser, config, 1);
+    testResetLargestFreeBlock();
+    runner.expectTrue(first && cache.isPartial() && cache.pageCount() == 1 && cache.extend(parser, 1) &&
+                          cache.pageCount() == 2, "Keep the first page and extend after a large entity");
+  }
+  {
     SdMan.registerFile(path, "<FictionBook><body><section><p>first</p><p>second</p></section></body></FictionBook>");
     Fb2 textBook(path, "/cache");
     runner.expectTrue(textBook.load(), "Index text for a layout cancellation");

@@ -744,7 +744,7 @@ bool decodeBinary(FsFile& fb2File, uint32_t offset, const std::string& outputPat
       if (n < 0 || fb2File.available()) retry = true;
       break;
     }
-    const auto status = XML_ParseBuffer(parser, n, XML_FALSE);
+    const auto status = XML_ParseBuffer(parser, n, !prologBytes && !fb2File.available());
     if (status == XML_STATUS_ERROR) {
       if (XML_GetErrorCode(parser) == XML_ERROR_NO_MEMORY) retry = true;
       break;

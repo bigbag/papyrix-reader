@@ -66,6 +66,13 @@ class Fb2Parser : public ContentParser {
   static constexpr int MAX_WORD_SIZE = 200;
   char partWordBuffer_[MAX_WORD_SIZE + 1] = {};
   int partWordBufferIndex_ = 0;
+  std::unique_ptr<char[]> pendingText_;
+  int pendingOffset_ = 0;
+  int pendingLength_ = 0;
+  bool replayRequired_ = false;
+  bool inCdata_ = false;
+  bool directionLocked_ = false;
+  uint32_t windowStart_ = 0;
 
   // Page building
   std::unique_ptr<ParsedText> currentTextBlock_;
@@ -103,10 +110,11 @@ class Fb2Parser : public ContentParser {
   static void XMLCALL startElement(void* userData, const XML_Char* name, const XML_Char** atts);
   static void XMLCALL endElement(void* userData, const XML_Char* name);
   static void XMLCALL characterData(void* userData, const XML_Char* s, int len);
+  int consumeText(const char* s, int len);
 
   void flushPartWordBuffer();
   void startNewTextBlock(TextBlock::BLOCK_STYLE style);
-  void makePages();
+  void makePages(bool paragraphEnd = true);
   XML_Status processImages(XML_Status status);
   void addPendingImage();
   void emitPage();

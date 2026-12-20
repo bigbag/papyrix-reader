@@ -320,6 +320,18 @@ bool ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
   // Split prefixes are marked with trailing U+00AD; rejoin with the following suffix word.
   rejoinInterruptedWords();
 
+  // Keep the unfinished word out of width measurement. It removes soft hyphens.
+  if (!includeLastLine && !pendingWindowWords_ && hasTrailingSoftHyphen(words.back()) && words.back().size() < 8192) {
+    std::list<std::string> tail;
+    std::list<WordInfo> info;
+    tail.splice(tail.end(), words, std::prev(words.end()));
+    info.splice(info.end(), wordInfos, std::prev(wordInfos.end()));
+    const bool ok = layoutAndExtractLines(renderer, fontId, viewportWidth, processLine, false, shouldAbort, scratch);
+    words.splice(words.end(), tail);
+    wordInfos.splice(wordInfos.end(), info);
+    return ok;
+  }
+
   // Bound the working set: lay out an over-long block in cap-sized windows so the
   // transient heap used by preprocessing and width/break workspaces stays O(cap), not
   // O(block). Done after the rejoin pass so no soft-hyphen split straddles a

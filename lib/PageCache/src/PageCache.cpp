@@ -614,13 +614,26 @@ bool PageCache::createInternal(ContentParser& parser, const RenderConfig& config
     }
   };
   bool success = parser.parsePages(emit, maxPages, shouldAbort);
-  while (success && reflow && reflow->boundary && hitMaxPages && !serializeFailed && parser.hasMoreContent() &&
-         parser.canResume()) {
+  while (success && reflow && reflow->boundary && hitMaxPages && !serializeFailed && parser.hasMoreContent()) {
     const uint16_t chunk = page_cache::extensionChunk(pageCount_, DEFAULT_CACHE_CHUNK);
     if (!chunk) break;
     maxPages = pageCount_ + chunk;
     hitMaxPages = false;
-    success = parser.parsePages(emit, chunk, shouldAbort);
+    if (parser.canResume()) {
+      success = parser.parsePages(emit, chunk, shouldAbort);
+    } else {
+      // Rebuild the unpublished generation when the parser cannot retain the next window.
+      parser.reset();
+      if (!file_.seek(lut[0]) || !file_.truncate(lut[0])) {
+        success = false;
+        break;
+      }
+      lutSize = 0;
+      parsedPages = 0;
+      pageCount_ = 0;
+      reflow->nextPage = 0;
+      success = parser.parsePages(emit, maxPages, shouldAbort);
+    }
   }
 
   // Check if we were aborted
