@@ -254,7 +254,10 @@ inline int analogRead(int pin) {
 }
 inline constexpr int ADC_11db = 3;
 inline void analogSetAttenuation(int) {}
-inline void analogSetPinAttenuation(uint8_t, int) {}
+inline void (*testAnalogPinAttenuationHook)(uint8_t, int) = nullptr;
+inline void analogSetPinAttenuation(uint8_t pin, int attenuation) {
+  if (testAnalogPinAttenuationHook) testAnalogPinAttenuationHook(pin, attenuation);
+}
 #ifndef F_CPU
 #define F_CPU 160000000L
 #endif

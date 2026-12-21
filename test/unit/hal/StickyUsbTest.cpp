@@ -7,6 +7,8 @@
 
 namespace {
 uint32_t adcMv = 0;
+bool adcAttached = false;
+bool adcConfigError = false;
 }
 
 int main() {
@@ -21,9 +23,19 @@ int main() {
   const auto full = battery.readStatus();
   runner.expectTrue(full.percentageKnown && full.percentage == 100 && full.chargingKnown && !full.charging,
                     "full gauge has no charge current");
+  testSetAnalogReadHook([](int pin) {
+    if (pin == 9) adcAttached = true;
+    return 0;
+  });
+  testAnalogPinAttenuationHook = [](uint8_t pin, int) {
+    if (pin == 9 && !adcAttached) adcConfigError = true;
+  };
   testAnalogMillivoltsHook() = [](uint8_t pin) -> uint32_t { return pin == 9 ? adcMv : 0; };
   papyrix::hal::Usb usb;
   usb.init(battery);
+  runner.expectFalse(adcConfigError, "USB setup does not set attenuation on an unattached ADC pin");
+  testAnalogPinAttenuationHook = nullptr;
+  testSetAnalogReadHook(nullptr);
   adcMv = 2500;
   runner.expectTrue(usb.readStatus().available && usb.readStatus().connected,
                     "full battery on USB remains connected");

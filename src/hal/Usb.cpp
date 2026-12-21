@@ -17,6 +17,8 @@ void Usb::init(const Battery& battery) {
     pinMode(config.detectPin, INPUT);
     if (config.detectThresholdMv != 0) {
       std::lock_guard<std::mutex> lock(board::adcMutex);
+      // Arduino attaches the ADC channel on the first read.
+      (void)analogRead(config.detectPin);
       analogSetPinAttenuation(config.detectPin, ADC_11db);
     }
   }
