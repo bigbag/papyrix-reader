@@ -15,6 +15,7 @@ from pathlib import Path
 READER = Path(__file__).resolve().parent / "build/reader-test"
 
 FILLER = "Filler text so the chapter spans several pages and batch suspend and resume run. " * 8
+LONG_ROW = " ".join(str(i % 13) for i in range(1700))
 
 # Every case opens a new block or inline scope while the first word is still
 # wholly buffered (no whitespace before the opening tag).
@@ -25,7 +26,9 @@ BODY = (
     "<div>committed <h3>HEADER2</h3></div>"
     '<div>some<b hidden="">HIDDEN</b>thing</div>'
     '<div dir="rtl" style="text-align:left">tailrtl<h3 dir="ltr">LTRHEAD</h3></div>'
-    "<div>tailtable<table><tr><td>CELL</td></tr></table></div>"
+    "<div>tailtable<table><caption><i>CAPTION</i></caption><thead><tr><th>ITEM</th><th>COUNT</th></tr></thead>"
+    "<tbody><tr><td>ORANGE</td><td hidden=\"\">TABLEHIDDEN</td><td>ONE</td></tr>"
+    "<tr><td><b>APPLE</b></td><td>TWO</td></tr></tbody></table>aftertable</div>"
     "<p>" + FILLER + "</p>"
     "<div>tailbatch<h3>BATCHHEAD</h3></div>"
     "<p>" + FILLER + "</p>"
@@ -43,12 +46,16 @@ EXPECTED_LINES = [
     r"^\[r\] tailrtl $",
     r"^\[c\] LTRHEAD\[b\] $",
     r"^\[j\] tailtable $",
-    r"^\[c\] \[Table omitted\]\[i\] $",
+    r"^\[j\] CAPTION\[i\] $",
+    r"^\[j\] ITEM\[b\] COUNT\[b\] $",
+    r"^\[j\] ORANGE ONE $",
+    r"^\[j\] APPLE\[b\] TWO $",
+    r"^\[j\] aftertable $",
     r"^\[j\] tailbatch $",
     r"^\[c\] BATCHHEAD\[b\] $",
 ]
 
-FORBIDDEN_WORDS = ["tailHEADER", "tailpPARAGRAPH", "tailprePREFORMAT", "tailrtlLTRHEAD", "someHIDDEN"]
+FORBIDDEN_WORDS = ["tailHEADER", "tailpPARAGRAPH", "tailprePREFORMAT", "tailrtlLTRHEAD", "someHIDDEN", "TABLEHIDDEN"]
 
 
 def pages(cache_dir):
@@ -132,13 +139,25 @@ def write_epub(path, chapter):
         epub.writestr("OEBPS/ch1.xhtml", chapter_doc)
 
 
-def check_book(name, book, cache_root, batches, failures):
+def check_book(name, book, cache_root, batches, failures, check_long_row=False):
     outputs = {}
     for batch in batches:
         out = cache_root / f"{name}-{batch}"
-        subprocess.run([str(READER), "--batch", str(batch), str(book), str(out)], check=True, capture_output=True)
+        subprocess.run([str(READER), "--dump", "--batch", str(batch), str(book), str(out)],
+                       check=True, capture_output=True)
         outputs[batch] = pages(next(out.glob("epub_*")) if book.suffix == ".epub" else out)
     check_lines(f"{name} batch {batches[0]}", "".join(page[0] for page in outputs[batches[0]].values()), failures)
+    reference = outputs[batches[0]]
+    if check_long_row:
+        first = next((page for page, (text, _) in reference.items() if "ROWSTART" in text), -1)
+        last = next((page for page, (text, _) in reference.items() if "ROWEND" in text), -1)
+        if first < 0 or last - first < 5:
+            failures.append(f"{name}: the long row does not span six pages")
+        else:
+            text = "".join(reference[page][0] for page in range(first, last + 1))
+            words = re.sub(r"(?m)^\[[jlcr]\] ", "", text).split()
+            if words[words.index("ROWSTART") + 1:words.index("ROWEND")] != LONG_ROW.split():
+                failures.append(f"{name}: the long row has missing or reordered words")
     for batch in batches[1:]:
         if outputs[batch] != outputs[batches[0]]:
             failures.append(f"{name}: batch {batch} output differs from unbatched")
@@ -164,6 +183,12 @@ def main():
         committed_epub = check_book("epub-committed", epub_book, root / "committed-epub-out", (0,), failures)
         if html_pages != committed_html or epub_pages != committed_epub:
             failures.append("Pending and space-terminated words differ in style, position, or pagination")
+
+        long_body = BODY.replace("</tbody>", f"<tr><td>ROWSTART {LONG_ROW}</td><td>ROWEND</td></tr></tbody>")
+        html_book.write_text("<html><head><title>Boundary</title></head><body>" + long_body + "</body></html>")
+        write_epub(epub_book, long_body)
+        check_book("html-long-row", html_book, root / "html-long-out", (0, 1, 5), failures, check_long_row=True)
+        check_book("epub-long-row", epub_book, root / "epub-long-out", (0, 1, 5), failures, check_long_row=True)
 
     if failures:
         for failure in failures:

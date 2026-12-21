@@ -123,7 +123,7 @@ TestCssStyle parseTestInlineStyle(const char** atts) {
 class TestParser {
  public:
   struct ParsedElement {
-    enum Type { TEXT, IMAGE_PLACEHOLDER, TABLE_PLACEHOLDER, HEADER, BLOCK };
+    enum Type { TEXT, IMAGE_PLACEHOLDER, HEADER, BLOCK };
     Type type;
     std::string content;
     bool isBold = false;
@@ -185,8 +185,7 @@ class TestParser {
       return;
     }
 
-    // Skip elements with the HTML hidden attribute (name only: with or
-    // without a value); before image/table handlers so no placeholders emit
+    // Skip elements with the HTML hidden attribute.
     if (atts) {
       for (int i = 0; atts[i]; i += 2) {
         if (strcmp(atts[i], "hidden") == 0) {
@@ -233,18 +232,6 @@ class TestParser {
       elem.type = ParsedElement::IMAGE_PLACEHOLDER;
       elem.content = altText.empty() ? "[Image]" : "[Image: " + altText + "]";
       self->elements.push_back(elem);
-      self->depth++;
-      return;
-    }
-
-    // Table handling
-    if (strcmp(name, "table") == 0) {
-      self->flushText();
-      ParsedElement elem;
-      elem.type = ParsedElement::TABLE_PLACEHOLDER;
-      elem.content = "[Table omitted]";
-      self->elements.push_back(elem);
-      self->skipUntilDepth = self->depth;
       self->depth++;
       return;
     }
@@ -571,13 +558,6 @@ class TestParser {
     return false;
   }
 
-  bool hasTablePlaceholder() const {
-    for (const auto& elem : elements) {
-      if (elem.type == ParsedElement::TABLE_PLACEHOLDER) return true;
-    }
-    return false;
-  }
-
   bool hasRtlElement() const {
     for (const auto& elem : elements) {
       if (elem.isRtl) return true;
@@ -664,16 +644,6 @@ int main() {
                       "skip_pagebreak_epub: pagebreak content skipped");
   }
 
-  // Test 5: Table placeholder
-  {
-    TestParser parser;
-    bool ok = parser.parse("<html><body><table><tr><td>Cell1</td><td>Cell2</td></tr></table></body></html>");
-    runner.expectTrue(ok, "table_placeholder: parses successfully");
-    runner.expectTrue(parser.hasTablePlaceholder(), "table_placeholder: placeholder added");
-    runner.expectTrue(parser.getAllText().find("Cell1") == std::string::npos,
-                      "table_placeholder: table content skipped");
-  }
-
   // Test 5b: Skip elements carrying the HTML hidden attribute
   {
     TestParser parser;
@@ -697,7 +667,7 @@ int main() {
                       "skip_hidden_attr: visible text after kept");
   }
 
-  // Test 5c: Hidden images and tables emit no placeholders
+  // Test 5c: Hidden images and table contents do not appear
   {
     TestParser parser;
     bool ok = parser.parse(
@@ -711,8 +681,6 @@ int main() {
                       "skip_hidden_media: no placeholder for hidden image");
     runner.expectTrue(parser.hasImagePlaceholderContaining("visible art"),
                       "skip_hidden_media: visible image placeholder kept");
-    runner.expectTrue(!parser.hasTablePlaceholder(),
-                      "skip_hidden_media: no placeholder for hidden table");
     runner.expectTrue(parser.getAllText().find("HIDTBL") == std::string::npos,
                       "skip_hidden_media: hidden table content skipped");
   }
@@ -899,13 +867,11 @@ int main() {
         "<html>"
         "<head><title>Skip this</title></head>"
         "<body>"
-        "<table><tr><td>Skip table</td></tr></table>"
         "<p>Visible content</p>"
         "</body>"
         "</html>");
     runner.expectTrue(ok, "nested_skip: parses successfully");
     runner.expectTrue(parser.getAllText().find("Skip this") == std::string::npos, "nested_skip: head skipped");
-    runner.expectTrue(parser.getAllText().find("Skip table") == std::string::npos, "nested_skip: table skipped");
     runner.expectTrue(parser.getAllText().find("Visible content") != std::string::npos,
                       "nested_skip: body content visible");
   }
@@ -1190,19 +1156,6 @@ int main() {
     runner.expectTrue(ok, "anchor_skip_head: parses successfully");
     runner.expectEq(static_cast<size_t>(1), parser.anchorMap.size(), "anchor_skip_head: only body anchor collected");
     runner.expectEqual("body-anchor", parser.anchorMap[0].first, "anchor_skip_head: correct id");
-  }
-
-  // Test 44: id attributes inside <table> skip region are not tracked
-  {
-    TestParser parser;
-    bool ok = parser.parse(
-        "<html><body>"
-        "<table><tr><td id=\"cell1\">Data</td></tr></table>"
-        "<p id=\"after-table\">Text</p>"
-        "</body></html>");
-    runner.expectTrue(ok, "anchor_skip_table: parses successfully");
-    runner.expectEq(static_cast<size_t>(1), parser.anchorMap.size(), "anchor_skip_table: only post-table anchor");
-    runner.expectEqual("after-table", parser.anchorMap[0].first, "anchor_skip_table: correct id");
   }
 
   // Test 45: id attributes on aria-hidden anchors are not tracked

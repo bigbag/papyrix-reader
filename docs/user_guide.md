@@ -852,7 +852,7 @@ Available from the Reader Menu if you select **Chapters**. The screen header sho
 - CJK fonts support book text only, not the UI. See [CJK fonts](fonts.md#cjk-fonts-chinesejapanesekorean).
 - See [image formats and limits](images.md#supported-formats) for image restrictions.
 
-* **Tables:** The reader shows FB2 cells in reading order, without a grid. It shows `[Table omitted]` for HTML tables.
+* **Tables:** The reader shows EPUB, HTML and FB2 cell text in reading order without a grid.
 * **Image formats:** EPUB and FB2 support JPEG, PNG, and BMP images. FB2 does not load external illustrations.
 
 ---

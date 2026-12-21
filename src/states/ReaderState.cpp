@@ -6,6 +6,7 @@
 #endif
 #include <ContentParser.h>
 #include <CoverHelpers.h>
+#include <Epub/HtmlLayoutFingerprint.h>
 #include <EpubChapterParser.h>
 #include <Fb2.h>
 #include <Fb2Parser.h>
@@ -848,9 +849,8 @@ void ReaderState::enter(Core& core) {
   } else {
     sourceFingerprint_ = fileFingerprint(contentPath_);
   }
-  if (sourceFingerprint_ && (epubProvider || core.content.metadata().type == ContentType::Html)) {
-    constexpr uint32_t kHtmlLayoutRevision = 0x48544D01u;
-    sourceFingerprint_ ^= kHtmlLayoutRevision;
+  if (epubProvider || core.content.metadata().type == ContentType::Html) {
+    sourceFingerprint_ = chapter_html::layoutFingerprint(sourceFingerprint_);
   }
   if (sourceFingerprint_ == 0) {
     sourceFingerprint_ = fingerprintOrSession(sourceFingerprint_);

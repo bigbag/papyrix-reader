@@ -1,4 +1,5 @@
 #include <ContentParser.h>
+#include <HtmlLayoutFingerprint.h>
 #include <Page.h>
 #include <PageCache.h>
 #include <PageCachePolicy.h>
@@ -149,6 +150,34 @@ int main() {
     runner.expectTrue(SdMan.exists("/cache/book/progress.bin"), "cache migration preserves reading progress");
     runner.expectTrue(SdMan.exists("/cache/book/bookmarks.bin"), "cache migration preserves bookmarks");
     runner.expectTrue(SdMan.exists("/cache/book/images/usable.bmp"), "cache migration preserves usable images");
+  }
+
+  for (const auto& [root, layout] : {std::pair{"/cache/epub_123", "/sections/0.bin"},
+                                     std::pair{"/cache/html_123", "/pages_0.bin"}}) {
+    SdMan.reset();
+    const std::string base(root);
+    const std::string path = base + layout;
+    constexpr uint32_t source = 0x12345678u;
+    auto previous = config;
+    previous.sourceFingerprint = source ^ 0x48544D01u;
+    CountingParser oldParser(1, false);
+    PageCache oldCache(path);
+    runner.expectTrue(oldCache.create(oldParser, previous, 0) && PageCache::probe(path, previous).valid,
+                      "The previous HTML layout is readable with the previous configuration");
+    SdMan.registerFile(base + "/progress.bin", "progress");
+    SdMan.registerFile(base + "/bookmarks.bin", "bookmarks");
+
+    auto revised = config;
+    revised.sourceFingerprint = chapter_html::layoutFingerprint(source);
+    PageCache replacement(path);
+    runner.expectFalse(PageCache::probe(path, revised).valid, "Do not index page counts from the previous HTML layout");
+    runner.expectFalse(replacement.load(revised), "Do not render pages from the previous HTML layout");
+    CountingParser newParser(2, false);
+    runner.expectTrue(replacement.create(newParser, revised, 0), "Replace the previous HTML layout");
+    const auto rebuilt = PageCache::probe(path, revised);
+    runner.expectTrue(rebuilt.valid && rebuilt.pageCount == 2, "Use the page counts from the rebuilt layout");
+    runner.expectTrue(SdMan.exists((base + "/progress.bin").c_str()) && SdMan.exists((base + "/bookmarks.bin").c_str()),
+                      "Replacing HTML layouts preserves progress and bookmarks");
   }
 
   for (uint8_t version : {27, 28, 29}) {

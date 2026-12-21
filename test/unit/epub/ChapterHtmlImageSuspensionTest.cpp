@@ -299,7 +299,6 @@ int main() {
       {"tall", "<img src=\"tall.png\"/>", "IMAGE"},
       {"small", "<img src=\"small.png\"/>", "IMAGE"},
       {"fallback", "<img src=\"missing.png\" alt=\"missing image label\"/>", "[Image: missing image label]"},
-      {"table", "<table><tr><td>CELL</td></tr></table>", "[Table omitted]"},
   };
   for (const auto& item : cases) {
     for (unsigned count = 0; count <= 12; ++count) {
@@ -320,6 +319,86 @@ int main() {
                             batchLabel + " keeps the placeholder centered and italic");
         }
       }
+    }
+  }
+
+  {
+    const std::string table =
+        "<table><caption><em>Caption</em></caption><thead><tr><th>First</th><th>Second</th></tr></thead>"
+        "<tbody><tr><td>A<span>lpha</span></td><td hidden=''>Hidden</td><td><strong>Beta</strong></td></tr>"
+        "<tr><td style='display:none'>Invisible</td><td><p>Gamma</p></td><td><span style='font-style:italic'>Delta</span>"
+        "</td></tr></tbody></table>tail<p>After</p>";
+    Pages expected;
+    runner.expectTrue(parse(renderer, config,
+                            "<p><em>Caption</em></p><p><strong>First Second</strong></p>"
+                            "<p>Alpha <strong>Beta</strong></p><p>Gamma <em>Delta</em></p><p>tail</p><p>After</p>",
+                            0, expected),
+                      "Read the equivalent table text without table markup");
+    for (unsigned batch : {0U, 1U, 5U}) {
+      Pages actual;
+      runner.expectTrue(parse(renderer, config, table, batch, actual), "Read a caption, header, and two rows");
+      runner.expectTrue(snapshot(actual) == snapshot(expected),
+                        "Keep cell boundaries, inline styles, row breaks, and text after the table");
+    }
+  }
+  {
+    Pages pages;
+    runner.expectTrue(parse(renderer, config, "<table><tr><td>A&#173;</td><td><b>B</b></td><td>,</td></tr></table>",
+                            0, pages),
+                      "Read cells with a soft hyphen and punctuation");
+    if (!pages.empty() && !pages.front()->elements.empty()) {
+      const auto& words = static_cast<const PageLine&>(*pages.front()->elements.front()).getTextBlock().getWords();
+      runner.expectTrue(words.size() == 3 && words[0].word == "A" && words[1].word == "B" &&
+                            words[1].style == EpdFontFamily::BOLD && words[2].word == "," &&
+                            words[2].xPos > words[1].xPos + renderer.getTextWidth(config.fontId, "B", EpdFontFamily::BOLD),
+                        "Do not join words or attach punctuation across cells");
+    } else {
+      runner.expectTrue(false, "Place cells with punctuation");
+    }
+  }
+  {
+    RenderConfig narrow = config;
+    narrow.viewportWidth = 110;
+    narrow.viewportHeight = 56;
+    std::string markup = "<table><tr><td>";
+    for (unsigned i = 0; i < 200; ++i) markup += "aa ";
+    markup += "</td></tr><tr><td>";
+    for (unsigned i = 0; i < 1500; ++i) markup += "bb ";
+    markup += "</td><td>Last</td></tr></table><p>After</p>";
+    Pages expected, batched;
+    runner.expectTrue(parse(renderer, narrow, markup, 0, expected) && expected.size() > 5,
+                      "Read the long row after the page limit");
+    runner.expectTrue(parse(renderer, narrow, markup, 5, batched) && snapshot(batched) == snapshot(expected),
+                      "Lay out long rows at the same input boundary after resuming");
+  }
+  {
+    RenderConfig narrow = config;
+    narrow.viewportWidth = 110;
+    narrow.viewportHeight = 56;
+    std::string words = "First ";
+    for (unsigned i = 0; i < 200; ++i) words += "item ";
+    const std::string table =
+        "<table><tr><td>" + words + "</td><td>Last</td></tr><tr><td>Next</td></tr></table><p>After</p>";
+    Pages expected;
+    runner.expectTrue(parse(renderer, narrow, "<p>" + words + "Last</p><p>Next</p><p>After</p>", 0, expected) &&
+                          expected.size() > 5,
+                      "Read a row that spans more than one five-page batch");
+    for (unsigned batch : {0U, 1U, 5U}) {
+      Pages actual;
+      runner.expectTrue(parse(renderer, narrow, table, batch, actual), "Read and resume the long row");
+      runner.expectTrue(snapshot(actual) == snapshot(expected), "Keep all words in a row that spans pages");
+    }
+
+    const std::string afterEmpty = "<p>" + words + "</p><p>tail tail</p><p>After</p>";
+    const std::string emptyTable =
+        "<p>" + words + "</p><table dir='rtl' style='margin-bottom:28px'/>tail tail<p>After</p>";
+    expected.clear();
+    runner.expectTrue(parse(renderer, narrow, afterEmpty, 0, expected), "Read text with no empty table");
+    for (unsigned batch : {0U, 1U, 5U}) {
+      Pages actual;
+      runner.expectTrue(parse(renderer, narrow, emptyTable, batch, actual), "Read past an empty table");
+      runner.expectTrue(snapshot(actual) == snapshot(expected),
+                        "An empty table does not change the preceding text block or the direction of the following text");
     }
   }
 

@@ -26,6 +26,7 @@ class ParsedText {
 
   struct WordInfo {
     EpdFontFamily::Style style;
+    bool startsCell = false;
     uint32_t source;
     uint32_t first;
   };
@@ -88,7 +89,7 @@ class ParsedText {
   ~ParsedText() = default;
 
   void addWord(std::string word, EpdFontFamily::Style fontStyle, uint32_t sourceIndex = UINT32_MAX,
-               uint32_t sourceBytes = 0);
+               uint32_t sourceBytes = 0, bool startsCell = false);
   void setStyle(const TextBlock::BLOCK_STYLE style) { this->style = style; }
   void setRtl(const bool rtl) { isRtl = rtl; }
   void setUseGreedyBreaking(const bool greedy) { useGreedyBreaking = greedy; }

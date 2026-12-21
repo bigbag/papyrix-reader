@@ -49,6 +49,7 @@ class ChapterHtmlSlimParser {
   int partWordBufferIndex = 0;
   bool partWordBold_ = false;
   bool partWordItalic_ = false;
+  bool nextWordStartsCell_ = false;
   std::unique_ptr<ParsedText> currentTextBlock = nullptr;
   uint32_t sourceEnd_ = 0;
   uint32_t placedSourceEnd_ = 0;
@@ -119,14 +120,14 @@ class ChapterHtmlSlimParser {
   std::vector<std::pair<std::string, uint32_t>> anchorMap_;
   // Ids wait for the next source word.
   // The line or image that contains the target supplies its page.
-  // If the queue fills, use the pages where the parser found the ids.
+  // On overflow, bind the queued group to the next placed line or image.
   struct PendingAnchor {
     std::string id;
     uint32_t sourceIndex;
     uint32_t page;
-    uint32_t fallbackPage;
   };
   std::vector<PendingAnchor> pendingAnchors_;
+  size_t overflowAnchorCount_ = 0;
   static constexpr size_t MAX_PENDING_ANCHORS = 32;
   static constexpr uint32_t kNoSource = UINT32_MAX;
   static constexpr uint32_t kPageUnset = UINT32_MAX;
@@ -141,7 +142,9 @@ class ChapterHtmlSlimParser {
   void reapplyContinuationInsets();
   void makePages();
   void makeEmergencyPages();
+  bool finishXmlChunk(bool done);
   void deferAnchor(std::string id);
+  void bindOverflowAnchors(uint32_t page);
   void noteAnchorWord(uint32_t sourceIndex);
   void bindAnchorsInLine(const TextBlock& line, uint32_t page);
   void resolvePendingAnchors(uint32_t page, bool wordlessOnly);

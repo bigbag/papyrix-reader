@@ -190,7 +190,7 @@ uint32_t ParsedText::splitSource(const WordInfo& info, const size_t prefixBytes)
 }
 
 void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle, uint32_t sourceIndex,
-                         const uint32_t sourceBytes) {
+                         const uint32_t sourceBytes, bool startsCell) {
   if (word.empty()) return;
   if (sourceIndex == UINT32_MAX) sourceIndex = nextSourceIndex_++;
   const uint32_t sourceFirst =
@@ -209,7 +209,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   if (!hasCjk) {
     // No CJK - keep as single word (Latin, accented Latin, Cyrillic, etc.)
     words.push_back(std::move(word));
-    wordInfos.push_back({fontStyle, sourceIndex, sourceFirst});
+    wordInfos.push_back({fontStyle, startsCell, sourceIndex, sourceFirst});
     return;
   }
 
@@ -218,7 +218,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   std::string nonCjkBuf;
   uint32_t nextFirst = sourceFirst;
   const auto* wordStart = reinterpret_cast<const unsigned char*>(word.c_str());
-  const WordInfo original{fontStyle, sourceIndex, sourceFirst};
+  const WordInfo original{fontStyle, startsCell, sourceIndex, sourceFirst};
 
   while (*p) {
     const auto* codepointStart = p;
@@ -229,7 +229,8 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
       if (!nonCjkBuf.empty()) {
         words.push_back(std::move(nonCjkBuf));
         const uint32_t end = splitSource(original, static_cast<size_t>(codepointStart - wordStart));
-        wordInfos.push_back({fontStyle, end, nextFirst});
+        wordInfos.push_back({fontStyle, startsCell, end, nextFirst});
+        startsCell = false;
         nextFirst = end < sourceIndex ? end + 1 : end;
         nonCjkBuf.clear();
       }
@@ -248,7 +249,8 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
       }
       words.push_back(buf);
       const uint32_t end = *p ? splitSource(original, static_cast<size_t>(p - wordStart)) : sourceIndex;
-      wordInfos.push_back({fontStyle, end, nextFirst});
+      wordInfos.push_back({fontStyle, startsCell, end, nextFirst});
+      startsCell = false;
       nextFirst = end < sourceIndex ? end + 1 : end;
     } else {
       // Non-CJK character - accumulate into buffer
@@ -273,7 +275,7 @@ void ParsedText::addWord(std::string word, const EpdFontFamily::Style fontStyle,
   // Flush any remaining non-CJK buffer
   if (!nonCjkBuf.empty()) {
     words.push_back(std::move(nonCjkBuf));
-    wordInfos.push_back({fontStyle, sourceIndex, nextFirst});
+    wordInfos.push_back({fontStyle, startsCell, sourceIndex, nextFirst});
   }
 }
 
@@ -283,7 +285,7 @@ void ParsedText::rejoinInterruptedWords() {
   size_t wordIndex = 0;
   while (wordIt != words.end()) {
     auto nextWord = std::next(wordIt);
-    if (nextWord != words.end() && hasTrailingSoftHyphen(*wordIt)) {
+    if (nextWord != words.end() && !std::next(infoIt)->startsCell && hasTrailingSoftHyphen(*wordIt)) {
       wordIt->resize(wordIt->size() - 2);
       *wordIt += *nextWord;
       infoIt->source = std::next(infoIt)->source;
@@ -715,14 +717,16 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
   int lineWordWidthSum = 0;
   size_t actualGapCount = 0;
   auto countWordIt = words.begin();
+  auto countInfoIt = wordInfos.begin();
 
   for (size_t wordIdx = 0; wordIdx < lineWordCount; wordIdx++) {
     lineWordWidthSum += wordWidths[lastBreakAt + wordIdx];
     // Count gaps: each word after the first creates a gap, unless it's attaching punctuation
-    if (wordIdx > 0 && !isAttachingPunctuationWord(*countWordIt)) {
+    if (wordIdx > 0 && (countInfoIt->startsCell || !isAttachingPunctuationWord(*countWordIt))) {
       actualGapCount++;
     }
     ++countWordIt;
+    ++countInfoIt;
   }
 
   // Calculate spacing
@@ -763,7 +767,8 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
 
       auto nextWordIt = wordIt;
       ++nextWordIt;
-      const bool nextIsAttachingPunctuation = wordIdx + 1 < lineWordCount && isAttachingPunctuationWord(*nextWordIt);
+      const bool nextIsAttachingPunctuation =
+          wordIdx + 1 < lineWordCount && !std::next(infoIt)->startsCell && isAttachingPunctuationWord(*nextWordIt);
       xpos -= (nextIsAttachingPunctuation ? 0 : spacing);
       ++wordIt;
       ++infoIt;
@@ -785,7 +790,8 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
 
       auto nextWordIt = wordIt;
       ++nextWordIt;
-      const bool nextIsAttachingPunctuation = wordIdx + 1 < lineWordCount && isAttachingPunctuationWord(*nextWordIt);
+      const bool nextIsAttachingPunctuation =
+          wordIdx + 1 < lineWordCount && !std::next(infoIt)->startsCell && isAttachingPunctuationWord(*nextWordIt);
       xpos += currentWordWidth + (nextIsAttachingPunctuation ? 0 : spacing);
       ++wordIt;
       ++infoIt;
@@ -956,7 +962,7 @@ bool ParsedText::preSplitOversizedWords(const GfxRenderer& renderer, const int f
         infoIt->source = end;
       } else {
         words.insert(afterWord, std::move(fragments[i]));
-        wordInfos.insert(afterInfo, WordInfo{wordStyle, end, first});
+        wordInfos.insert(afterInfo, WordInfo{wordStyle, false, end, first});
       }
       first = end < original.source ? end + 1 : end;
     }
@@ -992,7 +998,7 @@ ParsedText::SplitResult ParsedText::trySplitWordForLineEnd(const GfxRenderer& re
 
     const size_t generated = wordIt == words.begin() ? indentBytes_ : 0;
     const uint32_t end = splitSource(*infoIt, breaks[i].byteOffset > generated ? breaks[i].byteOffset - generated : 0);
-    const WordInfo suffixInfo{fontStyle, infoIt->source, end < infoIt->source ? end + 1 : end};
+    const WordInfo suffixInfo{fontStyle, false, infoIt->source, end < infoIt->source ? end + 1 : end};
     infoIt->source = end;
     *wordIt = std::move(prefix);
     words.insert(std::next(wordIt), std::move(suffix));
@@ -1033,7 +1039,7 @@ bool ParsedText::trySplitWordForLineEnd(const GfxRenderer& renderer, const int f
       const size_t generated = wordIt == words.begin() ? indentBytes_ : 0;
       const uint32_t end =
           splitSource(*infoIt, breaks[i].byteOffset > generated ? breaks[i].byteOffset - generated : 0);
-      const WordInfo suffixInfo{fontStyle, infoIt->source, end < infoIt->source ? end + 1 : end};
+      const WordInfo suffixInfo{fontStyle, false, infoIt->source, end < infoIt->source ? end + 1 : end};
       infoIt->source = end;
       *wordIt = std::move(prefix);
       auto nextWordIt = std::next(wordIt);

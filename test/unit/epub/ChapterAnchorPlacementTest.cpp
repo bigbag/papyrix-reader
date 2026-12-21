@@ -260,10 +260,12 @@ int main() {
        {"unsup"}},
       {"table id",
        [](unsigned n) {
-         return filler(n) + "<div>tail <table id=\"tab\"><tr><td>CELL</td></tr></table></div>" +
+         return filler(n) +
+                "<div>tail <table id=\"tab\"><caption hidden=\"\">hidden</caption>"
+                "<caption><em>CAPTION</em></caption><tr><td>CELL</td></tr></table></div>"
                 "<p>TABAFTER zz yy xx ww</p>" + filler(2);
        },
-       [](const Pages& pages) { return pageOfWord(pages, "[Table omitted]"); },
+       [](const Pages& pages) { return pageOfWord(pages, "CAPTION"); },
        {"tab"}},
       {"fused tall image id",
        [](unsigned n) {
@@ -280,11 +282,12 @@ int main() {
        {"pfuse"}},
       {"fused table id",
        [](unsigned n) {
-         return filler(n) + "<div>tail<table id=\"tfuse\"><tr><td>C</td></tr></table></div>" +
-                "<p>TABAFTER zz yy xx</p>" + filler(2);
+         return filler(n) + "<div>tail<table id=\"tfuse\"><tr><td hidden=\"\">hidden</td>"
+                            "<td id=\"cell\">C</td></tr></table></div>"
+                            "<p>TABAFTER zz yy xx</p>" + filler(2);
        },
-       [](const Pages& pages) { return pageOfWord(pages, "[Table omitted]"); },
-       {"tfuse"}},
+       [](const Pages& pages) { return pageOfWord(pages, "C"); },
+       {"tfuse", "cell"}},
       {"fused skipped image id",
        [](unsigned n) {
          return filler(n) + "<p>tail<img id=\"sfuse\" src=\"bad.gif\"/>suffix</p>" + filler(2);
@@ -332,6 +335,35 @@ int main() {
     }
   }
 
+  {
+    auto shortPage = config;
+    shortPage.viewportHeight = 14;
+    std::string body = "<p>Before</p><table id='table'><tr><th id='first'>Start</th>";
+    for (unsigned i = 0; i < 32; ++i) body += "<th id='h" + std::to_string(i) + "'>H</th>";
+    body += "</tr></table><p>After</p>";
+    for (unsigned batch : {0U, 1U, 5U}) {
+      Pages pages;
+      AnchorMap anchors;
+      runner.expectTrue(parseChapter(renderer, shortPage, body, batch, pages, anchors),
+                        "Read a table with more IDs than the pending anchor limit");
+      const long target = pageOfWord(pages, "Start");
+      runner.expectTrue(target > 0 && anchorPage(anchors, "table") == target && anchors.front().first == "table",
+                        "Bind the table anchor in document order to the first visible row");
+      runner.expectTrue(anchorPage(anchors, "first") == target, "Bind the first cell to the same visible row");
+    }
+  }
+
+  {
+    std::string body = "<p>Before</p>";
+    for (unsigned i = 0; i < 128; ++i) body += "<table id='empty" + std::to_string(i) + "'></table>";
+    body += "<p>After</p>";
+    Pages pages;
+    AnchorMap anchors;
+    runner.expectTrue(parseChapter(renderer, config, body, 1, pages, anchors) && anchors.size() == 128 &&
+                          anchorPage(anchors, "empty0") == pageOfWord(pages, "After") &&
+                          anchors.back().first == "empty127",
+                      "Keep empty table IDs in order across multiple queue overflows");
+  }
 
   // More contentless ids than the pending cap: rows keep source order and
   // the ids after the cap still bind to the target word.

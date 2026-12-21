@@ -36,6 +36,12 @@ constexpr size_t MIN_SIZE_FOR_PROGRESS = 50 * 1024;  // 50KB
 const char* BLOCK_TAGS[] = {"p", "li", "div", "br", "blockquote", "question", "answer", "quotation", "pre"};
 constexpr int NUM_BLOCK_TAGS = sizeof(BLOCK_TAGS) / sizeof(BLOCK_TAGS[0]);
 
+bool isTableBlock(const char* name) {
+  return strcmp(name, "table") == 0 || strcmp(name, "caption") == 0 || strcmp(name, "tr") == 0;
+}
+
+bool isTableCell(const char* name) { return strcmp(name, "td") == 0 || strcmp(name, "th") == 0; }
+
 const char* BOLD_TAGS[] = {"b", "strong"};
 constexpr int NUM_BOLD_TAGS = sizeof(BOLD_TAGS) / sizeof(BOLD_TAGS[0]);
 
@@ -118,7 +124,7 @@ void ChapterHtmlSlimParser::addWord(std::string word, EpdFontFamily::Style style
   const uint32_t sourceFirst = sourceEnd_ + 1;
   sourceEnd_ += sourceBytes;
   noteAnchorWord(sourceFirst);
-  currentTextBlock->addWord(std::move(word), style, sourceEnd_, sourceBytes);
+  currentTextBlock->addWord(std::move(word), style, sourceEnd_, sourceBytes, std::exchange(nextWordStartsCell_, false));
 }
 
 void ChapterHtmlSlimParser::flushPartWordBuffer() {
@@ -218,8 +224,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   // The HTML hidden attribute carries answer keys, notes, and metadata that
   // must not show; PDF-converted books also hide their OCR layer with it.
   // Check the attribute name only: it can appear with or without a value.
-  // This runs before the image and table handlers so hidden subtrees cannot
-  // emit placeholders either.
+  // Check this before emitting content or opening a layout block.
   if (atts != nullptr) {
     for (int i = 0; atts[i]; i += 2) {
       if (strcmp(atts[i], "hidden") == 0) {
@@ -413,26 +418,9 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     return;
   }
 
-  // Special handling for tables - show placeholder text instead of dropping silently
-  // TODO: Render tables - parse table structure (thead, tbody, tr, td, th), calculate
-  // column widths, handle colspan/rowspan, and render as formatted text grid.
-  if (table) {
-    // For now, add placeholder text. Defer it when the batch limit suspended
-    // startNewTextBlock(), so it lands in the deferred centered block on resume.
-    // Same ordering rule as images: commit the buffered word before the id.
+  if (isTableCell(name)) {
     self->flushPartWordBuffer();
-    self->deferAnchor(std::move(idAttr));
-    self->startNewTextBlock(TextBlock::CENTER_ALIGN);
-    if (self->currentTextBlock && !self->pendingNewTextBlock_) {
-      self->addWord("[Table omitted]", EpdFontFamily::ITALIC);
-    } else {
-      self->pendingPlaceholder_ = "[Table omitted]";
-    }
-
-    // Skip table contents
-    self->skipUntilDepth = self->depth;
-    self->depth += 1;
-    return;
+    self->nextWordStartsCell_ = true;
   }
 
   // Resolve effective emphasis: start from the parent, apply the semantic tag
@@ -440,7 +428,8 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   // style, inherit falls back to the parent and drops the tag default.
   const bool parentBold = self->boldAtDepth_[self->depth];
   const bool parentItalic = self->italicAtDepth_[self->depth];
-  bool effBold = parentBold || matches(name, BOLD_TAGS, NUM_BOLD_TAGS) || matches(name, HEADER_TAGS, NUM_HEADER_TAGS);
+  bool effBold = parentBold || matches(name, BOLD_TAGS, NUM_BOLD_TAGS) || matches(name, HEADER_TAGS, NUM_HEADER_TAGS) ||
+                 strcmp(name, "th") == 0;
   bool effItalic = parentItalic || matches(name, ITALIC_TAGS, NUM_ITALIC_TAGS);
   if (cssStyle.hasFontWeight()) {
     if (cssStyle.fontWeight == CssFontWeight::Bold) {
@@ -504,7 +493,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
     self->blockStyleStack_.push_back(accumulated);
     self->startNewTextBlock(accumulated.alignment);
     applyOrStashBlockStyle(accumulated);
-  } else if (matches(name, BLOCK_TAGS, NUM_BLOCK_TAGS)) {
+  } else if (matches(name, BLOCK_TAGS, NUM_BLOCK_TAGS) || isTableBlock(name)) {
     if (strcmp(name, "br") == 0) {
       self->flushPartWordBuffer();
       const bool hadContent = self->currentTextBlock && !self->currentTextBlock->isEmpty();
@@ -684,17 +673,16 @@ void XMLCALL ChapterHtmlSlimParser::characterData(void* userData, const XML_Char
 
 void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* name) {
   auto* self = static_cast<ChapterHtmlSlimParser*>(userData);
-  (void)name;
+  const bool tableBlock = isTableBlock(name);
 
   // A closing tag inside or exiting a skip region (hidden, display:none,
-  // table, aria-hidden) must not break the surrounding word: the skipped
-  // element never opened a style context, so the buffered part-word belongs
-  // to the visible text around it.
+  // aria-hidden) must not break the surrounding word.
   const bool closingSkipped = self->skipUntilDepth <= self->depth - 1;
   if (!closingSkipped && self->partWordBufferIndex > 0) {
     // Inline elements keep their buffered text until the next character.
-    const bool shouldBreakText =
-        matches(name, BLOCK_TAGS, NUM_BLOCK_TAGS) || matches(name, HEADER_TAGS, NUM_HEADER_TAGS) || self->depth == 1;
+    const bool shouldBreakText = matches(name, BLOCK_TAGS, NUM_BLOCK_TAGS) ||
+                                 matches(name, HEADER_TAGS, NUM_HEADER_TAGS) || tableBlock || isTableCell(name) ||
+                                 self->depth == 1;
 
     if (shouldBreakText) {
       self->flushPartWordBuffer();
@@ -703,7 +691,7 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
 
   self->depth -= 1;
 
-  // Inside or exiting a skip region (display:none, <head>, <table>, aria-hidden).
+  // Inside or exiting a skip region.
   // startElement returned before pushing blockStyleStack_, so do not pop or
   // addBottom here — that would corrupt parent state.
   if (self->skipUntilDepth <= self->depth) {
@@ -714,7 +702,7 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
   }
 
   const bool headerOrBlockTag =
-      matches(name, HEADER_TAGS, NUM_HEADER_TAGS) || matches(name, BLOCK_TAGS, NUM_BLOCK_TAGS);
+      matches(name, HEADER_TAGS, NUM_HEADER_TAGS) || matches(name, BLOCK_TAGS, NUM_BLOCK_TAGS) || tableBlock;
 
   if (headerOrBlockTag && self->currentTextBlock && self->currentTextBlock->isEmpty()) {
     self->currentTextBlock->setStyle(static_cast<TextBlock::BLOCK_STYLE>(self->config.paragraphAlignment));
@@ -727,9 +715,22 @@ void XMLCALL ChapterHtmlSlimParser::endElement(void* userData, const XML_Char* n
   self->pendingRtl_ = self->parentRtl_[self->depth];
   if (headerOrBlockTag && strcmp(name, "br") != 0) {
     if (self->blockStyleStack_.size() > 1) {
-      self->currentBlockStyle_ = self->currentBlockStyle_.addBottom(self->blockStyleStack_.back());
+      if (!tableBlock || !self->pendingNewTextBlock_) {
+        self->currentBlockStyle_ = self->currentBlockStyle_.addBottom(self->blockStyleStack_.back());
+      }
       self->blockStyleStack_.pop_back();
     }
+  }
+  if (tableBlock) {
+    const auto alignment = self->blockStyleStack_.back().alignment;
+    if (!self->pendingNewTextBlock_) {
+      self->startNewTextBlock(alignment);
+    } else {
+      // Expat can close an empty tag after suspending in its open handler.
+      self->pendingBlockStyle_ = alignment;
+      self->pendingBlockRtl_ = self->pendingRtl_;
+    }
+    self->reapplyContinuationInsets();
   }
   while (!self->listStack_.empty() && self->listStack_.back().depth >= self->depth) {
     self->listStack_.pop_back();
@@ -795,6 +796,8 @@ void ChapterHtmlSlimParser::cleanupParser() {
   pendingImage_.reset();
   std::string{}.swap(pendingPlaceholder_);
   pendingAnchors_.clear();
+  anchorMap_.resize(anchorMap_.size() - overflowAnchorCount_);
+  overflowAnchorCount_ = 0;
   suspended_ = false;
   xmlDone_ = false;
 }
@@ -805,6 +808,7 @@ bool ChapterHtmlSlimParser::initParser() {
   placedSourceEnd_ = 0;
   pendingEmergencySplit_ = false;
   pendingNewTextBlock_ = false;
+  nextWordStartsCell_ = false;
   pendingSpacing_ = 0;
   aborted_ = false;
   stopRequested_ = false;
@@ -850,6 +854,7 @@ bool ChapterHtmlSlimParser::initParser() {
   pagesCreated_ = 0;
   anchorMap_.clear();
   pendingAnchors_.clear();
+  overflowAnchorCount_ = 0;
   lastLinePage_ = 0;
 
   // Allow parsing documents with undeclared HTML entities (e.g. &nbsp;, &mdash;).
@@ -929,24 +934,7 @@ bool ChapterHtmlSlimParser::parseLoop() {
       return true;
     }
 
-    // Deferred emergency split - runs outside XML callback to avoid stack overflow.
-    // Inside characterData(), the call chain includes expat internal frames (~1-2KB).
-    // By splitting here, we save that stack space - critical for external fonts which
-    // add extra frames through getExternalGlyphWidth() → ExternalFont::getGlyph() (SD I/O).
-    if (pendingEmergencySplit_ && currentTextBlock && !currentTextBlock->isEmpty()) {
-      makeEmergencyPages();
-    }
-
-    if (aborted_) {
-      cleanupParser();
-      return true;
-    }
-    if (stopRequested_) {
-      suspended_ = true;
-      xmlDone_ = done;
-      file_.close();
-      return true;
-    }
+    if (!finishXmlChunk(done)) return true;
   } while (!done);
 
   // Reached end of file — finalize unless cancellation already stopped parsing.
@@ -1123,10 +1111,13 @@ bool ChapterHtmlSlimParser::resumeParsing() {
     return true;
   }
 
+  const bool done = file_.available() == 0;
+  if (!finishXmlChunk(done)) return true;
+
   // If the file was already fully read before suspension (small file consumed in one
   // parseLoop iteration), the parser has now finished processing all buffered data.
   // Skip parseLoop() — calling XML_GetBuffer on a finalized parser returns NULL.
-  if (file_.available() == 0) {
+  if (done) {
     if (currentTextBlock && !stopRequested_) {
       makePages();
       if (aborted_) {
@@ -1156,18 +1147,42 @@ bool ChapterHtmlSlimParser::resumeParsing() {
   return parseLoop();
 }
 
+bool ChapterHtmlSlimParser::finishXmlChunk(bool done) {
+  // Lay out long blocks outside the XML callback to limit stack use.
+  if (pendingEmergencySplit_ && currentTextBlock && !currentTextBlock->isEmpty()) {
+    makeEmergencyPages();
+  }
+  if (aborted_) {
+    cleanupParser();
+    return false;
+  }
+  if (stopRequested_) {
+    suspended_ = true;
+    xmlDone_ = done;
+    file_.close();
+    return false;
+  }
+  return true;
+}
+
 // Queues an id for binding to the page of its first placed content.
 void ChapterHtmlSlimParser::deferAnchor(std::string id) {
   if (id.empty()) return;
-  if (pendingAnchors_.size() >= MAX_PENDING_ANCHORS) {
-    // ponytail: past the cap, bind the queue at its record-time pages;
-    // per-id word tracking if a real book exceeds 32 simultaneous ids.
+  if (pendingAnchors_.size() == MAX_PENDING_ANCHORS) {
     for (auto& pending : pendingAnchors_) {
-      if (pending.page == kPageUnset) pending.page = pending.fallbackPage;
+      anchorMap_.emplace_back(std::move(pending.id), pagesCreated_);
     }
-    flushResolvedAnchors();
+    overflowAnchorCount_ += pendingAnchors_.size();
+    pendingAnchors_.clear();
   }
-  pendingAnchors_.push_back({std::move(id), kNoSource, kPageUnset, pagesCreated_});
+  pendingAnchors_.push_back({std::move(id), kNoSource, kPageUnset});
+}
+
+void ChapterHtmlSlimParser::bindOverflowAnchors(uint32_t page) {
+  while (overflowAnchorCount_) {
+    anchorMap_[anchorMap_.size() - overflowAnchorCount_].second = page;
+    --overflowAnchorCount_;
+  }
 }
 
 // The next word to be added becomes the first content of every id still
@@ -1181,6 +1196,7 @@ void ChapterHtmlSlimParser::noteAnchorWord(const uint32_t sourceIndex) {
 // A placed line binds the ids whose source word starts in it.
 void ChapterHtmlSlimParser::bindAnchorsInLine(const TextBlock& line, const uint32_t page) {
   currentPage->sourceEnd = placedSourceEnd_ = line.sourceLast();
+  bindOverflowAnchors(page);
   for (auto& pending : pendingAnchors_) {
     if (pending.page == kPageUnset && pending.sourceIndex != kNoSource && pending.sourceIndex >= line.sourceFirst() &&
         pending.sourceIndex <= line.sourceLast()) {
@@ -1193,6 +1209,7 @@ void ChapterHtmlSlimParser::bindAnchorsInLine(const TextBlock& line, const uint3
 // Binds ids still waiting for their first word, and optionally all remaining
 // ones (end of parse).
 void ChapterHtmlSlimParser::resolvePendingAnchors(const uint32_t page, const bool wordlessOnly) {
+  bindOverflowAnchors(page);
   for (auto& pending : pendingAnchors_) {
     if (pending.page == kPageUnset && (!wordlessOnly || pending.sourceIndex == kNoSource)) {
       pending.page = page;
@@ -1204,9 +1221,10 @@ void ChapterHtmlSlimParser::resolvePendingAnchors(const uint32_t page, const boo
 // Moves the resolved prefix, in record order, into the anchor map.
 void ChapterHtmlSlimParser::flushResolvedAnchors() {
   size_t count = 0;
-  while (count < pendingAnchors_.size() && pendingAnchors_[count].page != kPageUnset) ++count;
-  for (size_t i = 0; i < count; ++i) {
-    anchorMap_.emplace_back(std::move(pendingAnchors_[i].id), pendingAnchors_[i].page);
+  while (count < pendingAnchors_.size() && pendingAnchors_[count].page != kPageUnset) {
+    auto& pending = pendingAnchors_[count];
+    anchorMap_.emplace_back(std::move(pending.id), pending.page);
+    ++count;
   }
   pendingAnchors_.erase(pendingAnchors_.begin(), pendingAnchors_.begin() + static_cast<long>(count));
 }
