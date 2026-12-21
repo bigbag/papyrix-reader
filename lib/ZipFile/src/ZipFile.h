@@ -21,6 +21,7 @@ enum class StreamReadResult : uint8_t {
   WriteError,
   DecompressionError,
   SizeMismatch,
+  ChecksumMismatch,
 };
 
 class ZipFile {
@@ -73,10 +74,11 @@ class ZipFile {
 #endif
   bool loadFileStatSlim(const char* filename, FileStatSlim* fileStat,
                         const std::function<bool()>& shouldAbort = nullptr);
-  long getDataOffset(const FileStatSlim& fileStat);
+  long getDataOffset(const FileStatSlim& fileStat, bool strict = false);
   bool loadZipDetails(const std::function<bool()>& shouldAbort = nullptr);
   StreamReadResult streamEntry(const FileStatSlim& fileStat, Print& out, size_t chunkSize, uint8_t* dictBuffer,
-                               const std::function<bool()>& shouldAbort, BuildArena* scratch);
+                               const std::function<bool()>& shouldAbort, BuildArena* scratch,
+                               const uint32_t* expectedCrc = nullptr);
 
  public:
   class Entry;
@@ -111,11 +113,16 @@ class ZipFile {
 class ZipFile::Entry {
   ZipFile archive;
   FileStatSlim stat{};
+  uint32_t checksum_ = 0;
+  bool verifyChecksum_ = false;
 
  public:
   explicit Entry(const std::string& path) : archive(path) {}
   ~Entry() { archive.close(); }
   bool open(const std::string& name, size_t& size, const std::function<bool()>& shouldAbort);
+  // Match exactly one file by suffix. Keep its handle open until read or destruction.
+  bool openUniqueSuffix(const char* suffix, size_t& size, const std::function<bool()>& shouldAbort = {});
+  uint32_t checksum() const { return checksum_; }
   bool isOpen() const { return archive.isOpen(); }
   bool read(Print& out, size_t chunkSize, uint8_t* dictBuffer, BuildArena* scratch,
             const std::function<bool()>& shouldAbort);

@@ -124,6 +124,15 @@ int main() {
     draw();
   };
 
+  SdMan.registerDirectory("/Packed", {{"Story.Fb2.ZIP", false}, {"Other.zip", false}, {"Book.TeXt", false}});
+  show("/Packed");
+  runner.expectTrue(rows.size() == 2 && selected("Book.TeXt") && rows[1].name == "Story.Fb2.ZIP",
+                    "list supported books but hide generic ZIP files");
+  if (rows.size() == 2) {
+    tap(20, rows[1].y);
+    runner.expectEqual("/Packed/Story.Fb2.ZIP", openedBook, "open the archive by its original path");
+  }
+
   {
     show("/Empty");
     runner.expectTrue(rows.empty() && displayed(tr(NO_FILES_FOUND)), "shows the empty-folder message");

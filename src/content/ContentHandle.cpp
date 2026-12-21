@@ -86,7 +86,7 @@ void ContentHandle::constructProvider(ContentType newType) {
   type = newType;
 }
 
-Result<void> ContentHandle::open(const char* path, const char* cacheDir) {
+Result<void> ContentHandle::open(const char* path, const char* cacheDir, const std::function<bool()>& shouldAbort) {
   // Close any existing content
   close();
 
@@ -115,7 +115,7 @@ Result<void> ContentHandle::open(const char* path, const char* cacheDir) {
       result = markdown.open(path, cacheDir);
       break;
     case ContentType::Fb2:
-      result = fb2.open(path, cacheDir);
+      result = fb2.open(path, cacheDir, shouldAbort);
       break;
     case ContentType::Html:
       result = html.open(path, cacheDir);

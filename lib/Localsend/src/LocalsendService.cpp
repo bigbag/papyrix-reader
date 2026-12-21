@@ -1,5 +1,7 @@
 #include "LocalsendService.h"
 
+#include <FsHelpers.h>
+
 #include <cstdio>
 #include <cstring>
 
@@ -214,16 +216,10 @@ bool LocalsendService::sanitizeFileName(const char* in, char* out, size_t cap) {
     // first, the same as the tmp pipeline.
     const char* end = base + strlen(base);
     while (end > base && (end[-1] == ' ' || end[-1] == '.' || isUnsafeNameChar(end[-1]))) end--;
-    const char* dot = nullptr;
-    for (const char* p = end - 1; p > base; p--) {
-      if (*p == '.') {
-        dot = p;
-        break;
-      }
-    }
+    const char* dot = FsHelpers::filenameExtension({base, static_cast<size_t>(end - base)});
     char ext[32];
     size_t extLen = 0;
-    if (dot) {
+    if (dot && dot != base) {
       for (const char* p = dot; p < end && extLen < sizeof(ext) - 1; p++) {
         if (!isUnsafeNameChar(*p)) ext[extLen++] = *p;
       }
@@ -250,7 +246,7 @@ bool LocalsendService::makeCollisionName(const char* sanitized, char* out, size_
     strcpy(out, sanitized);
     return true;
   }
-  const char* dot = strrchr(sanitized, '.');
+  const char* dot = FsHelpers::filenameExtension(sanitized);
   const bool hasExt = dot && dot != sanitized;
   const int baseLen = hasExt ? static_cast<int>(dot - sanitized) : static_cast<int>(strlen(sanitized));
   const char* ext = hasExt ? dot : "";

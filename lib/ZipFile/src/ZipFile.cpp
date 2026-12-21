@@ -18,6 +18,9 @@ struct ZipInflateCtx {
   size_t fileRemaining = 0;
   uint8_t* readBuf = nullptr;
   size_t readBufSize = 0;
+  const std::function<bool()>* shouldAbort = nullptr;
+  uint8_t inputChunks = 0;
+  bool aborted = false;
   bool readFailed = false;
 };
 
@@ -28,8 +31,16 @@ constexpr uint16_t ZIP_METHOD_STORED = 0;
 constexpr uint16_t ZIP_METHOD_DEFLATED = 8;
 constexpr uint16_t MAX_ZIP_ENTRIES = 10000;
 constexpr size_t CENTRAL_HEADER_SIZE = 46;
+constexpr uint16_t ZIP_ENCRYPTION_FLAGS = (1 << 0) | (1 << 6) | (1 << 13);
+constexpr uint8_t YIELD_CHUNK_INTERVAL = 8;
 
 enum class CentralEntryResult { Ok, Skip, Invalid, ReadError, Aborted };
+
+struct CentralEntryInfo {
+  uint32_t checksum;
+  bool directory;
+  bool supported;
+};
 
 uint16_t readLe16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8)); }
 
@@ -40,7 +51,8 @@ uint32_t readLe32(const uint8_t* p) {
 
 CentralEntryResult readCentralEntry(FsFile& file, ZipFile::FileStatSlim& stat, char* itemName, size_t itemNameSize,
                                     size_t directoryEnd, const char* target = nullptr, bool* longMatch = nullptr,
-                                    const std::function<bool()>* shouldAbort = nullptr) {
+                                    const std::function<bool()>* shouldAbort = nullptr,
+                                    CentralEntryInfo* suffixInfo = nullptr) {
   uint8_t header[CENTRAL_HEADER_SIZE];
   const size_t start = file.position();
   if (start > directoryEnd || sizeof(header) > directoryEnd - start) return CentralEntryResult::Invalid;
@@ -58,6 +70,26 @@ CentralEntryResult readCentralEntry(FsFile& file, ZipFile::FileStatSlim& stat, c
   const size_t variableSize = static_cast<size_t>(nameLen) + extraLen + commentLen;
   const size_t position = file.position();
   if (position > directoryEnd || variableSize > directoryEnd - position) return CentralEntryResult::Invalid;
+  if (suffixInfo) {
+    const uint16_t madeBy = readLe16(header + 4);
+    const uint32_t attributes = readLe32(header + 38);
+    suffixInfo->checksum = readLe32(header + 16);
+    suffixInfo->directory = (attributes & 0x10) || ((madeBy >> 8) == 3 && (attributes >> 28) == 4);
+    suffixInfo->supported = readLe16(header + 34) == 0 && !(readLe16(header + 8) & ZIP_ENCRYPTION_FLAGS) &&
+                            (stat.method == ZIP_METHOD_STORED || stat.method == ZIP_METHOD_DEFLATED);
+    const size_t tailLen = std::min<size_t>(nameLen, itemNameSize - 1);
+    constexpr char metadata[] = "__MACOSX/";
+    const size_t prefix = nameLen >= sizeof(metadata) - 1 + tailLen ? sizeof(metadata) - 1 : 0;
+    if (prefix) {
+      if (file.read(header, prefix) != prefix) return CentralEntryResult::ReadError;
+      if (memcmp(header, metadata, prefix) == 0) suffixInfo->directory = true;
+    }
+    if (!file.seekCur(nameLen - prefix - tailLen) || file.read(itemName, tailLen) != tailLen)
+      return CentralEntryResult::ReadError;
+    itemName[tailLen] = '\0';
+    if (!file.seekCur(static_cast<size_t>(extraLen) + commentLen)) return CentralEntryResult::ReadError;
+    return CentralEntryResult::Ok;
+  }
   if (nameLen >= itemNameSize) {
     if (target && strlen(target) == nameLen) {
       size_t consumed = 0;
@@ -91,7 +123,15 @@ bool dataSpanFits(FsFile& file, size_t offset, size_t length) {
 
 int zipReadCallback(uzlib_uncomp* uncomp) {
   auto* ctx = reinterpret_cast<ZipInflateCtx*>(uncomp);
-  if (ctx->fileRemaining == 0) return -1;
+  if (ctx->aborted || ctx->fileRemaining == 0) return -1;
+  if (ctx->shouldAbort && ++ctx->inputChunks >= YIELD_CHUNK_INTERVAL) {
+    ctx->inputChunks = 0;
+    if (*ctx->shouldAbort && (*ctx->shouldAbort)()) {
+      ctx->aborted = true;
+      return -1;
+    }
+    delay(1);
+  }
 
   const size_t toRead = ctx->fileRemaining < ctx->readBufSize ? ctx->fileRemaining : ctx->readBufSize;
   const int result = ctx->file->read(ctx->readBuf, toRead);
@@ -227,7 +267,7 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat, con
   return found;
 }
 
-long ZipFile::getDataOffset(const FileStatSlim& fileStat) {
+long ZipFile::getDataOffset(const FileStatSlim& fileStat, bool strict) {
   const bool wasOpen = isOpen();
   if (!wasOpen && !open()) {
     lookupResult = StreamReadResult::OpenFailed;
@@ -258,6 +298,9 @@ long ZipFile::getDataOffset(const FileStatSlim& fileStat) {
   } else if (readLe32(pLocalHeader) != 0x04034b50 /* MZ_ZIP_LOCAL_DIR_HEADER_SIG */) {
     lookupResult = StreamReadResult::InvalidOffset;
     LOG_ERR(TAG, "Not a valid zip file header");
+  } else if (strict &&
+             ((readLe16(pLocalHeader + 6) & ZIP_ENCRYPTION_FLAGS) || readLe16(pLocalHeader + 8) != fileStat.method)) {
+    lookupResult = StreamReadResult::InvalidOffset;
   } else {
     const uint16_t filenameLength = readLe16(pLocalHeader + 26);
     const uint16_t extraLength = readLe16(pLocalHeader + 28);
@@ -595,6 +638,7 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
 }
 
 bool ZipFile::Entry::open(const std::string& name, size_t& size, const std::function<bool()>& shouldAbort) {
+  verifyChecksum_ = false;
   if (name.empty() || (shouldAbort && shouldAbort()) || !archive.open()) return false;
   if (!archive.loadFileStatSlim(name.c_str(), &stat, shouldAbort)) {
     archive.close();
@@ -604,11 +648,45 @@ bool ZipFile::Entry::open(const std::string& name, size_t& size, const std::func
   return true;
 }
 
+bool ZipFile::Entry::openUniqueSuffix(const char* suffix, size_t& size, const std::function<bool()>& shouldAbort) {
+  char nameTail[32];
+  const size_t length = strlen(suffix);
+  if (!length || length >= sizeof(nameTail) || (shouldAbort && shouldAbort()) || !archive.open()) return false;
+
+  bool found = false;
+  bool valid = archive.loadZipDetails(shouldAbort) && archive.file.seek(archive.zipDetails.centralDirOffset);
+  for (uint16_t i = 0; valid && i < archive.zipDetails.totalEntries; ++i) {
+    if (i % 8 == 0 && shouldAbort && shouldAbort()) {
+      valid = false;
+      break;
+    }
+    FileStatSlim entry{};
+    CentralEntryInfo info{};
+    valid = readCentralEntry(archive.file, entry, nameTail, length + 1, archive.centralDirEnd, nullptr, nullptr,
+                             nullptr, &info) == CentralEntryResult::Ok;
+    if (!valid || info.directory || strcasecmp(nameTail, suffix) != 0) continue;
+    if (found || !info.supported) {
+      valid = false;
+      break;
+    }
+    stat = entry;
+    checksum_ = info.checksum;
+    found = true;
+  }
+  if (!valid || !found || archive.file.position() != archive.centralDirEnd) {
+    archive.close();
+    return false;
+  }
+  verifyChecksum_ = true;
+  size = stat.uncompressedSize;
+  return true;
+}
+
 bool ZipFile::Entry::read(Print& out, size_t chunkSize, uint8_t* dictBuffer, BuildArena* scratch,
                           const std::function<bool()>& shouldAbort) {
-  const bool ok =
-      isOpen() && !(shouldAbort && shouldAbort()) &&
-      archive.streamEntry(stat, out, chunkSize, dictBuffer, shouldAbort, scratch) == StreamReadResult::Success;
+  const bool ok = isOpen() && !(shouldAbort && shouldAbort()) &&
+                  archive.streamEntry(stat, out, chunkSize, dictBuffer, shouldAbort, scratch,
+                                      verifyChecksum_ ? &checksum_ : nullptr) == StreamReadResult::Success;
   archive.close();
   return ok;
 }
@@ -632,10 +710,9 @@ StreamReadResult ZipFile::readFileToStreamDetailed(const char* filename, Print& 
 }
 
 StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, size_t chunkSize, uint8_t* dictBuffer,
-                                      const std::function<bool()>& shouldAbort, BuildArena* scratch) {
-  constexpr uint8_t YIELD_CHUNK_INTERVAL = 8;
-
-  const long fileOffset = getDataOffset(fileStat);
+                                      const std::function<bool()>& shouldAbort, BuildArena* scratch,
+                                      const uint32_t* expectedCrc) {
+  const long fileOffset = getDataOffset(fileStat, expectedCrc != nullptr);
   if (fileOffset < 0) {
     return lookupResult;
   }
@@ -645,6 +722,11 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
   if (!dataSpanFits(file, static_cast<size_t>(fileOffset), deflatedDataSize)) {
     return StreamReadResult::InvalidOffset;
   }
+  if (expectedCrc && (static_cast<size_t>(fileOffset) > zipDetails.centralDirOffset ||
+                      deflatedDataSize > zipDetails.centralDirOffset - static_cast<size_t>(fileOffset))) {
+    return StreamReadResult::InvalidOffset;
+  }
+  uint32_t crc = UINT32_MAX;
   if (fileStat.method == ZIP_METHOD_STORED && deflatedDataSize != inflatedDataSize) {
     return StreamReadResult::SizeMismatch;
   }
@@ -673,9 +755,9 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
     size_t remaining = inflatedDataSize;
     uint8_t chunkCounter = 0;
     while (remaining > 0) {
-      if (shouldAbort && ++chunkCounter >= YIELD_CHUNK_INTERVAL) {
+      if ((expectedCrc || shouldAbort) && ++chunkCounter >= YIELD_CHUNK_INTERVAL) {
         chunkCounter = 0;
-        if (shouldAbort()) {
+        if (shouldAbort && shouldAbort()) {
           LOG_DBG(TAG, "Stored stream extraction aborted");
           if (!arenaBacked) free(buffer);
           return StreamReadResult::Aborted;
@@ -696,11 +778,12 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
         if (!arenaBacked) free(buffer);
         return StreamReadResult::WriteError;
       }
+      if (expectedCrc) crc = uzlib_crc32(buffer, dataRead, crc);
       remaining -= dataRead;
     }
 
     if (!arenaBacked) free(buffer);
-    return StreamReadResult::Success;
+    return expectedCrc && ~crc != *expectedCrc ? StreamReadResult::ChecksumMismatch : StreamReadResult::Success;
   }
 
   if (fileStat.method == ZIP_METHOD_DEFLATED) {
@@ -743,8 +826,12 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
     ctx.fileRemaining = deflatedDataSize;
     ctx.readBuf = fileReadBuffer;
     ctx.readBufSize = chunkSize;
+    ctx.shouldAbort = expectedCrc ? &shouldAbort : nullptr;
 
-    if (!ctx.reader.init(true, arenaBacked ? arenaDictionary : dictBuffer)) {
+    const auto dictionary = arenaBacked ? arenaDictionary : dictBuffer;
+    if ((!dictionary && expectedCrc &&
+         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < InflateReader::STREAMING_DICTIONARY_SIZE) ||
+        !ctx.reader.init(true, dictionary)) {
       LOG_ERR(TAG, "Failed to init inflate reader (largest free: %u)",
               heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
       if (!arenaBacked) {
@@ -760,9 +847,9 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
     uint8_t chunkCounter = 0;
 
     while (true) {
-      if (shouldAbort && ++chunkCounter >= YIELD_CHUNK_INTERVAL) {
+      if ((expectedCrc || shouldAbort) && ++chunkCounter >= YIELD_CHUNK_INTERVAL) {
         chunkCounter = 0;
-        if (shouldAbort()) {
+        if (shouldAbort && shouldAbort()) {
           LOG_DBG(TAG, "Deflated stream extraction aborted");
           result = StreamReadResult::Aborted;
           break;
@@ -772,6 +859,10 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
 
       size_t produced;
       const InflateStatus status = ctx.reader.readAtMost(outputBuffer, chunkSize, &produced);
+      if (ctx.aborted) {
+        result = StreamReadResult::Aborted;
+        break;
+      }
       if (ctx.readFailed) {
         result = StreamReadResult::ReadError;
         break;
@@ -791,6 +882,7 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
           result = StreamReadResult::WriteError;
           break;
         }
+        if (expectedCrc) crc = uzlib_crc32(outputBuffer, produced, crc);
       }
 
       if (status == InflateStatus::Done) {
@@ -801,7 +893,7 @@ StreamReadResult ZipFile::streamEntry(const FileStatSlim& fileStat, Print& out, 
           break;
         }
         LOG_DBG(TAG, "Decompressed %d bytes into %d bytes", deflatedDataSize, inflatedDataSize);
-        result = StreamReadResult::Success;
+        result = expectedCrc && ~crc != *expectedCrc ? StreamReadResult::ChecksumMismatch : StreamReadResult::Success;
         break;
       }
 

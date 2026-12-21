@@ -468,6 +468,33 @@ void check(bool condition, const char* message) {
 }  // namespace papyrix
 int main() {
   using namespace papyrix;
+  for (const auto back : {Event::buttonPress(Button::Back), Event::tap({10, 790}), Event{}}) {
+    EventQueue events;
+    OpenInput input;
+    Renderer renderer;
+    events.push(Event::buttonPress(Button::Power));
+    events.push(Event::system(EventType::BatteryLow));
+    for (int burst = 0; burst < 2; ++burst) {
+      while (events.push(Event::buttonRepeat(Button::Up))) {}
+      check(!input.drain(events, renderer) && events.empty(),
+            "directional repeats leave room for the next input poll");
+    }
+    if (back.type != EventType::None) {
+      check(events.push(back) && input.drain(events, renderer), "Back cancels opening after a full queue of repeats");
+      continue;
+    }
+    events.push(Event::buttonRelease(Button::Up));
+    events.push(Event::buttonRepeat(Button::Right));
+    check(!input.drain(events, renderer), "another directional hold does not cancel");
+    input.restore(events);
+    Event event;
+    check(events.pop(event) && event.type == EventType::ButtonPress && event.button == Button::Power &&
+          events.pop(event) && event.type == EventType::BatteryLow &&
+          events.pop(event) && event.type == EventType::ButtonRepeat && event.button == Button::Up &&
+          events.pop(event) && event.type == EventType::ButtonRelease &&
+          events.pop(event) && event.type == EventType::ButtonRepeat && event.button == Button::Right && events.empty(),
+          "successful open restores input in order with one chapter action per hold");
+  }
   for (auto type : {ContentType::Fb2, ContentType::Epub}) {
     for (bool parsed : {false, true}) {
       reset();
@@ -1254,7 +1281,7 @@ def main():
         reader_methods.append("void ReaderState::onPageRendered(")
     harness = HARNESS.replace("@BOOT@", "\n".join(block(boot, name) for name in boot_methods))
     bookmarks = (ROOT / "src/content/BookmarkManager.cpp").read_text()
-    reader_methods_code = block(bookmarks, "int BookmarkManager::findAt(")
+    reader_methods_code = block(reader, "struct OpenInput {") + ";\n" + block(bookmarks, "int BookmarkManager::findAt(")
     harness = harness.replace("@READER@", reader_methods_code + "\n" + "\n".join(block(reader, name) for name in reader_methods))
     navigation = (ROOT / "src/content/ReaderNavigation.cpp").read_text()
     harness = harness.replace("@PAGE_TURNS@", "\n".join(block(navigation, "ReaderNavigation::NavResult ReaderNavigation::" + name)

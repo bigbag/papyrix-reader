@@ -40,6 +40,7 @@ class Fb2 {
 
  private:
   std::string filepath;
+  std::string extractedPath_;
   std::string cachePath;
   std::string title;
   std::string author;
@@ -50,6 +51,7 @@ class Fb2 {
   size_t fileSize;
   uint32_t sourceFingerprint_ = 0;
   bool loaded;
+  bool cacheFull_ = false;
   std::vector<SectionOffset> sectionOffsets_;
   std::vector<uint8_t> omittedDepths_;
   std::vector<SectionOffset> introductions_;
@@ -90,7 +92,8 @@ class Fb2 {
 
   // Helper methods
   struct Scan;
-  bool parseXmlStream(bool* indexed = nullptr);
+  bool prepareArchive(const std::function<bool()>& shouldAbort, uint32_t reserveBytes);
+  bool parseXmlStream(bool* indexed, const std::function<bool()>& shouldAbort);
   bool scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::function<bool()>& shouldAbort = {}) const;
   void filterNestedSections();
   uint32_t rangeChecksum() const;
@@ -107,14 +110,15 @@ class Fb2 {
    * Load FB2 file (verify existence and parse metadata)
    * @return true on success
    */
-  bool load();
+  bool load(const std::function<bool()>& shouldAbort = {}, uint32_t reserveBytes = 0);
+  bool cacheFull() const { return cacheFull_; }
 
   /**
    * Load only metadata (title, author, language, cover ref) without scanning sections
-   * or generating section files. Uses cache when available.
+   * or generating section files. For archives, read only cached metadata.
    * @return true on success
    */
-  bool loadMetadataOnly();
+  bool loadMetadataOnly(const std::function<bool()>& shouldAbort = {});
 
   /**
    * Clear cached data
@@ -130,6 +134,7 @@ class Fb2 {
   // Path accessors
   const std::string& getCachePath() const { return cachePath; }
   const std::string& getPath() const { return filepath; }
+  const std::string& getSourcePath() const { return extractedPath_.empty() ? filepath : extractedPath_; }
   uint32_t sourceFingerprint() const { return sourceFingerprint_; }
   uint32_t layoutFingerprint() const { return sourceFingerprint_ ^ 0x46424C01u; }
   const char* xmlEncoding() const { return explicitEncoding_; }

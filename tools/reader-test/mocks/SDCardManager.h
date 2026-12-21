@@ -18,6 +18,12 @@ class SDCardManager {
 
   bool exists(const char* path) { return access(path, F_OK) == 0; }
   bool isMissing(const char* path) { return access(path, F_OK) != 0 && errno == ENOENT; }
+  void setStoragePath(const std::string& path) { storagePath_ = path; }
+  uint64_t freeBytes(uint64_t = 0) {
+    std::error_code error;
+    const auto space = std::filesystem::space(storagePath_, error);
+    return error ? 0 : space.available;
+  }
 
   FsFile open(const char* path, int mode = O_RDONLY) {
     FsFile file;
@@ -84,6 +90,9 @@ class SDCardManager {
     static SDCardManager instance;
     return instance;
   }
+
+ private:
+  std::string storagePath_ = ".";
 };
 
 #define SdMan SDCardManager::getInstance()

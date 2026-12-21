@@ -4,6 +4,7 @@
 #include <Bitmap.h>
 #include <Epub.h>
 #include <Fb2.h>
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HomeThumbnail.h>
 #include <I18n.h>
@@ -94,16 +95,18 @@ void HomeState::loadLastBook(Core& core) {
       // FB2: lightweight metadata-only load (no section scanning/file generation)
       papyrix::crashdebug::mark(papyrix::crashdebug::CrashPhase::HomeMetadataLoad);
       Fb2 fb2(savedPath, core.device.renderCacheDir());
-      if (fb2.loadMetadataOnly()) {
-        papyrix::crashdebug::clear();
+      const bool haveMetadata = fb2.loadMetadataOnly();
+      papyrix::crashdebug::clear();
+      if (haveMetadata || FsHelpers::isZippedFb2File(savedPath)) {
         view_.setBook(fb2.getTitle().c_str(), fb2.getAuthor().c_str(), savedPath);
         strncpy(core.buf.path, savedPath, sizeof(core.buf.path) - 1);
         core.buf.path[sizeof(core.buf.path) - 1] = '\0';
 
-        selectHomeImage(core.settings.showImages, home_thumbnail::pathForCache(fb2.getCachePath()),
-                        home_thumbnail::coverPathForCache(fb2.getCachePath()));
+        if (haveMetadata) {
+          selectHomeImage(core.settings.showImages, home_thumbnail::pathForCache(fb2.getCachePath()),
+                          home_thumbnail::coverPathForCache(fb2.getCachePath()));
+        }
       } else {
-        papyrix::crashdebug::clear();
         view_.clearBook();
       }
     } else {

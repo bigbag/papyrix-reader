@@ -4,12 +4,14 @@
 import argparse
 import hashlib
 import http.client
+import io
 import json
 import pathlib
 import socket
 import time
 import urllib.parse
 import uuid
+import zipfile
 
 
 MANIFEST_VERSION = 1
@@ -468,6 +470,14 @@ def run_web(args):
         web_case(manifest_path, manifest, args.host, args.port, args.timeout,
                  f"web-sample-{index}", filename, source=file_chunks(sample),
                  size=sample_size, sha256=sample_hash)
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr("nested/story.FB2", b"<FictionBook><body><section><p>Test</p></section></body></FictionBook>")
+    web_case(manifest_path, manifest, args.host, args.port, args.timeout,
+             "web-fb2-archive", f"{prefix}-archive.Fb2.ZIP", data=archive.getvalue())
+    web_case(manifest_path, manifest, args.host, args.port, args.timeout,
+             "web-ordinary-zip", f"{prefix}-ordinary.zip", data=archive.getvalue(), expect_success=False)
 
     web_case(manifest_path, manifest, args.host, args.port, args.timeout,
              "web-empty-txt", f"{prefix}-empty.txt", data=b"")

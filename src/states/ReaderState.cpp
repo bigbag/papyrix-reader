@@ -11,6 +11,7 @@
 #include <Fb2.h>
 #include <Fb2Parser.h>
 #include <FileFingerprint.h>
+#include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HomeThumbnail.h>
 #include <HtmlParser.h>
@@ -46,6 +47,7 @@
 #include "../core/ExitToUiTransition.h"
 #include "../core/StorageLimits.h"
 #include "../ui/Elements.h"
+#include "../ui/TouchLayout.h"
 #include "../ui/views/ReaderViews.h"
 #include "ThemeManager.h"
 
@@ -727,6 +729,37 @@ void ReaderState::backgroundCacheImpl(ContentParser& parser, const std::string& 
   }
 }
 
+struct OpenInput {
+  EventQueue deferred;
+  bool repeated = false;
+
+  bool drain(EventQueue& events, const GfxRenderer& renderer) {
+    Event event;
+    while (events.pop(event)) {
+      if (event.type == EventType::ButtonPress && event.button == Button::Back) return true;
+      if (event.type == EventType::Tap &&
+          ui::touch::readerRegionAt({event.touch.x, event.touch.y}, renderer.getScreenWidth(),
+                                    renderer.getScreenHeight()) == ui::touch::ReaderRegion::Back) {
+        return true;
+      }
+      // Keep the first repeat for chapter navigation.
+      if (event.type == EventType::ButtonRepeat) {
+        if (repeated) continue;
+        repeated = true;
+      } else if (event.type == EventType::ButtonRelease || event.type == EventType::ButtonCancel) {
+        repeated = false;
+      }
+      deferred.push(event);
+    }
+    return false;
+  }
+
+  void restore(EventQueue& events) {
+    Event event;
+    while (deferred.pop(event)) events.push(event);
+  }
+};
+
 ReaderState::ReaderState(GfxRenderer& renderer)
     : renderer_(renderer),
       xtcRenderer_(renderer),
@@ -793,10 +826,8 @@ void ReaderState::enter(Core& core) {
   sourceState_ =
       (transition.isValid() && transition.returnTo == ReturnTo::FILE_MANAGER) ? StateId::FileList : StateId::Home;
 
-  // Hard gate: refuse the book when free space drops below the open
-  // threshold. The update loop routes loadFailed_ with a message to
-  // ErrorState, so the book never opens and the warning stays visible.
-  if (!openBookAllowed(SdMan.freeBytes(kMinOpenBookFreeBytes))) {
+  // FB2 archives remove interrupted extractions before checking the same reserve.
+  if (!FsHelpers::isZippedFb2File(contentPath_) && !openBookAllowed(SdMan.freeBytes(kMinOpenBookFreeBytes))) {
     LOG_ERR(TAG, "Refuse book open: low SD space");
     snprintf(core.buf.text, sizeof(core.buf.text), "%s", tr(LOW_SPACE_WARNING));
     loadFailed_ = true;
@@ -829,13 +860,30 @@ void ReaderState::enter(Core& core) {
       break;
   }
 
-  // Open content using ContentHandle
-  auto result = core.content.open(contentPath_, core.device.renderCacheDir());
+  OpenInput openInput;
+  uint32_t lastInputPoll = millis() - 20;
+  auto result = core.content.open(contentPath_, core.device.renderCacheDir(), [&]() {
+    const uint32_t now = millis();
+    if (now - lastInputPoll < 20) return false;
+    lastInputPoll = now;
+    if (openInput.drain(core.events, renderer_)) return true;
+    inputManager.update();
+    core.input.poll();
+    return openInput.drain(core.events, renderer_);
+  });
+  if (result.err == Error::Cancelled) {
+    exitToUI(core);
+    return;
+  }
+  openInput.restore(core.events);
   if (!result.ok()) {
     LOG_ERR(TAG, "Failed to open content: %s", errorToString(result.err));
-    // Store error message for ErrorState to display
-    snprintf(core.buf.text, sizeof(core.buf.text), "Cannot open file:\n%s", errorToString(result.err));
-    loadFailed_ = true;  // Mark as failed for update() to transition to error state
+    if (result.err == Error::CacheFull) {
+      snprintf(core.buf.text, sizeof(core.buf.text), "%s", tr(LOW_SPACE_WARNING));
+    } else {
+      snprintf(core.buf.text, sizeof(core.buf.text), "Cannot open file:\n%s", errorToString(result.err));
+    }
+    loadFailed_ = true;
     return;
   }
 

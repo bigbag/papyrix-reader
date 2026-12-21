@@ -17,8 +17,10 @@
 #include <Logging.h>
 #include <RenderConfig.h>
 #include <Utf8.h>
+#include <ZipFile.h>
 #include <blocks/ImageBlock.h>
 #include <esp_heap_caps.h>
+#include <uzlib.h>
 
 #include <algorithm>
 
@@ -37,10 +39,48 @@ constexpr char kMetaCacheFile[] = "/meta.bin";
 constexpr char kImageIndex[] = "/images.idx";
 constexpr size_t kImageBuckets = 64;
 constexpr size_t kImageHeaderSize = (2 + kImageBuckets) * sizeof(uint32_t);
+// Limit a single expanded FB2 to 64 MiB.
+constexpr size_t kMaxExpandedFb2Bytes = 64 * 1024 * 1024;
 
 uint32_t bookFingerprint(const std::string& path) {
   const uint32_t fingerprint = papyrix::fileFingerprint(path.c_str());
   return fingerprint ? papyrix::fingerprintOrSession(fingerprint ^ 0x46423203u) : 0;
+}
+
+uint32_t identifyArchive(ZipFile::Entry& entry, const std::string& path, size_t& expandedSize,
+                         const std::function<bool()>& shouldAbort) {
+  if (!entry.openUniqueSuffix(".fb2", expandedSize, shouldAbort)) return 0;
+  if (!expandedSize || expandedSize > kMaxExpandedFb2Bytes) {
+    LOG_ERR(TAG, "Invalid expanded FB2 size: %zu bytes", expandedSize);
+    return 0;
+  }
+  const uint32_t archiveFingerprint = papyrix::fileFingerprint(path.c_str());
+  if (!archiveFingerprint) return 0;
+  using papyrix::file_fingerprint_detail::updateFnv1aValue;
+  const uint32_t fingerprint =
+      updateFnv1aValue(updateFnv1aValue(archiveFingerprint, entry.checksum()), static_cast<uint32_t>(expandedSize));
+  return fingerprint ? fingerprint : 1;
+}
+
+std::string archiveCopyPath(const std::string& cache, uint32_t fingerprint) {
+  return cache + "/" + papyrix::kFb2ArchiveCopyPrefix + std::to_string(fingerprint) + ".fb2";
+}
+
+StreamReadResult verifyCopy(FsFile& file, size_t remaining, uint32_t expected,
+                            const std::function<bool()>& shouldAbort) {
+  if (file.size() != remaining) return StreamReadResult::SizeMismatch;
+  uint32_t crc = UINT32_MAX;
+  uint8_t buffer[1024];
+  unsigned chunks = 0;
+  while (remaining) {
+    if (shouldAbort && shouldAbort()) return StreamReadResult::Aborted;
+    const size_t count = std::min(remaining, sizeof(buffer));
+    if (file.read(buffer, count) != static_cast<int>(count)) return StreamReadResult::ReadError;
+    crc = uzlib_crc32(buffer, count, crc);
+    remaining -= count;
+    if (++chunks % 16 == 0) delay(1);
+  }
+  return ~crc == expected ? StreamReadResult::Success : StreamReadResult::ChecksumMismatch;
 }
 
 size_t imageBucket(std::string_view id) { return std::hash<std::string_view>{}(id) % kImageBuckets; }
@@ -53,7 +93,8 @@ bool readImageIndexHeader(FsFile& file, uint32_t& fingerprint) {
 
 std::string bookStem(const std::string& path, size_t slash) {
   const auto start = slash == std::string::npos ? 0 : slash + 1;
-  const auto dot = path.rfind('.');
+  const char* extension = FsHelpers::filenameExtension(path);
+  const auto dot = extension ? static_cast<size_t>(extension - path.c_str()) : std::string::npos;
   return path.substr(start, dot != std::string::npos && dot > start ? dot - start : std::string::npos);
 }
 }  // namespace
@@ -91,11 +132,66 @@ struct Fb2::Scan {
   bool indexed = false;
 };
 
-bool Fb2::load() {
+bool Fb2::prepareArchive(const std::function<bool()>& shouldAbort, uint32_t reserveBytes) {
+  const auto pending = cachePath + papyrix::kFb2ArchiveTemp;
+  if (!papyrix::removeCacheFile(pending) || CoverHelpers::isAbortRequested(shouldAbort)) return false;
+
+  ZipFile::Entry entry(filepath);
+  size_t expandedSize;
+  sourceFingerprint_ = identifyArchive(entry, filepath, expandedSize, shouldAbort);
+  if (!sourceFingerprint_) return false;
+  auto path = archiveCopyPath(cachePath, sourceFingerprint_);
+  if (CoverHelpers::isAbortRequested(shouldAbort)) return false;
+  FsFile cached = SdMan.open(path.c_str());
+  const bool hadCache = !!cached;
+  bool reusable = false;
+  if (hadCache) {
+    const auto result = verifyCopy(cached, expandedSize, entry.checksum(), shouldAbort);
+    if (!cached.close() || result == StreamReadResult::Aborted || result == StreamReadResult::ReadError) return false;
+    reusable = result == StreamReadResult::Success;
+  } else if (!SdMan.isMissing(path.c_str())) {
+    return false;
+  }
+  if (!reusable) {
+    if ((hadCache && !papyrix::removeCacheFile(path)) ||
+        !SdMan.removeMatchingFiles(cachePath.c_str(), papyrix::isFb2ArchiveCopy)) {
+      return false;
+    }
+    setupCacheDir();
+  }
+  const uint64_t needed = static_cast<uint64_t>(reserveBytes) + (reusable ? 0 : expandedSize);
+  if (needed && SdMan.freeBytes(needed) < needed) {
+    cacheFull_ = true;
+    LOG_ERR(TAG, "Not enough free SD space for FB2 archive");
+    return false;
+  }
+  if (CoverHelpers::isAbortRequested(shouldAbort)) return false;
+  if (!reusable) {
+    FsFile output;
+    const bool complete = SdMan.openFileForWrite(TAG, pending, output) &&
+                          entry.read(output, 2048, nullptr, nullptr, shouldAbort) && output.sync();
+    const bool closed = output && output.close();
+    if (!complete || !closed || CoverHelpers::isAbortRequested(shouldAbort) ||
+        !SdMan.rename(pending.c_str(), path.c_str())) {
+      if (!papyrix::removeCacheFile(pending)) LOG_ERR(TAG, "Cannot remove incomplete FB2 copy");
+      return false;
+    }
+  }
+  extractedPath_ = std::move(path);
+  return true;
+}
+
+bool Fb2::load(const std::function<bool()>& shouldAbort, uint32_t reserveBytes) {
   LOG_INF(TAG, "Loading FB2: %s", filepath.c_str());
 
-  if (!SdMan.exists(filepath.c_str())) return false;
-  sourceFingerprint_ = papyrix::fingerprintOrSession(bookFingerprint(filepath));
+  loaded = false;
+  cacheFull_ = false;
+  if (FsHelpers::isZippedFb2File(filepath.c_str())) {
+    if (!prepareArchive(shouldAbort, reserveBytes)) return false;
+  } else {
+    if (!SdMan.exists(filepath.c_str())) return false;
+    sourceFingerprint_ = papyrix::fingerprintOrSession(bookFingerprint(filepath));
+  }
   const auto indexPath = cachePath + kImageIndex;
   FsFile index = SdMan.open(indexPath.c_str());
   uint32_t saved = 0;
@@ -124,9 +220,9 @@ bool Fb2::load() {
 
   const auto pending = indexPath + ".tmp";
   bool indexed = false;
-  if (!parseXmlStream(&indexed)) {
+  if (!parseXmlStream(&indexed, shouldAbort)) {
     SdMan.remove(pending.c_str());
-    LOG_ERR(TAG, "Failed to parse XML");
+    if (!CoverHelpers::isAbortRequested(shouldAbort)) LOG_ERR(TAG, "Failed to parse XML");
     return false;
   }
   if (!newCache && (!removeOldLayout() || (!sameSource && !papyrix::clearBookArtwork(cachePath)) ||
@@ -158,14 +254,28 @@ bool Fb2::load() {
   return true;
 }
 
-bool Fb2::loadMetadataOnly() {
+bool Fb2::loadMetadataOnly(const std::function<bool()>& shouldAbort) {
   LOG_INF(TAG, "Loading metadata only: %s", filepath.c_str());
 
+  bool sameSource = false;
+  if (FsHelpers::isZippedFb2File(filepath.c_str())) {
+    if (!SdMan.isMissing(metaCachePath().c_str())) {
+      ZipFile::Entry entry(filepath);
+      size_t expandedSize;
+      sourceFingerprint_ = identifyArchive(entry, filepath, expandedSize, shouldAbort);
+      if (sourceFingerprint_ && loadMetaCache(true, sameSource)) {
+        extractedPath_ = archiveCopyPath(cachePath, sourceFingerprint_);
+        return true;
+      }
+    }
+    title = bookStem(filepath, filepath.rfind('/'));
+    author.clear();
+    return false;
+  }
   sourceFingerprint_ = bookFingerprint(filepath);
   if (!sourceFingerprint_) return false;
-  bool sameSource = false;
   if (loadMetaCache(true, sameSource)) return true;
-  if (!parseXmlStream()) return false;
+  if (!parseXmlStream(nullptr, shouldAbort)) return false;
   if (!sameSource && !SdMan.isMissing(cachePath.c_str()) && !papyrix::clearBookArtwork(cachePath)) return false;
 
   saveMetaCache();
@@ -445,7 +555,7 @@ void XMLCALL Fb2::characterData(void* userData, const XML_Char* s, int len) {
   }
 }
 
-bool Fb2::parseXmlStream(bool* indexed) {
+bool Fb2::parseXmlStream(bool* indexed, const std::function<bool()>& shouldAbort) {
   LOG_INF(TAG, "Starting streaming XML parse");
 
   parentSections_.reset();
@@ -478,7 +588,7 @@ bool Fb2::parseXmlStream(bool* indexed) {
     scan.book = this;
     scan.metadataOnly = !indexed;
     scan.useDeclaration = useDeclaration;
-    if (!scanBook(scan, buffer, sizeof(buffer))) {
+    if (!scanBook(scan, buffer, sizeof(buffer), shouldAbort)) {
       if (useDeclaration || !scan.useDeclaration) return false;
       useDeclaration = true;
       parentSections_.reset();
@@ -494,7 +604,7 @@ bool Fb2::parseXmlStream(bool* indexed) {
 
 bool Fb2::scanBook(Scan& scan, uint8_t* buffer, size_t chunkSize, const std::function<bool()>& shouldAbort) const {
   FsFile file;
-  if (!SdMan.openFileForRead(TAG, filepath, file)) return false;
+  if (!SdMan.openFileForRead(TAG, getSourcePath(), file)) return false;
   int peekBytes = 0;
   if (scan.book) {
     scan.book->fileSize = file.size();
@@ -827,7 +937,7 @@ std::shared_ptr<ImageBlock> Fb2::loadImage(const std::string& id, const RenderCo
                     std::to_string(config.viewportWidth) + "x" + std::to_string(config.viewportHeight) + ".bmp";
   if (!SdMan.exists(path.c_str())) {
     FsFile source;
-    if (!SdMan.ensureDirectoryExists(dir.c_str()) || !SdMan.openFileForRead(TAG, filepath, source)) {
+    if (!SdMan.ensureDirectoryExists(dir.c_str()) || !SdMan.openFileForRead(TAG, getSourcePath(), source)) {
       retry = true;
       return nullptr;
     }
@@ -874,7 +984,7 @@ bool Fb2::extractEmbeddedCover(const std::string& outputPath, const std::functio
   if (CoverHelpers::isAbortRequested(shouldAbort) || coverRef.empty() || coverBinaryOffset_ < 0) return false;
 
   FsFile fb2File;
-  if (!SdMan.openFileForRead("FB2", filepath, fb2File)) {
+  if (!SdMan.openFileForRead("FB2", getSourcePath(), fb2File)) {
     if (transientFailure) *transientFailure = true;
     return false;
   }
@@ -1161,7 +1271,7 @@ size_t Fb2::readContent(uint8_t* buffer, size_t offset, size_t length) const {
   }
 
   FsFile file;
-  if (!SdMan.openFileForRead("FB2", filepath, file)) {
+  if (!SdMan.openFileForRead("FB2", getSourcePath(), file)) {
     return 0;
   }
 

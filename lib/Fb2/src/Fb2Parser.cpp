@@ -235,8 +235,8 @@ bool Fb2Parser::parsePages(const std::function<void(std::unique_ptr<Page>)>& onP
   } else {
     if (resumeFile_) resumeFile_.close();
 
-    if (!SdMan.openFileForRead(TAG, book_.getPath(), resumeFile_)) {
-      LOG_ERR(TAG, "Failed to open file: %s", book_.getPath().c_str());
+    if (!SdMan.openFileForRead(TAG, book_.getSourcePath(), resumeFile_)) {
+      LOG_ERR(TAG, "Failed to open file: %s", book_.getSourcePath().c_str());
       return false;
     }
 

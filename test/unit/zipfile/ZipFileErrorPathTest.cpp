@@ -32,6 +32,7 @@
 std::vector<uint8_t> createMinimalZip();
 std::vector<uint8_t> createStoredZip(const std::string& name, const std::string& contents);
 std::vector<uint8_t> createDeflatedZip(const std::string& name, uint32_t inflatedSize = 1040);
+std::vector<uint8_t> createDeflatedZipForUniqueMember(const std::vector<uint8_t>& deflate, uint32_t checksum);
 std::vector<uint8_t> createZipWithInvalidOffset(const char* name);
 std::vector<uint8_t> createZipWithUnsupportedCompression(const char* name);
 std::vector<uint8_t> createZipWithNamedEntries(const std::vector<std::pair<std::string, uint32_t>>& entries);
@@ -78,6 +79,30 @@ class MockPrint : public Print {
 
 int main() {
   TestUtils::TestRunner runner("ZipFileErrorPath");
+
+  {
+    SdMan.reset();
+    // A raw deflate stream can contain many empty blocks before it emits data.
+    std::vector<uint8_t> deflate;
+    for (int i = 0; i < 1024; ++i) deflate.insert(deflate.end(), {0, 0, 0, 0xff, 0xff});
+    deflate.insert(deflate.end(), {1, 1, 0, 0xfe, 0xff, 'x'});
+    constexpr uint32_t checksumOfX = 0x8cdc1683;
+    SdMan.setFileData("/padded.zip", createDeflatedZipForUniqueMember(deflate, checksumOfX));
+    ZipFile::Entry entry("/padded.zip");
+    size_t size = 0;
+    MockPrint output;
+    const bool opened = entry.openUniqueSuffix(".fb2", size);
+    const size_t firstRead = gMockBufferReadCalls;
+    bool aborted = false;
+    const bool read = entry.read(output, 64, nullptr, nullptr, [&] {
+      return aborted = gMockBufferReadCalls - firstRead >= 8;
+    });
+    runner.expectTrue(opened && size == 1 && !read && aborted && output.data().empty(),
+                      "Cancel while deflate consumes input but emits no bytes");
+    runner.expectTrue(entry.openUniqueSuffix(".fb2", size) && entry.read(output, 64, nullptr, nullptr, {}) &&
+                          std::string(output.data().begin(), output.data().end()) == "x",
+                      "The same deflate stream reads normally after an interrupted attempt");
+  }
 
   for (unsigned length : {1002u, 1003u, 1024u, 65535u}) {
     SdMan.reset();
@@ -914,7 +939,7 @@ std::vector<uint8_t> createMinimalZip() {
 namespace {
 
 std::vector<uint8_t> createSingleEntryZip(const std::string& name, const uint8_t* compressed, size_t compressedSize,
-                                          uint32_t inflatedSize, uint16_t method) {
+                                          uint32_t inflatedSize, uint16_t method, uint32_t checksum = 0) {
   std::vector<uint8_t> data;
   const auto u16 = [&data](uint16_t value) {
     data.push_back(static_cast<uint8_t>(value));
@@ -934,7 +959,7 @@ std::vector<uint8_t> createSingleEntryZip(const std::string& name, const uint8_t
   u16(method);
   u16(0);
   u16(0);
-  u32(0);
+  u32(checksum);
   u32(static_cast<uint32_t>(compressedSize));
   u32(inflatedSize);
   u16(static_cast<uint16_t>(name.size()));
@@ -950,7 +975,7 @@ std::vector<uint8_t> createSingleEntryZip(const std::string& name, const uint8_t
   u16(method);
   u16(0);
   u16(0);
-  u32(0);
+  u32(checksum);
   u32(static_cast<uint32_t>(compressedSize));
   u32(inflatedSize);
   u16(static_cast<uint16_t>(name.size()));
@@ -983,6 +1008,10 @@ std::vector<uint8_t> createStoredZip(const std::string& name, const std::string&
 
 std::vector<uint8_t> createDeflatedZip(const std::string& name, uint32_t inflatedSize) {
   return createSingleEntryZip(name, LARGE_DEFLATED, sizeof(LARGE_DEFLATED), inflatedSize, 8);
+}
+
+std::vector<uint8_t> createDeflatedZipForUniqueMember(const std::vector<uint8_t>& deflate, uint32_t checksum) {
+  return createSingleEntryZip("nested/book.Fb2", deflate.data(), deflate.size(), 1, 8, checksum);
 }
 
 std::vector<uint8_t> createZipWithInvalidOffset(const char* name) {

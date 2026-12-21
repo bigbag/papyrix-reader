@@ -111,6 +111,17 @@ int main() {
   runner.expectTrue(SdMan.getWrittenData(rebuiltPath).size() > 10, "replacement index is complete");
 
   index.close();
+  SdMan.registerDirectory("/formats", {{"Archive.FB2.ZIP", false}, {"Archive.zip", false}, {"Book.fb2", false}});
+  const auto previousFilter = [](const char* name, bool isDir) {
+    return acceptBook(name, isDir) && !FsHelpers::hasExtension(name, ".zip");
+  };
+  runner.expectTrue(index.open("/formats", previousFilter) && index.findRowByName("Archive.FB2.ZIP") == SIZE_MAX,
+                    "Seed the index with the previous format filter");
+  index.close();
+  runner.expectTrue(index.open("/formats", acceptBook) && index.findRowByName("Archive.FB2.ZIP") != SIZE_MAX &&
+                        index.findRowByName("Archive.zip") == SIZE_MAX, "Refresh the library index for FB2 archives only");
+
+  index.close();
   SdMan.registerDirectory("/large", makeEntries(1001));
   runner.expectTrue(index.open("/large", acceptBook), "builds an index past 1000 books");
   runner.expectEq(size_t(1003), index.size(), "large index counts books and folders but not ignored entries");

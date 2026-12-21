@@ -10,6 +10,7 @@
 #include <SDCardManager.h>
 #include <platform_stubs.h>
 
+#include <core/StorageLimits.h>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -329,6 +330,145 @@ int main() {
     runner.expectTrue(SdMan.exists(c.path) && SdMan.exists(dir + "/progress.bin.bak") &&
                           SdMan.exists(dir + "/bookmarks.txt") && SdMan.exists(dir + "/custom.txt"),
                       label + ": retain source and user files");
+  }
+
+  {
+    SdMan.reset();
+    constexpr auto path = "/books/story.Fb2.ZiP";
+    auto xml = buildFb2();
+    xml.insert(xml.find("</title-info>"), "<coverpage><image l:href='#art'/></coverpage>");
+    xml.insert(xml.find("</FictionBook>"), "<binary id='art' content-type='image/png'>Y292ZXI=</binary>");
+    const auto archive = buildStoredZip({{"__MACOSX/nested/._Story.fb2", "metadata"}, {"readme.txt", "details"},
+                                         {"../" + std::string(300, 'a') + "/Story.FB2", xml}});
+    SdMan.registerFile(path, archive);
+    SdMan.registerFile("/books/story.bmp", build24bpp(48, 24));
+    Fb2 metadata(path, "/cache");
+    runner.expectTrue(!metadata.loadMetadataOnly() && SdMan.writtenFilePaths().empty(),
+                      "Home does not extract an archive that the reader has not opened");
+    papyrix::ContentHandle handle;
+    if (handle.open(path, "/cache").ok()) {
+      const auto* book = handle.asFb2()->getFb2();
+      const auto dir = book->getCachePath();
+      const auto src = book->getSourcePath();
+      const auto oldId = book->sourceFingerprint();
+      const auto cover = handle.generateCover(true);
+      runner.expectTrue(book->getPath() == path && src.find(dir + "/") == 0 && !SdMan.exists("/Story.FB2") &&
+                            SdMan.getWrittenData(src) == xml && book->getSectionCount() == 1,
+                        "Only the cache receives the expanded book; the archive remains its identity");
+      runner.expectTrue(metadata.loadMetadataOnly() && metadata.getTitle() == "FB2 Book",
+                        "Home reuses metadata for the nested FB2 archive");
+      runner.expectTrue(!cover.empty() && home_thumbnail::validateCover(cover),
+                        "Use a cover named after the archive without either extension");
+      runner.expectTrue(book->extractEmbeddedCover("/zipped-cover.png") &&
+                            SdMan.getWrittenData("/zipped-cover.png") == "cover",
+                        "Embedded cover reads bytes from the extracted XML");
+      SdMan.remove(cover.c_str());
+      runner.expectTrue(metadata.generateCoverBmp(true) && home_thumbnail::validateCover(cover) &&
+                            metadata.extractEmbeddedCover("/sleep-cover.png") &&
+                            SdMan.getWrittenData("/sleep-cover.png") == "cover",
+                        "Sleep can regenerate a missing cover from cached archive data");
+      handle.close();
+
+      SdMan.setFreeBytes(papyrix::kMinOpenBookFreeBytes);
+      runner.expectTrue(handle.open(path, "/cache").ok() && handle.asFb2()->getFb2()->sourceFingerprint() == oldId,
+                        "An unchanged archive needs no second extraction");
+      handle.close();
+      SdMan.setFreeBytes(UINT64_MAX);
+      SdMan.registerFile(src, std::string(xml.size(), 'x'));
+      runner.expectTrue(handle.open(path, "/cache").ok() && SdMan.getWrittenData(src) == xml,
+                        "Rebuild a damaged copy even when the size has not changed");
+      handle.close();
+      const auto pending = dir + "/.source.fb2.tmp";
+      SdMan.registerFile(pending, "interrupted");
+      SdMan.registerFile(dir + "/progress.bin", "last read");
+      SdMan.registerFile(dir + "/bookmarks.bin", "saved");
+      SdMan.registerFile(dir + "/metrics.bin", "stale counts");
+      auto replacement = xml;
+      replacement.replace(replacement.find("FB2 Book"), 8, "New Book");
+      SdMan.registerFile(path, buildStoredZip(
+                                   {{"readme.txt", "details"}, {"../" + std::string(300, 'a') + "/Story.FB2", replacement}}));
+      Fb2 updated(path, "/cache");
+      runner.expectTrue(!updated.loadMetadataOnly() && updated.getTitle() == "story" && SdMan.exists(src),
+                        "A replaced archive no longer authorizes the previous Home title or cover");
+      runner.expectTrue(handle.open(path, "/cache").ok() && !SdMan.exists(dir + "/metrics.bin") &&
+                            !SdMan.exists(src) && !SdMan.exists(pending) && !SdMan.exists(cover),
+                        "Reopening a replacement invalidates old extracted data, artwork, and page counts");
+      const auto updatedSource = handle.asFb2() ? handle.asFb2()->getFb2()->getSourcePath() : std::string{};
+      runner.expectTrue(updated.loadMetadataOnly() && updated.getTitle() == "New Book" &&
+                            updated.sourceFingerprint() != oldId, "Home uses the new cached metadata");
+      handle.close();
+      runner.expectTrue(papyrix::clearBookCache(path, "/cache") && !SdMan.exists(updatedSource) &&
+                            SdMan.exists(path) && SdMan.exists(dir + "/progress.bin") &&
+                            SdMan.exists(dir + "/bookmarks.bin"), "Clear derived ZIP data without losing reader state");
+    } else {
+      runner.expectTrue(false, "Content dispatch opens the FB2 archive");
+    }
+  }
+  {
+    SdMan.reset();
+    constexpr auto path = "/books/invalid.fb2.zip";
+    const auto xml = buildFb2();
+    for (const auto& entries : {std::vector<ZipEntry>{{"readme.txt", "details"}},
+                               std::vector<ZipEntry>{{"book.fb2", xml}, {"book.fb2", xml}},
+                               std::vector<ZipEntry>{{"book.fb2", xml}, {std::string(300, 'a') + ".Fb2", xml}}}) {
+      SdMan.registerFile(path, buildStoredZip(entries));
+      Fb2 book(path, "/cache");
+      runner.expectTrue(!book.load() && SdMan.writtenFilePaths().empty(),
+                        "Reject missing or ambiguous FB2 members before writing");
+    }
+    const auto valid = buildStoredZip({{"book.fb2", xml}});
+    auto corrupt = valid;
+    corrupt[30 + sizeof("book.fb2") - 1 + xml.find("FB2 Book")] = 'X';
+    SdMan.registerFile(path, corrupt);
+    Fb2 book(path, "/cache");
+    runner.expectTrue(!book.load() && SdMan.writtenFilePaths().empty(),
+                      "Reject a changed member even when its XML and length remain valid");
+    SdMan.registerFile(path, valid);
+    SdMan.setFreeBytes(xml.size() - 1);
+    runner.expectTrue(!book.load() && SdMan.writtenFilePaths().empty(), "Do not start extraction without space");
+    SdMan.setFreeBytes(UINT64_MAX);
+    const auto pending = book.getCachePath() + "/.source.fb2.tmp";
+    SdMan.setPathWriteLimit(pending, xml.size() - 1);
+    runner.expectTrue(!book.load() && SdMan.writtenFilePaths().empty(), "Remove an incomplete copy after a short write");
+    SdMan.clearPathWriteLimit(pending);
+    SdMan.setRenameFailOnCall(1);
+    runner.expectTrue(!book.load() && SdMan.writtenFilePaths().empty(), "Remove staging data if publication fails");
+    SdMan.setRenameFailOnCall(0);
+    runner.expectTrue(book.load() && book.getTitle() == "FB2 Book", "Retry extraction after a write failure");
+  }
+  {
+    SdMan.reset();
+    constexpr auto path = "/books/cancel.fb2.zip";
+    auto xml = buildFb2();
+    xml.insert(xml.find("<body>"), "<!--" + std::string(24 * 1024, 'x') + "-->");
+    SdMan.registerFile(path, buildStoredZip({{"book.fb2", xml}}));
+    papyrix::ContentHandle handle;
+    const auto pending = Fb2(path, "/cache").getCachePath() + "/.source.fb2.tmp";
+    const auto result = handle.open(path, "/cache", [&] { return !SdMan.getWrittenData(pending).empty(); });
+    runner.expectTrue(result.err == papyrix::Error::Cancelled && !handle.isOpen() &&
+                          SdMan.writtenFilePaths().empty(), "Cancel during extraction without publishing partial data");
+    Fb2 home(path, "/cache");
+    runner.expectTrue(!home.loadMetadataOnly() && SdMan.writtenFilePaths().empty(),
+                      "The Home metadata lookup does not restart a cancelled extraction");
+    runner.expectTrue(handle.open(path, "/cache").ok(), "Retry after cancelling extraction");
+  }
+  {
+    SdMan.reset();
+    constexpr auto path = "/books/reserve.fb2.zip";
+    const auto xml = buildFb2();
+    SdMan.registerFile(path, buildStoredZip({{"book.fb2", xml}}));
+    const auto pending = Fb2(path, "/cache").getCachePath() + "/.source.fb2.tmp";
+    papyrix::ContentHandle handle;
+    SdMan.setFreeBytes(papyrix::kMinOpenBookFreeBytes + xml.size() - 1);
+    runner.expectTrue(handle.open(path, "/cache").err == papyrix::Error::CacheFull && SdMan.writtenFilePaths().empty(),
+                      "Do not consume the reader's free-space reserve for the extracted book");
+    SdMan.setFreeBytes(papyrix::kMinOpenBookFreeBytes + xml.size());
+    runner.expectTrue(handle.open(path, "/cache").ok(), "Extract when free space covers the book and the reserve");
+    handle.close();
+    SdMan.registerFile(pending, "interrupted");
+    SdMan.setFreeBytes(papyrix::kMinOpenBookFreeBytes - 1);
+    runner.expectTrue(handle.open(path, "/cache").err == papyrix::Error::CacheFull && !SdMan.exists(pending),
+                      "Remove interrupted staging even when the pre-open reserve is not met");
   }
 
   {

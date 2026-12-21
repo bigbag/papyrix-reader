@@ -23,6 +23,8 @@ class SDCardManager {
   papyrix::sd::StartupError startupError() const { return papyrix::sd::StartupError::None; }
   void end() {}
   bool ready() const { return true; }
+  uint64_t freeBytes(uint64_t = 0) { return freeBytes_; }
+  void setFreeBytes(uint64_t bytes) { freeBytes_ = bytes; }
 
   void registerFile(const std::string& path, const std::string& data) {
     files_[path] = data;
@@ -83,6 +85,7 @@ class SDCardManager {
     writtenFiles_.clear();
     directories_.clear();
     modifyDateTimes_.clear();
+    freeBytes_ = UINT64_MAX;
     existsFailPath_.clear();
     openFailCount_ = 0;
     directoryReadFailurePath_.clear();
@@ -460,6 +463,7 @@ class SDCardManager {
   std::map<std::string, std::shared_ptr<std::string>> writtenFiles_;
   std::map<std::string, std::vector<MockDirectoryEntry>> directories_;
   std::map<std::string, std::pair<uint16_t, uint16_t>> modifyDateTimes_;
+  uint64_t freeBytes_ = UINT64_MAX;
   std::map<std::string, size_t> pathWriteLimits_;
   std::map<std::string, int> pathWriteOpenFailures_;
   std::map<std::string, bool> pathSyncResults_;

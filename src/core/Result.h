@@ -29,6 +29,7 @@ enum class Error : uint8_t {
   InvalidOperation,
   IOError,
   Timeout,
+  Cancelled,
 };
 
 template <typename T>

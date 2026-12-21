@@ -209,35 +209,13 @@ size_t FileListState::findEntryByName(const char* name) {
 }
 
 bool FileListState::acceptEntry(const char* name, bool isDir) {
-  return name && !isHidden(name) && (isDir || isSupportedFile(name));
+  return name && !isHidden(name) && (isDir || FsHelpers::isSupportedBookFile(name) || FsHelpers::isImageFile(name));
 }
 
 bool FileListState::isHidden(const char* name) {
   if (name[0] == '.') return true;
   if (FsHelpers::isHiddenFsItem(name)) return true;
   if (strncmp(name, "FOUND.", 6) == 0) return true;
-  return false;
-}
-
-bool FileListState::isSupportedFile(const char* name) {
-  if (FsHelpers::isImageFile(name)) return true;
-
-  const char* ext = strrchr(name, '.');
-  if (!ext) return false;
-  ext++;  // Skip the dot
-
-  // Case-insensitive extension check (matches ContentTypes.cpp)
-  if (strcasecmp(ext, "epub") == 0) return true;
-  if (strcasecmp(ext, "xtc") == 0) return true;
-  if (strcasecmp(ext, "xtch") == 0) return true;
-  if (strcasecmp(ext, "xtg") == 0) return true;
-  if (strcasecmp(ext, "xth") == 0) return true;
-  if (strcasecmp(ext, "txt") == 0) return true;
-  if (strcasecmp(ext, "md") == 0) return true;
-  if (strcasecmp(ext, "markdown") == 0) return true;
-  if (strcasecmp(ext, "fb2") == 0) return true;
-  if (strcasecmp(ext, "html") == 0) return true;
-  if (strcasecmp(ext, "htm") == 0) return true;
   return false;
 }
 

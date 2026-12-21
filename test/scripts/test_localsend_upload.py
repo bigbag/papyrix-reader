@@ -172,6 +172,7 @@ def main():
         subprocess.run([
             os.environ.get("CXX", "c++"), "-std=c++17",
             f"-I{ROOT / 'test/mocks'}", f"-I{ROOT / 'lib/Memory/src'}",
+            f"-I{ROOT / 'lib/FsHelpers/src'}",
             f"-I{ROOT / 'lib/Localsend/src'}", str(cpp),
             str(ROOT / "lib/Localsend/src/LocalsendService.cpp"),
             str(ROOT / "lib/Localsend/src/LocalsendHttp.cpp"), "-o", str(binary),

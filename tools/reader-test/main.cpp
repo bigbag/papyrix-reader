@@ -52,7 +52,7 @@ static ContentType detectType(const std::string& path) {
   if (FsHelpers::hasExtension(path, ".epub")) return EPUB;
   if (FsHelpers::hasExtension(path, ".md") || FsHelpers::hasExtension(path, ".markdown")) return MARKDOWN;
   if (FsHelpers::hasExtension(path, ".txt")) return TXT_FILE;
-  if (FsHelpers::hasExtension(path, ".fb2")) return FB2_FILE;
+  if (FsHelpers::isFb2File(path)) return FB2_FILE;
   if (FsHelpers::hasExtension(path, ".html") || FsHelpers::hasExtension(path, ".htm")) return HTML_FILE;
   return UNKNOWN;
 }
@@ -197,7 +197,7 @@ static int checkThumbnailMockScenarios() {
 }
 
 static void usage() {
-  fprintf(stderr, "Usage: reader-test [--dump] [--batch N] [--cold-extend] [--no-statusbar] [--font DIR] [--cjk-font PATH] <file.epub|.md|.txt|.fb2|.html|.htm> [output_dir]\n");
+  fprintf(stderr, "Usage: reader-test [--dump] [--batch N] [--cold-extend] [--no-statusbar] [--font DIR] [--cjk-font PATH] <file.epub|.md|.txt|.fb2|.fb2.zip|.html|.htm> [output_dir]\n");
   fprintf(stderr, "       reader-test --cache-dump <cache_dir>\n");
   fprintf(stderr, "  --dump           Print parsed text content of each page\n");
   fprintf(stderr, "  --batch N        Cache N pages per batch (default: 5, matching device)\n");
@@ -364,6 +364,7 @@ int main(int argc, char* argv[]) {
   config.hyphenation = true;  // Enable hyphenation (matches default device setting)
 
   mkdirRecursive(outputDir);
+  SdMan.setStoragePath(outputDir);
 
   if (type == EPUB) {
     auto epub = std::make_shared<Epub>(filepath, outputDir);

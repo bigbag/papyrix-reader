@@ -4,16 +4,22 @@
 
 #include <cstring>
 
+#include "../core/StorageLimits.h"
+
 namespace papyrix {
 
-Result<void> Fb2Provider::open(const char* path, const char* cacheDir) {
+Result<void> Fb2Provider::open(const char* path, const char* cacheDir, const std::function<bool()>& shouldAbort) {
   close();
 
   fb2.reset(new Fb2(path, cacheDir));
 
-  if (!fb2->load()) {
+  bool cancelled = false;
+  std::function<bool()> abort;
+  if (shouldAbort) abort = [&] { return cancelled || (cancelled = shouldAbort()); };
+  if (!fb2->load(abort, kMinOpenBookFreeBytes)) {
+    const auto error = fb2->cacheFull() ? Error::CacheFull : Error::ParseFailed;
     fb2.reset();
-    return ErrVoid(Error::ParseFailed);
+    return ErrVoid(cancelled ? Error::Cancelled : error);
   }
 
   // Populate metadata

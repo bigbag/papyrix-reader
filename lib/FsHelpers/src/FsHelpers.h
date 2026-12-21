@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 class FsHelpers {
  public:
@@ -48,6 +49,12 @@ class FsHelpers {
 
   static inline bool hasExtension(const std::string& path, const char* ext) { return hasExtension(path.c_str(), ext); }
 
+  static inline const char* filenameExtension(std::string_view name) {
+    if (const char* zipped = zippedFb2Extension(name)) return zipped;
+    const auto dot = name.rfind('.');
+    return dot == name.npos ? nullptr : name.data() + dot;
+  }
+
   // Image formats
   static inline bool isJpegFile(const char* path) { return hasExtension(path, ".jpg") || hasExtension(path, ".jpeg"); }
   static inline bool isJpegFile(const std::string& path) { return isJpegFile(path.c_str()); }
@@ -79,7 +86,8 @@ class FsHelpers {
   }
   static inline bool isMarkdownFile(const std::string& path) { return isMarkdownFile(path.c_str()); }
 
-  static inline bool isFb2File(const char* path) { return hasExtension(path, ".fb2"); }
+  static inline bool isZippedFb2File(const char* path) { return path && zippedFb2Extension(path); }
+  static inline bool isFb2File(const char* path) { return hasExtension(path, ".fb2") || isZippedFb2File(path); }
   static inline bool isFb2File(const std::string& path) { return isFb2File(path.c_str()); }
 
   static inline bool isHtmlFile(const char* path) { return hasExtension(path, ".html") || hasExtension(path, ".htm"); }
@@ -90,4 +98,13 @@ class FsHelpers {
            isHtmlFile(path);
   }
   static inline bool isSupportedBookFile(const std::string& path) { return isSupportedBookFile(path.c_str()); }
+
+ private:
+  static inline const char* zippedFb2Extension(std::string_view name) {
+    constexpr char suffix[] = ".fb2.zip";
+    constexpr size_t size = sizeof(suffix) - 1;
+    if (name.size() < size) return nullptr;
+    const char* tail = name.data() + name.size() - size;
+    return strncasecmp(tail, suffix, size) == 0 ? tail : nullptr;
+  }
 };

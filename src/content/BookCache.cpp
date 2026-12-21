@@ -2,6 +2,7 @@
 
 #include <BookCacheFiles.h>
 #include <Epub.h>
+#include <FsHelpers.h>
 
 #include "ContentTypes.h"
 
@@ -38,6 +39,9 @@ bool clearBookCache(const char* path, const char* cacheRoot) {
   if (type == ContentType::Html && !removeCacheFile(dir + "/.norm_tmp.html")) return false;
   if (!removeBookLayout(dir, type == ContentType::Fb2)) return false;
   if (type == ContentType::Fb2) {
+    if (FsHelpers::isZippedFb2File(path) &&
+        (!removeCacheFile(dir + kFb2ArchiveTemp) || !SdMan.removeMatchingFiles(dir.c_str(), isFb2ArchiveCopy)))
+      return false;
     for (const char* name : {"/.section_cache_v2", "/meta.bin", "/images.idx", "/images.idx.tmp"}) {
       if (!removeCacheFile(dir + name)) return false;
     }

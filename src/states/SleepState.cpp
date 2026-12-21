@@ -213,7 +213,8 @@ void SleepState::renderCoverSleepScreen(Core& core) const {
     }
   } else if (FsHelpers::isFb2File(bookPath)) {
     Fb2 fb2(bookPath, cacheDir);
-    if (fb2.load() && fb2.generateCoverBmp(true)) {
+    const bool ready = FsHelpers::isZippedFb2File(bookPath) ? fb2.loadMetadataOnly() : fb2.load();
+    if (ready && fb2.generateCoverBmp(true)) {
       coverBmpPath = fb2.getCoverBmpPath();
     }
   } else if (FsHelpers::isHtmlFile(bookPath)) {

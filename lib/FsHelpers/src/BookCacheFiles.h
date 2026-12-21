@@ -26,6 +26,17 @@ inline bool isFb2SectionCopy(std::string_view name) {
   return end != 0 && end != name.npos && name.substr(end) == ".fb2";
 }
 
+inline constexpr char kFb2ArchiveTemp[] = "/.source.fb2.tmp";
+inline constexpr char kFb2ArchiveCopyPrefix[] = ".source-";
+
+inline bool isFb2ArchiveCopy(std::string_view name) {
+  constexpr size_t prefixLength = sizeof(kFb2ArchiveCopyPrefix) - 1;
+  if (name.substr(0, prefixLength) != kFb2ArchiveCopyPrefix) return false;
+  name.remove_prefix(prefixLength);
+  const auto end = name.find_first_not_of("0123456789");
+  return end != 0 && end != name.npos && name.substr(end) == ".fb2";
+}
+
 inline bool removeBookLayout(const std::string& dir, bool fb2) {
   if (fb2 && !removeCacheFile(dir + "/metrics.bin")) return false;
   return SdMan.removeMatchingFiles(dir.c_str(), [fb2](std::string_view name) {

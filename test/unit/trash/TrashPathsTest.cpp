@@ -70,6 +70,9 @@ int main() {
   t.expectTrue(papyrix::trash::buildCandidate(path, sizeof(path), "/trash", "Book.epub", 2),
                "builds suffixed candidate");
   t.expectEqual(std::string(path), std::string("/trash/Book (2).epub"), "suffix precedes extension");
+  t.expectTrue(papyrix::trash::buildCandidate(path, sizeof(path), "/trash", "Archive.Fb2.ZIP", 2),
+               "builds suffixed archive candidate");
+  t.expectEqual(std::string(path), std::string("/trash/Archive (2).Fb2.ZIP"), "keep the FB2 archive visible");
 
   t.expectTrue(papyrix::trash::buildCandidate(path, sizeof(path), "/trash", "README", 3),
                "builds no-extension candidate");

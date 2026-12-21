@@ -25,7 +25,7 @@ struct Fb2Provider {
   Fb2Provider(Fb2Provider&&) = default;
   Fb2Provider& operator=(Fb2Provider&&) = default;
 
-  Result<void> open(const char* path, const char* cacheDir);
+  Result<void> open(const char* path, const char* cacheDir, const std::function<bool()>& shouldAbort = {});
   void close();
 
   uint32_t pageCount() const;

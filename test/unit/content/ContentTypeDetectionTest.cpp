@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "ContentTypes.h"
+#include <FsHelpers.h>
 
 namespace papyrix {
 const char* errorToString(Error) { return ""; }
@@ -19,6 +20,8 @@ int main() {
                   "fb2 detected");
   runner.expectEq(uint8_t(papyrix::ContentType::Txt), uint8_t(papyrix::detectContentType("/books/test.txt")),
                   "txt detected");
+  runner.expectTrue(papyrix::detectContentType("/books/test.TeXt") == papyrix::ContentType::Txt,
+                    "reader accepts the same text extension as the library");
   runner.expectEq(uint8_t(papyrix::ContentType::Markdown), uint8_t(papyrix::detectContentType("/books/test.md")),
                   "md detected");
   runner.expectEq(uint8_t(papyrix::ContentType::Html), uint8_t(papyrix::detectContentType("/books/test.html")),
@@ -43,6 +46,15 @@ int main() {
                   "EPUB uppercase");
   runner.expectEq(uint8_t(papyrix::ContentType::Fb2), uint8_t(papyrix::detectContentType("/books/book.Fb2")),
                   "Fb2 mixed case");
+  for (const char* path : {"/books/story.fb2.zip", "/books.v2/BOOK.Fb2.ZIP"}) {
+    runner.expectTrue(papyrix::detectContentType(path) == papyrix::ContentType::Fb2 &&
+                          FsHelpers::isSupportedBookFile(path), "FB2 archives open and can be uploaded");
+  }
+  for (const char* path : {"/books/story.zip", "/books/directory.fb2/story.zip", "/story.fb2.zip.txt"}) {
+    runner.expectFalse(FsHelpers::isFb2File(path), "Only the compound suffix identifies an FB2 archive");
+  }
+  runner.expectTrue(papyrix::detectContentType("/books/story.zip") == papyrix::ContentType::None &&
+                        !FsHelpers::isSupportedBookFile("/books/story.zip"), "Do not open or upload arbitrary ZIPs");
 
   // === Invalid / missing extension ===
 

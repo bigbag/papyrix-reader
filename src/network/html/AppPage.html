@@ -266,7 +266,7 @@ var booksPath = '/';
 var fontsPath = '/config/fonts';
 
 var TAB_CFG = {
-  books:  {base:'/',             accept:'.epub,.fb2,.xtc,.xtch,.xtg,.xth,.txt,.text,.md,.markdown,.html,.htm,.jpg,.jpeg,.png,.bmp', browsable:true},
+  books:  {base:'/',             accept:'.epub,.fb2,.fb2.zip,.xtc,.xtch,.xtg,.xth,.txt,.text,.md,.markdown,.html,.htm,.jpg,.jpeg,.png,.bmp', browsable:true},
   sleep:  {base:'/sleep',        accept:'.bmp', browsable:false},
   fonts:  {base:'/config/fonts', accept:'.epdfont,.bin', browsable:true},
   themes: {base:'/config/themes',accept:'.theme', browsable:false}
@@ -461,9 +461,10 @@ function openUpload(tab){
   uploadForTab=tab;
   var cfg=TAB_CFG[tab];
   document.getElementById('uploadTitle').textContent='Upload to '+tab.charAt(0).toUpperCase()+tab.slice(1);
-  document.getElementById('uploadHint').textContent='Accepted: '+cfg.accept;
+  document.getElementById('uploadHint').textContent='Accepted: '+cfg.accept.split(',').join(', ');
   var inp=document.getElementById('uploadFileInput');
-  inp.value='';inp.setAttribute('accept',cfg.accept);
+  // Some file pickers filter on the final suffix only.
+  inp.value='';inp.setAttribute('accept',tab==='books'?cfg.accept+',.zip':cfg.accept);
   document.getElementById('uploadBtn').disabled=true;
   document.getElementById('uploadProgress').style.display='none';
   document.getElementById('uploadFill').style.width='0%';
@@ -494,6 +495,10 @@ function doUpload(){
   var inp=document.getElementById('uploadFileInput');
   var file=inp.files[0];
   if(!file)return;
+  var lowerName=file.name.toLowerCase();
+  if(uploadForTab==='books'&&lowerName.endsWith('.zip')&&!lowerName.endsWith('.fb2.zip')){
+    alert('Only .fb2.zip book archives are accepted.');return;
+  }
 
   var dot=file.name.lastIndexOf('.');
   if(dot!==-1){

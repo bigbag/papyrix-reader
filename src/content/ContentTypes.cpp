@@ -1,5 +1,7 @@
 #include "ContentTypes.h"
 
+#include <FsHelpers.h>
+
 #include <cstring>
 
 namespace papyrix {
@@ -18,13 +20,13 @@ ContentType detectContentType(const char* path) {
       strcasecmp(ext, ".xth") == 0) {
     return ContentType::Xtc;
   }
-  if (strcasecmp(ext, ".txt") == 0) {
+  if (FsHelpers::isTxtFile(path)) {
     return ContentType::Txt;
   }
   if (strcasecmp(ext, ".md") == 0 || strcasecmp(ext, ".markdown") == 0) {
     return ContentType::Markdown;
   }
-  if (strcasecmp(ext, ".fb2") == 0) {
+  if (FsHelpers::isFb2File(path)) {
     return ContentType::Fb2;
   }
   if (strcasecmp(ext, ".html") == 0 || strcasecmp(ext, ".htm") == 0) {

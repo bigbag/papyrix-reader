@@ -845,6 +845,7 @@ Available from the Reader Menu if you select **Chapters**. The screen header sho
 - The reader parses CSS `text-align`, `font-style`, `font-weight`, `text-indent`, margins, and `direction`. It does not support all CSS.
 - The reader shows `<pre>`, `<code>`, `<tt>`, `<kbd>`, and `<samp>` in italic. The firmware has no monospace font.
 - FB2 (`.fb2`) supports metadata, chapter navigation, text formatting, and embedded images. Books that exceed the [FB2 section limit](file-formats.md#supported-fb2-features) do not open.
+- A `.fb2.zip` archive must contain one FB2 file, up to 64 MiB after extraction. Leave at least 20 MiB free on the SD card in addition to the extracted file size. Press **Back** or tap the bottom-left corner to cancel extraction.
 - HTML (`.html`, `.htm`) shows standalone documents.
 - Markdown (`.md`, `.markdown`) supports headings, bold, italic, and lists.
 - Plain text uses `.txt` or `.text` files.

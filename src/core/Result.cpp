@@ -34,6 +34,8 @@ const char* errorToString(Error e) {
       return "I/O error";
     case Error::Timeout:
       return "Timeout";
+    case Error::Cancelled:
+      return "Cancelled";
   }
   return "Unknown error";
 }

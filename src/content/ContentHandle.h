@@ -36,7 +36,7 @@ struct ContentHandle {
   ContentHandle& operator=(const ContentHandle&) = delete;
 
   // Open content file (auto-detects format)
-  Result<void> open(const char* path, const char* cacheDir);
+  Result<void> open(const char* path, const char* cacheDir, const std::function<bool()>& shouldAbort = {});
 
   // Close current content
   void close();

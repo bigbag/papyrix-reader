@@ -106,7 +106,6 @@ class FileListState : public State {
   int getPageStartIndex() const;
 
   static bool isHidden(const char* name);
-  static bool isSupportedFile(const char* name);
   bool isAtRoot() const { return strcmp(currentDir_, "/") == 0; }
 };
 

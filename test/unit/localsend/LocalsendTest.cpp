@@ -227,6 +227,10 @@ int main() {
                       "sanitize: long name accepted");
     runner.expectTrue(strlen(out) == 128, "sanitize: long name capped at 128");
     runner.expectTrue(strcmp(out + 123, ".epub") == 0, "sanitize: extension preserved");
+    const auto longArchive = std::string(200, 'a') + ".FB2.ZIP";
+    runner.expectTrue(LocalsendService::sanitizeFileName(longArchive.c_str(), out, sizeof(out)) &&
+                          std::string(out) == std::string(120, 'a') + ".FB2.ZIP",
+                      "sanitize: preserve a compound extension beyond the copy limit");
   }
 
   {
@@ -238,6 +242,8 @@ int main() {
     runner.expectTrue(
         LocalsendService::makeCollisionName("book.epub", out, sizeof(out), 1) && strcmp(out, "book (1).epub") == 0,
         "collision: index 1 before extension");
+    runner.expectTrue(LocalsendService::makeCollisionName("archive.Fb2.ZIP", out, sizeof(out), 1) &&
+                          strcmp(out, "archive (1).Fb2.ZIP") == 0, "collision: preserve the FB2 archive extension");
     runner.expectTrue(
         LocalsendService::makeCollisionName("noext", out, sizeof(out), 2) && strcmp(out, "noext (2)") == 0,
         "collision: no extension");

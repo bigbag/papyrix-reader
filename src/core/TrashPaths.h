@@ -1,5 +1,6 @@
 #pragma once
 
+#include <FsHelpers.h>
 #include <strings.h>
 
 #include <cstddef>
@@ -97,7 +98,7 @@ inline bool buildCandidate(char* out, size_t outSize, const char* directory, con
   size_t dirLen = strlen(directory);
   while (dirLen > 0 && directory[dirLen - 1] == '/') dirLen--;
 
-  const char* extension = strrchr(filename, '.');
+  const char* extension = FsHelpers::filenameExtension(filename);
   const bool hasExtension = extension && extension != filename;
   int written;
   if (suffix == 1) {
