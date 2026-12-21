@@ -175,7 +175,7 @@ The reader supports FAT32 and exFAT SD cards. See [format behavior](#format-beha
 > - `sleep` — Custom sleep screen images
 > - `.papyrix` — Internal cache (dot-prefix hidden by default)
 
-> **Note:** Each folder can show a maximum of 1000 items. Put large libraries into subfolders if you go above this limit.
+> **Note:** The reader uses an SD index for large folders. **Partial list** means that some entries are missing from the screen. **Folder read error** means that the reader cannot list the folder. Check the SD card and reopen the folder to try again.
 
 
 ### 3.3 Reading Screen

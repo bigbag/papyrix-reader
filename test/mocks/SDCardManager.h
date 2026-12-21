@@ -85,6 +85,7 @@ class SDCardManager {
     modifyDateTimes_.clear();
     existsFailPath_.clear();
     openFailCount_ = 0;
+    directoryReadFailurePath_.clear();
     openFileForReadFailCount_ = 0;
     openFileForWriteFailCount_ = 0;
     readOpenCount_ = 0;
@@ -131,6 +132,12 @@ class SDCardManager {
 
   // Failure injection: first N open() calls for a path return an invalid FsFile
   void setOpenFailCount(int count) { openFailCount_ = count; }
+
+  void failDirectoryReadsAfter(const std::string& path, size_t readableEntries, size_t successfulOpens = 0) {
+    directoryReadFailurePath_ = path;
+    readableDirectoryEntries_ = readableEntries;
+    directoryOpensBeforeFailure_ = successfulOpens;
+  }
 
   // Failure injection: first N openFileForRead() calls for a path fail
   void setOpenFileForReadFailCount(int count) { openFileForReadFailCount_ = count; }
@@ -233,6 +240,13 @@ class SDCardManager {
     auto directory = directories_.find(path);
     if (directory != directories_.end()) {
       file.setDirectory(directory->second);
+      if (directoryReadFailurePath_ == path) {
+        if (directoryOpensBeforeFailure_ > 0) {
+          --directoryOpensBeforeFailure_;
+        } else {
+          file.failDirectoryReadsAfter(readableDirectoryEntries_);
+        }
+      }
       file.setDirectoryOpener([this, parent = std::string(path)](const std::string& name) {
         const std::string child = parent + (parent.back() == '/' ? "" : "/") + name;
         return open(child.c_str(), O_RDONLY);
@@ -453,6 +467,9 @@ class SDCardManager {
   std::map<std::string, bool> removeFailures_;
   std::string existsFailPath_;
   int openFailCount_ = 0;
+  std::string directoryReadFailurePath_;
+  size_t readableDirectoryEntries_ = SIZE_MAX;
+  size_t directoryOpensBeforeFailure_ = 0;
   int openFileForReadFailCount_ = 0;
   int openFileForWriteFailCount_ = 0;
   size_t readOpenCount_ = 0;

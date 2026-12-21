@@ -170,6 +170,8 @@ class FsFile : public Print {
     sharedBuffer_.reset();
     directoryEntries_.clear();
     directoryIndex_ = 0;
+    readableDirectoryEntries_ = SIZE_MAX;
+    directoryReadFailed_ = false;
     directoryOpener_ = {};
     name_.clear();
     isOpen_ = false;
@@ -190,9 +192,16 @@ class FsFile : public Print {
     return result;
   }
 
+  void failDirectoryReadsAfter(size_t readableEntries) { readableDirectoryEntries_ = readableEntries; }
+
   FsFile openNextFile(int = O_RDONLY) {
     FsFile entry;
-    if (!isOpen_ || !isDirectory_ || directoryIndex_ >= directoryEntries_.size()) return entry;
+    if (!isOpen_ || !isDirectory_) return entry;
+    if (directoryIndex_ == readableDirectoryEntries_) {
+      directoryReadFailed_ = true;
+      return entry;
+    }
+    if (directoryIndex_ >= directoryEntries_.size()) return entry;
     const auto& info = directoryEntries_[directoryIndex_++];
     if (directoryOpener_) entry = directoryOpener_(info.name);
     if (!entry) entry.setDirectoryEntry(info);
@@ -202,7 +211,7 @@ class FsFile : public Print {
 
   void getName(char* out, size_t size) const {
     if (!out || size == 0) return;
-    const size_t length = std::min(name_.size(), size - 1);
+    const size_t length = name_.size() < size ? name_.size() : 0;
     memcpy(out, name_.data(), length);
     out[length] = '\0';
   }
@@ -215,7 +224,7 @@ class FsFile : public Print {
 
   size_t position() const { return pos_; }
   bool getError() const {
-    return (readLimitActive_ && totalRead_ >= readLimit_ && pos_ < buffer_.size()) ||
+    return directoryReadFailed_ || (readLimitActive_ && totalRead_ >= readLimit_ && pos_ < buffer_.size()) ||
            (failBufferReadAfterActive_ && gMockBufferReadCalls > failBufferReadAfter_);
   }
 
@@ -330,6 +339,8 @@ class FsFile : public Print {
   std::function<FsFile(const std::string&)> directoryOpener_;
   std::string name_;
   size_t directoryIndex_ = 0;
+  size_t readableDirectoryEntries_ = SIZE_MAX;
+  bool directoryReadFailed_ = false;
   size_t pos_ = 0;
   bool isOpen_ = false;
   bool isDirectory_ = false;

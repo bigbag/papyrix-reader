@@ -74,6 +74,11 @@ def main() -> int:
         too_wide = [key for key in notices if any(
             sum(font.get(char, 480) for char in values.get(key, "")) + 40 > 480 for font in (advances, bold)
         )]
+        if sum(advances.get(char, 480) for char in values.get("FOLDER_READ_ERROR", "")) + 40 > 480:
+            too_wide.append("FOLDER_READ_ERROR")
+        title = values.get("PARTIAL_LIST", "") + " (8888888/8888888)"
+        if len(title.encode("utf-8")) >= 48 or sum(bold.get(char, 480) for char in title) + 32 > 480:
+            too_wide.append("PARTIAL_LIST")
         if missing or unexpected or capacity_exceeded or orientation_ambiguous or visibility_too_wide or too_wide:
             failed = True
             print(f"FAIL: {locale.relative_to(ROOT)}")

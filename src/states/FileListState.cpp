@@ -10,7 +10,8 @@
 #include <SDCardManager.h>
 #include <Utf8.h>
 #include <esp_heap_caps.h>
-#include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include <algorithm>
 #include <cstring>
@@ -22,7 +23,6 @@
 #include "../core/TrashPaths.h"
 #include "../ui/Elements.h"
 #include "../ui/ImageFileView.h"
-#include "MappedInputManager.h"
 #include "ThemeManager.h"
 
 #define TAG "FILELIST"
@@ -35,8 +35,7 @@ FileListState::FileListState(GfxRenderer& renderer)
       needsRender_(true),
       goRecent_(false),
       firstRender_(true),
-      currentScreen_(Screen::Browse),
-      confirmView_{} {
+      currentScreen_(Screen::Browse) {
   strcpy(currentDir_, "/");
   selectedPath_[0] = '\0';
 }
@@ -103,63 +102,59 @@ void FileListState::loadFiles(Core& core) {
   fileIndex_.reset();
   files_.clear();
 
-  const size_t reserveBytes = IN_MEMORY_ENTRY_LIMIT * sizeof(FileEntry);
-  const size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  const bool canBufferEntries = files_.capacity() >= IN_MEMORY_ENTRY_LIMIT || reserveBytes <= largestBlock * 80 / 100;
+  const auto canBufferEntries = [&] {
+    return files_.capacity() >= IN_MEMORY_ENTRY_LIMIT ||
+           IN_MEMORY_ENTRY_LIMIT * sizeof(FileEntry) <= heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) * 80 / 100;
+  };
 
-  if (canBufferEntries && files_.capacity() < IN_MEMORY_ENTRY_LIMIT) files_.reserve(IN_MEMORY_ENTRY_LIMIT);
-
-  bool overflow = false;
-  const bool scanned = canBufferEntries && scanFiles(core, IN_MEMORY_ENTRY_LIMIT, overflow);
-  if (scanned && !overflow) {
-    std::sort(files_.begin(), files_.end(), [](const FileEntry& a, const FileEntry& b) {
-      if (a.isDir != b.isDir) return a.isDir;
-      return FsHelpers::naturalCompare(a.name.c_str(), b.name.c_str()) < 0;
-    });
-    LOG_INF(TAG, "Loaded %zu entries", files_.size());
-    return;
+  listingResult_ = ListingResult::ReadError;
+  if (canBufferEntries()) {
+    files_.reserve(IN_MEMORY_ENTRY_LIMIT);
+    listingResult_ = scanFiles(core);
   }
 
-  std::vector<FileEntry>().swap(files_);
-  FileIndex* index = new (std::nothrow) FileIndex();
-  if (index) {
-    fileIndex_.reset(index);
-    if (fileIndex_->open(currentDir_, acceptEntry)) {
+  if (listingResult_ != ListingResult::Complete) {
+    std::vector<FileEntry>().swap(files_);
+    fileIndex_.reset(new (std::nothrow) FileIndex());
+    if (fileIndex_ && fileIndex_->open(currentDir_, acceptEntry)) {
+      listingResult_ = fileIndex_->partial() ? ListingResult::Partial : ListingResult::Complete;
       LOG_INF(TAG, "Loaded %zu indexed entries", fileIndex_->size());
       return;
     }
     fileIndex_.reset();
+
+    if (!canBufferEntries()) {
+      listingResult_ = ListingResult::ReadError;
+      LOG_ERR(TAG, "Insufficient heap to list %s", currentDir_);
+      return;
+    }
+
+    files_.reserve(IN_MEMORY_ENTRY_LIMIT);
+    listingResult_ = scanFiles(core);
+    if (listingResult_ == ListingResult::ReadError) return;
+    if (listingResult_ == ListingResult::Partial) {
+      LOG_ERR(TAG, "Index failed for %s; showing only %zu entries", currentDir_, files_.size());
+    }
   }
 
-  const size_t fallbackLargestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-  const bool canBufferFallback =
-      files_.capacity() >= IN_MEMORY_ENTRY_LIMIT || reserveBytes <= fallbackLargestBlock * 80 / 100;
-  if (!canBufferFallback) {
-    LOG_ERR(TAG, "Insufficient heap to list %s", currentDir_);
-    return;
-  }
-  if (files_.capacity() < IN_MEMORY_ENTRY_LIMIT) files_.reserve(IN_MEMORY_ENTRY_LIMIT);
-
-  bool ignoredOverflow = false;
-  if (scanFiles(core, IN_MEMORY_ENTRY_LIMIT, ignoredOverflow)) {
-    std::sort(files_.begin(), files_.end(), [](const FileEntry& a, const FileEntry& b) {
-      if (a.isDir != b.isDir) return a.isDir;
-      return FsHelpers::naturalCompare(a.name.c_str(), b.name.c_str()) < 0;
-    });
-  }
-  LOG_ERR(TAG, "Index failed for %s; showing first %zu entries", currentDir_, files_.size());
+  std::sort(files_.begin(), files_.end(), [](const FileEntry& a, const FileEntry& b) {
+    if (a.isDir != b.isDir) return a.isDir;
+    return FsHelpers::naturalCompare(a.name.c_str(), b.name.c_str()) < 0;
+  });
+  LOG_INF(TAG, "Loaded %zu entries", files_.size());
 }
 
-bool FileListState::scanFiles(Core& core, size_t limit, bool& overflow) {
-  overflow = false;
+FileListState::ListingResult FileListState::scanFiles(Core& core) {
   FsFile directory;
   const auto result = core.storage.openDir(currentDir_, directory);
-  if (!result.ok()) {
+  if (!result.ok() || !directory.isDirectory()) {
     LOG_ERR(TAG, "Failed to open dir: %s", currentDir_);
-    return false;
+    directory.close();
+    return ListingResult::ReadError;
   }
 
   char name[FileIndex::MAX_NAME + 1];
+  bool nameReadFailed = false;
   while (true) {
     FsFile entry = directory.openNextFile();
     if (!entry) break;
@@ -167,16 +162,23 @@ bool FileListState::scanFiles(Core& core, size_t limit, bool& overflow) {
     entry.getName(name, sizeof(name));
     const bool isDirectory = entry.isDirectory();
     entry.close();
+    if (!name[0]) {
+      nameReadFailed = true;
+      continue;
+    }
     if (!acceptEntry(name, isDirectory)) continue;
 
-    if (files_.size() >= limit) {
-      overflow = true;
-      break;
+    if (files_.size() == IN_MEMORY_ENTRY_LIMIT) {
+      directory.close();
+      return ListingResult::Partial;
     }
     files_.push_back({name, isDirectory});
   }
+  const bool complete = !nameReadFailed && directory.getError() == 0;
   directory.close();
-  return true;
+  if (complete) return ListingResult::Complete;
+  LOG_ERR(TAG, "Cannot read directory %s", currentDir_);
+  return files_.empty() ? ListingResult::ReadError : ListingResult::Partial;
 }
 
 size_t FileListState::entryCount() const { return fileIndex_ ? fileIndex_->size() : files_.size(); }
@@ -602,20 +604,22 @@ void FileListState::render(Core& core) {
   renderer_.clearScreen(theme.backgroundColor);
 
   // Title with page indicator
+  const size_t count = entryCount();
+  const bool partial = count && listingResult_ == ListingResult::Partial;
+  const char* label = partial ? tr(PARTIAL_LIST) : tr(FILES);
   char title[48];
   if (getTotalPages() > 1) {
-    snprintf(title, sizeof(title), "%s (%d/%d)", tr(FILES), getCurrentPage(), getTotalPages());
+    snprintf(title, sizeof(title), "%s (%d/%d)", label, getCurrentPage(), getTotalPages());
   } else {
-    strncpy(title, tr(FILES), sizeof(title) - 1);
+    strncpy(title, label, sizeof(title) - 1);
     title[sizeof(title) - 1] = '\0';
   }
-  renderer_.drawCenteredText(theme.readerFontId, 10, title, theme.primaryTextBlack, BOLD);
-
-  const size_t count = entryCount();
+  renderer_.drawCenteredText(partial ? theme.uiFontId : theme.readerFontId, 10, title, theme.primaryTextBlack, BOLD);
 
   // Empty state
   if (count == 0) {
-    renderer_.drawText(theme.uiFontId, 20, 60, tr(NO_FILES_FOUND), theme.primaryTextBlack);
+    const char* message = listingResult_ == ListingResult::Complete ? tr(NO_FILES_FOUND) : tr(FOLDER_READ_ERROR);
+    renderer_.drawText(theme.uiFontId, 20, 60, message, theme.primaryTextBlack);
     const char* backLabel = isAtRoot() ? (core.settings.showRecents ? tr(BOOKS) : tr(HOME)) : tr(BACK);
     ui::buttonBar(renderer_, theme, backLabel, "", "", "");
     renderer_.displayBuffer();

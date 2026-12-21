@@ -28,6 +28,7 @@ class FileListState : public State {
     ConfirmDeleteDirectory,
     ImageView,
   };
+  enum class ListingResult : uint8_t { Complete, Partial, ReadError };
 
  public:
   explicit FileListState(GfxRenderer& renderer);
@@ -64,6 +65,7 @@ class FileListState : public State {
   std::vector<FileEntry> files_;
   std::unique_ptr<FileIndex> fileIndex_;
   FileIndex::Entry indexedEntry_{};
+  ListingResult listingResult_ = ListingResult::ReadError;
 
   size_t selectedIndex_;
   bool needsRender_;
@@ -73,7 +75,7 @@ class FileListState : public State {
   ui::ConfirmDialogView confirmView_;
 
   void loadFiles(Core& core);
-  bool scanFiles(Core& core, size_t limit, bool& overflow);
+  ListingResult scanFiles(Core& core);
   size_t entryCount() const;
   bool entryAt(size_t index, FileEntryView& out);
   size_t findEntryByName(const char* name);

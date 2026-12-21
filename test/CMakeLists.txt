@@ -500,6 +500,23 @@ foreach(TEST_SRC ${TEST_SOURCES})
     target_include_directories(${TEST_NAME} PRIVATE
       ${PROJECT_ROOT}/lib/FileIndex/src
     )
+  elseif(TEST_NAME STREQUAL "FileListStateTest")
+    add_executable(${TEST_NAME} ${TEST_SRC}
+      ${PROJECT_ROOT}/src/states/FileListState.cpp
+      ${PROJECT_ROOT}/src/hal/Storage.cpp
+      ${PROJECT_ROOT}/src/ui/TouchLayout.cpp
+      ${PROJECT_ROOT}/lib/EpdFont/src/EpdFont.cpp
+      ${PROJECT_ROOT}/lib/EpdFont/src/EpdFontFamily.cpp
+      ${PROJECT_ROOT}/lib/FileIndex/src/FileIndex.cpp
+      ${PROJECT_ROOT}/lib/FsHelpers/src/FsHelpers.cpp
+      ${PROJECT_ROOT}/lib/I18n/src/I18n.cpp
+      ${PROJECT_ROOT}/lib/Utf8/src/Utf8.cpp
+      ${TEST_HELPERS})
+    target_compile_definitions(${TEST_NAME} PRIVATE PAPYRIX_TARGET_XTEINK_C3=1)
+    target_include_directories(${TEST_NAME} PRIVATE
+      ${PROJECT_ROOT}/lib/FileIndex/src
+      ${PROJECT_ROOT}/lib/I18n/src
+      $<TARGET_PROPERTY:ContentHandleThumbnailTest,INCLUDE_DIRECTORIES>)
   elseif(TEST_NAME MATCHES "^ScriptDetector.*Test$")
     add_executable(${TEST_NAME}
       ${TEST_SRC}

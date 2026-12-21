@@ -83,12 +83,14 @@ bool FileIndex::open(const char* directory, AcceptFn accept) {
   if (loadExisting(directory, signature, count)) return true;
 
   LOG_INF("FIDX", "Building index for %s (%u entries)", directory, count);
+  skippedNames_ = false;
   return build(directory, accept);
 }
 
 void FileIndex::close() {
   if (indexFile_) indexFile_.close();
   opened_ = false;
+  skippedNames_ = false;
   memset(&header_, 0, sizeof(header_));
 }
 
@@ -112,7 +114,11 @@ bool FileIndex::scanDirectory(const char* directory, AcceptFn accept, uint32_t& 
     entry.getName(nameBuffer_, sizeof(nameBuffer_));
     const bool isDirectory = entry.isDirectory();
     entry.close();
-    if (nameBuffer_[0] == '\0' || !accept(nameBuffer_, isDirectory)) continue;
+    if (!nameBuffer_[0]) {
+      skippedNames_ = true;
+      continue;
+    }
+    if (!accept(nameBuffer_, isDirectory)) continue;
     if (entries >= maximumRecords) {
       root.close();
       LOG_ERR("FIDX", "Directory is too large to index");
@@ -127,7 +133,12 @@ bool FileIndex::scanDirectory(const char* directory, AcceptFn accept, uint32_t& 
     entries++;
     maybeYield(yieldCounter);
   }
+  const bool complete = root.getError() == 0;
   root.close();
+  if (!complete) {
+    LOG_ERR("FIDX", "Cannot read directory %s", directory);
+    return false;
+  }
 
   signature = hash;
   count = entries;
@@ -350,7 +361,11 @@ bool FileIndex::build(const char* directory, AcceptFn accept) {
     entry.getName(nameBuffer_, sizeof(nameBuffer_));
     const bool isDirectory = entry.isDirectory();
     entry.close();
-    if (nameBuffer_[0] == '\0' || !accept(nameBuffer_, isDirectory)) continue;
+    if (!nameBuffer_[0]) {
+      skippedNames_ = true;
+      continue;
+    }
+    if (!accept(nameBuffer_, isDirectory)) continue;
     if (recordCount >= maximumRecords) {
       success = false;
       break;
@@ -370,6 +385,10 @@ bool FileIndex::build(const char* directory, AcceptFn accept) {
 
     if (state.chunkUsed == CHUNK_RECORDS) success = flushChunk(state);
     maybeYield(state.yieldCounter);
+  }
+  if (root.getError()) {
+    LOG_ERR("FIDX", "Cannot read directory %s", directory);
+    success = false;
   }
   root.close();
   if (success && state.chunkUsed > 0) success = flushChunk(state);

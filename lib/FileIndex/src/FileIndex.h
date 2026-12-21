@@ -23,6 +23,7 @@ class FileIndex {
   bool open(const char* directory, AcceptFn accept);
   void close();
   size_t size() const { return opened_ ? header_.entryCount : 0; }
+  bool partial() const { return skippedNames_; }
   bool entryAt(size_t row, Entry& out);
   size_t findRowByName(const char* name);
 
@@ -58,6 +59,7 @@ class FileIndex {
   FsFile indexFile_;
   Header header_{};
   bool opened_ = false;
+  bool skippedNames_ = false;
   char indexPath_[64] = {};
   char nameBuffer_[MAX_NAME + 1] = {};
 };

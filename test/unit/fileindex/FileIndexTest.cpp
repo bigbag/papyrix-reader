@@ -111,7 +111,34 @@ int main() {
   runner.expectTrue(SdMan.getWrittenData(rebuiltPath).size() > 10, "replacement index is complete");
 
   index.close();
+  SdMan.registerDirectory("/large", makeEntries(1001));
+  runner.expectTrue(index.open("/large", acceptBook), "builds an index past 1000 books");
+  runner.expectEq(size_t(1003), index.size(), "large index counts books and folders but not ignored entries");
+  runner.expectTrue(index.entryAt(1002, entry), "reads the final row past 1000 books");
+  runner.expectEqual("Book 1001.epub", entry.name, "large index naturally sorts the final row");
+
+  index.close();
   SdMan.reset();
+  SdMan.registerDirectory("/books", makeEntries(20));
+  for (const size_t successfulOpens : {0, 1}) {
+    SdMan.failDirectoryReadsAfter("/books", 3, successfulOpens);
+    runner.expectFalse(index.open("/books", acceptBook),
+                       successfulOpens == 0 ? "rejects an interrupted directory scan" : "rejects an interrupted build");
+    runner.expectTrue(indexPath().empty(), "does not publish an index for an interrupted scan");
+  }
+  SdMan.failDirectoryReadsAfter("/books", SIZE_MAX);
+  runner.expectTrue(index.open("/books", acceptBook), "builds again when the directory is readable");
+  runner.expectEq(size_t(22), index.size(), "the retry includes entries after the read error");
+
+  index.close();
+  SdMan.reset();
+  SdMan.registerDirectory("/names", {{"Visible.epub", false}, {"", false}});
+  runner.expectTrue(index.open("/names", acceptBook) && index.partial() && index.size() == 1,
+                    "keeps readable names and flags an incomplete index");
+  SdMan.registerDirectory("/names", {{"Visible.epub", false}});
+  runner.expectTrue(index.open("/names", acceptBook) && !index.partial() && index.size() == 1,
+                    "reusing the same index clears a resolved filename error");
+
   SdMan.registerDirectory("/books", makeEntries(300));
   testSetLargestFreeBlock(1024);
   FileIndex lowHeapIndex;
