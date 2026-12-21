@@ -50,6 +50,8 @@ void SleepState::enter(Core& core) {
   const bool keepPage = keepPageRequested && (core.bootMode == BootMode::READER);
   const uint8_t effectiveSleepScreen =
       (keepPageRequested && !keepPage) ? Settings::SleepLight : core.settings.sleepScreen;
+  const bool bookmarkSaveFailed = core.bookmarkSaveFailed;
+  core.bookmarkSaveFailed = false;
 
   if (keepPage) {
     // Standard "going to sleep" feedback (SLEEPING wipe), then restore the book
@@ -65,13 +67,15 @@ void SleepState::enter(Core& core) {
     if (pageSnap) {
       memcpy(pageSnap, renderer_.getFrameBuffer(), bufSize);
 
-      renderSleepProgress();
+      renderSleepProgress(bookmarkSaveFailed);
 
       // Restore book page into the active framebuffer and lock it for deep sleep
       memcpy(renderer_.getFrameBuffer(), pageSnap, bufSize);
       free(pageSnap);
       pageSnap = nullptr;
       renderer_.displayBuffer(papyrix::hal::Display::HALF_REFRESH);
+    } else if (bookmarkSaveFailed) {
+      renderSleepProgress(true);
     } else {
       // OOM: skip intermediate SLEEPING and lock whatever is already on screen
       LOG_WRN(TAG, "Keep Page: no RAM for page snapshot (%u bytes), locking current buffer",
@@ -85,7 +89,7 @@ void SleepState::enter(Core& core) {
       LOG_INF(TAG, "SleepState::enter - rendering sleep screen");
     }
 
-    renderSleepProgress();
+    renderSleepProgress(bookmarkSaveFailed);
 
     switch (effectiveSleepScreen) {
       case Settings::SleepCustom:
@@ -146,13 +150,14 @@ void SleepState::exit(Core& core) { LOG_ERR(TAG, "SleepState::exit (unexpected)"
 
 StateTransition SleepState::update(Core& core) { return StateTransition::to(StateId::Error); }
 
-void SleepState::renderSleepProgress() const {
+void SleepState::renderSleepProgress(bool bookmarkSaveFailed) const {
   renderer_.clearScreen(0x00);
   renderer_.displayBuffer(papyrix::hal::Display::FAST_REFRESH);
 
   ui::BootView progressView;
-  progressView.setStatus(tr(SLEEPING));
+  progressView.setStatus(bookmarkSaveFailed ? tr(BOOKMARKS_UNSAVED) : tr(SLEEPING));
   ui::render(renderer_, THEME, progressView);
+  if (bookmarkSaveFailed) vTaskDelay(1500 / portTICK_PERIOD_MS);
 }
 
 void SleepState::renderDefaultSleepScreen(uint8_t sleepMode) const {

@@ -251,6 +251,10 @@ NO_FIRMWARE_FILE=Keine Firmware auf SD-Karte gefunden
 VALIDATING_FIRMWARE=Überprüfung...
 BOOKMARK_VAL=Lesezeichen
 BOOKMARK_ADDED=Lesezeichen hinzugefügt
+BOOKMARK_EXISTS=Schon markiert
+BOOKMARKS_FULL=Max. 50 Lesezeichen
+BOOKMARKS_UNAVAILABLE=Lesefehler
+BOOKMARKS_UNSAVED=Nicht gespeichert
 RECENT_NETWORK=Zuletzt
 
 # Recycle bin

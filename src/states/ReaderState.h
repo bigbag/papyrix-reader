@@ -126,7 +126,7 @@ class ReaderState : public State {
 
   // Bookmark notification auto-dismiss timer
   uint32_t bookmarkNotifyMs_ = 0;
-  void showBookmarkNotification(Core& core);
+  void showBookmarkNotification(Core& core, const char* message);
 
   // Rendering
   void renderCurrentPage(Core& core);
@@ -246,6 +246,7 @@ class ReaderState : public State {
   Bookmark bookmarks_[BookmarkManager::MAX_BOOKMARKS];
   int bookmarkCount_ = 0;
   bool bookmarksLoaded_ = false;
+  bool bookmarksDirty_ = false;
   bool bookmarkMode_ = false;
   ui::BookmarkListView bookmarkView_;
   void enterBookmarkMode(Core& core);
@@ -255,7 +256,7 @@ class ReaderState : public State {
   void addBookmark(Core& core);
   void deleteBookmark(Core& core, int index);
   void jumpToBookmark(Core& core, int index);
-  void saveBookmarks(Core& core);
+  bool saveBookmarks(Core& core);
   void populateBookmarkView();
   int bookmarkVisibleCount() const;
 

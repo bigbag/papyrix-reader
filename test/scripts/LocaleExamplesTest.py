@@ -10,10 +10,10 @@ BUFFER_SIZE = 4864
 UI_FONT = ROOT / "lib/EpdFont/src/builtinFonts/ui_12.h"
 
 
-def ui_advances() -> dict[str, int]:
-    font = UI_FONT.read_text(encoding="utf-8")
-    glyphs = font.split("ui_12Glyphs[] = {", 1)[1].split("};", 1)[0]
-    intervals = font.split("ui_12Intervals[] = {", 1)[1].split("};", 1)[0]
+def ui_advances(name: str = "ui_12") -> dict[str, int]:
+    font = UI_FONT.with_name(name + ".h").read_text(encoding="utf-8")
+    glyphs = font.split(name + "Glyphs[] = {", 1)[1].split("};", 1)[0]
+    intervals = font.split(name + "Intervals[] = {", 1)[1].split("};", 1)[0]
     widths = [int(width) for width in re.findall(r"\{\s*\d+,\s*\d+,\s*(\d+),", glyphs)]
     advances = {}
     for interval in re.findall(r"\{([^}]+)\}", intervals):
@@ -48,6 +48,7 @@ def main() -> int:
     expected = i18n_keys()
     failed = False
     advances = ui_advances()
+    bold = ui_advances("ui_bold_12")
     for locale in sorted(LOCALE_DIR.glob("*.txt")):
         actual, used, values = locale_data(locale)
         missing = sorted(
@@ -69,7 +70,11 @@ def main() -> int:
             or sum(advances.get(char, 0) for char in values.get(key, "")) + 12 > 88
             for key in ("SHOW_PASSWORD", "HIDE_PASSWORD")
         )
-        if missing or unexpected or capacity_exceeded or orientation_ambiguous or visibility_too_wide:
+        notices = ("BOOKMARK_ADDED", "BOOKMARK_EXISTS", "BOOKMARKS_FULL", "BOOKMARKS_UNAVAILABLE", "BOOKMARKS_UNSAVED")
+        too_wide = [key for key in notices if any(
+            sum(font.get(char, 480) for char in values.get(key, "")) + 40 > 480 for font in (advances, bold)
+        )]
+        if missing or unexpected or capacity_exceeded or orientation_ambiguous or visibility_too_wide or too_wide:
             failed = True
             print(f"FAIL: {locale.relative_to(ROOT)}")
             if missing:
@@ -82,6 +87,8 @@ def main() -> int:
                 print("  LANDSCAPE_CW and LANDSCAPE_CCW must have distinct labels")
             if visibility_too_wide:
                 print("  password visibility label does not fit the 480px keyboard")
+            if too_wide:
+                print(f"  message does not fit the 480px screen: {', '.join(too_wide)}")
         else:
             print(f"PASS: {locale.relative_to(ROOT)} ({len(actual)} keys, {used}/{BUFFER_SIZE} bytes)")
     return 1 if failed else 0

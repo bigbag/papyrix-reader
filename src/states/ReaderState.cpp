@@ -756,6 +756,8 @@ void ReaderState::enter(Core& core) {
   renderer_.clearWidthCache();
 
   contentLoaded_ = false;
+  bookmarksDirty_ = false;
+  bookmarkNotifyMs_ = 0;
   loadFailed_ = false;
   hasRenderedPage_ = false;
   emptyTailStart_ = -1;
@@ -990,7 +992,7 @@ void ReaderState::exit(Core& core) {
       progress.flatPage = lastRenderedPage_;
       ProgressManager::save(core, core.content.cacheDir(), core.content.metadata().type, progress);
     }
-    saveBookmarks(core);
+    core.bookmarkSaveFailed = !saveBookmarks(core);
 
     // Safe to reset - task is stopped, we own pageCache_/parser_
     parser_.reset();
@@ -1167,15 +1169,9 @@ StateTransition ReaderState::update(Core& core) {
       case ReaderButtonAction::ShortPowerPageTurn:
         navigateNext(core);
         break;
-      case ReaderButtonAction::ShortPowerBookmark: {
-        int prevCount = bookmarkCount_;
+      case ReaderButtonAction::ShortPowerBookmark:
         addBookmark(core);
-        if (bookmarkCount_ > prevCount) {
-          showBookmarkNotification(core);
-          needsRender_ = false;
-        }
         break;
-      }
       case ReaderButtonAction::None:
         break;
     }
@@ -3172,14 +3168,11 @@ void ReaderState::exitToUI(Core& core) {
     // Skip pageCache_.reset() and content.close() — ESP.restart() follows,
     // and if stopBackgroundCaching() timed out the task still uses them.
   }
-  if (contentLoaded_) saveBookmarks(core);
-
-  // Show notification and restart
-  showTransitionNotification(tr(RETURNING_TO_LIBRARY));
+  const bool saved = !contentLoaded_ || saveBookmarks(core);
+  showTransitionNotification(saved ? tr(RETURNING_TO_LIBRARY) : tr(BOOKMARKS_UNSAVED));
   saveTransition(BootMode::UI, nullptr, plan.returnTo);
 
-  // Brief delay to ensure SD writes complete before restart
-  vTaskDelay(50 / portTICK_PERIOD_MS);
+  vTaskDelay((saved ? 50 : 1500) / portTICK_PERIOD_MS);
   ESP.restart();
 }
 
@@ -3373,6 +3366,10 @@ void ReaderState::populateBookStatsView(Core& core) {
 
 void ReaderState::enterBookmarkMode(Core& core) {
   if (!stopBackgroundCaching()) return;
+  if (!bookmarksLoaded_) {
+    showBookmarkNotification(core, tr(BOOKMARKS_UNAVAILABLE));
+    return;
+  }
   refreshReadingProgress(core);
   populateBookmarkView();
   bookmarkView_.buttons = ui::ButtonBar(tr(BACK), tr(GO), tr(ADD), tr(DELETE_BTN));
@@ -3456,9 +3453,9 @@ void ReaderState::renderBookmarkOverlay(Core& core) {
 }
 
 void ReaderState::addBookmark(Core& core) {
-  if (!bookmarksLoaded_) return;
-  if (bookmarkCount_ >= BookmarkManager::MAX_BOOKMARKS) {
-    LOG_DBG(TAG, "Max bookmarks reached");
+  if (!stopBackgroundCaching()) return;
+  if (!bookmarksLoaded_) {
+    showBookmarkNotification(core, tr(BOOKMARKS_UNAVAILABLE));
     return;
   }
 
@@ -3467,10 +3464,13 @@ void ReaderState::addBookmark(Core& core) {
   int existing = BookmarkManager::findAt(bookmarks_, bookmarkCount_, type, lastRenderedSpineIndex_,
                                          lastRenderedSectionPage_, currentPage_);
   if (existing >= 0) {
-    LOG_DBG(TAG, "Bookmark already exists at index %d", existing);
+    showBookmarkNotification(core, tr(BOOKMARK_EXISTS));
     return;
   }
-  if (!stopBackgroundCaching()) return;
+  if (bookmarkCount_ >= BookmarkManager::MAX_BOOKMARKS) {
+    showBookmarkNotification(core, tr(BOOKMARKS_FULL));
+    return;
+  }
 
   Bookmark bm;
   memset(&bm, 0, sizeof(bm));
@@ -3521,18 +3521,29 @@ void ReaderState::addBookmark(Core& core) {
   bookmarks_[insertPos] = bm;
   bookmarkCount_++;
 
+  bookmarksDirty_ = true;
   saveBookmarks(core);
   populateBookmarkView();
-  needsRender_ = true;
-  LOG_DBG(TAG, "Added bookmark at position %d", insertPos);
+  if (bookmarkMode_) {
+    needsRender_ = true;
+  } else {
+    showBookmarkNotification(core, tr(BOOKMARK_ADDED));
+  }
 }
 
-void ReaderState::showBookmarkNotification(Core& core) {
+void ReaderState::showBookmarkNotification(Core& core, const char* message) {
+  if (bookmarksDirty_) message = tr(BOOKMARKS_UNSAVED);
+  if (bookmarkMode_) {
+    bookmarkView_.notice = message;
+    needsRender_ = true;
+    return;
+  }
   restoreOverlayBackground(core);
   const Theme& theme = THEME_MANAGER.current();
-  ui::overlayBox(renderer_, theme, theme.uiFontId, renderer_.getScreenHeight() / 2 - 20, tr(BOOKMARK_ADDED));
+  ui::overlayBox(renderer_, theme, theme.uiFontId, renderer_.getScreenHeight() / 2 - 20, message);
   renderer_.displayBuffer();
   bookmarkNotifyMs_ = millis();
+  needsRender_ = false;
 }
 
 void ReaderState::deleteBookmark(Core& core, int index) {
@@ -3543,6 +3554,7 @@ void ReaderState::deleteBookmark(Core& core, int index) {
   }
   bookmarkCount_--;
 
+  bookmarksDirty_ = true;
   saveBookmarks(core);
   populateBookmarkView();
 
@@ -3588,14 +3600,19 @@ void ReaderState::jumpToBookmark(Core& core, int index) {
   LOG_DBG(TAG, "Jumped to bookmark %d", index);
 }
 
-void ReaderState::saveBookmarks(Core& core) {
-  if (!bookmarksLoaded_) return;
-  BookmarkManager::save(core.storage, core.content.cacheDir(), core.content.metadata().type, bookmarks_,
-                        bookmarkCount_);
+bool ReaderState::saveBookmarks(Core& core) {
+  if (!bookmarksDirty_) return true;
+  if (!BookmarkManager::save(core.storage, core.content.cacheDir(), core.content.metadata().type, bookmarks_,
+                             bookmarkCount_)) {
+    return false;
+  }
+  bookmarksDirty_ = false;
+  return true;
 }
 
 void ReaderState::populateBookmarkView() {
   bookmarkView_.clear();
+  bookmarkView_.notice = bookmarksDirty_ ? tr(BOOKMARKS_UNSAVED) : nullptr;
   bookmarkView_.setItemCount(static_cast<int16_t>(bookmarkCount_));
 }
 

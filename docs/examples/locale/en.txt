@@ -251,6 +251,10 @@ NO_FIRMWARE_FILE=No firmware file found on SD card
 VALIDATING_FIRMWARE=Validating...
 BOOKMARK_VAL=Bookmark
 BOOKMARK_ADDED=Bookmark added
+BOOKMARK_EXISTS=Already marked
+BOOKMARKS_FULL=Limit: 50 bookmarks
+BOOKMARKS_UNAVAILABLE=Can't read bookmarks
+BOOKMARKS_UNSAVED=Bookmarks not saved
 RECENT_NETWORK=Recent
 
 # Recycle bin

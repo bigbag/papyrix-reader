@@ -51,6 +51,7 @@ struct Core {
   // === Pending operations ===
   SyncMode pendingSync = SyncMode::None;
   int8_t pendingAppId = -1;
+  bool bookmarkSaveFailed = false;
   char pendingDirectory[64] = {};
 
   // === Boot mode this session is running in (set in main.cpp::setup) ===

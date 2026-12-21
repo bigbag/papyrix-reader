@@ -372,6 +372,7 @@ struct BookmarkListView {
     int index = -1;
   };
   ButtonBar buttons;
+  const char* notice = nullptr;
   int16_t itemCount = 0;
   int16_t selected = 0;
   int16_t scrollOffset = 0;

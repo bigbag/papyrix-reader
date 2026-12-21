@@ -201,7 +201,7 @@ void render(const GfxRenderer& r, const Theme& t, BookmarkListView& v, const pap
   constexpr int startY = 60;
   v.ensureVisible(visibleCount);
   r.clearScreen(t.backgroundColor);
-  r.drawCenteredText(t.uiFontId, 15, tr(BOOKMARKS), t.primaryTextBlack, BOLD);
+  r.drawCenteredText(t.uiFontId, 15, v.notice ? v.notice : tr(BOOKMARKS), t.primaryTextBlack, BOLD);
   if (v.itemCount == 0) {
     const int y = r.getScreenHeight() / 2 - r.getLineHeight(t.uiFontId) / 2;
     r.drawCenteredText(t.uiFontId, y, tr(NO_BOOKMARKS), t.primaryTextBlack, BOLD);

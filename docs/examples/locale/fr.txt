@@ -251,6 +251,10 @@ NO_FIRMWARE_FILE=Pas de firmware sur carte SD
 VALIDATING_FIRMWARE=Validation...
 BOOKMARK_VAL=Signet
 BOOKMARK_ADDED=Signet ajouté
+BOOKMARK_EXISTS=Déjà marqué
+BOOKMARKS_FULL=50 signets max.
+BOOKMARKS_UNAVAILABLE=Erreur de lecture
+BOOKMARKS_UNSAVED=Non enregistré
 RECENT_NETWORK=Récent
 
 # Recycle bin

@@ -248,6 +248,10 @@ static constexpr const char* DEFAULTS[static_cast<int>(StrId::STR__COUNT)] = {
     "Validating...",        // VALIDATING_FIRMWARE
     "Bookmark",             // BOOKMARK_VAL
     "Bookmark added",       // BOOKMARK_ADDED
+    "Already marked",       // BOOKMARK_EXISTS
+    "Limit: 50 bookmarks",  // BOOKMARKS_FULL
+    "Can't read bookmarks", // BOOKMARKS_UNAVAILABLE
+    "Bookmarks not saved",  // BOOKMARKS_UNSAVED
     "Recent",               // RECENT_NETWORK
 
     // Recycle bin

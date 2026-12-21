@@ -807,11 +807,11 @@ On button devices, use **Up/Down** to select a bookmark and **Confirm** to open 
 
 #### Details
 
-- Each book can have a maximum of **50 bookmarks**. The device does not add a bookmark when the book has 50 bookmarks. It does not show a message.
-- Duplicate bookmarks at the same position are not permitted.
+- Each book can have up to **50 bookmarks**. The reader tells you if the list is full or the page already has a bookmark.
 - Bookmark labels include the chapter title and page number (for example, "Chapter 1, p.42").
 - You can also add bookmarks with the **Power button** when **Short Power Button** is set to **Bookmark** in Settings.
-- Bookmarks are **saved to the SD card** and stay after device restarts.
+- The reader saves bookmarks on the SD card. If you see **Bookmarks not saved**, the changes are in memory only. The reader tries again when you close the book or put the device to sleep. If the warning appears again, the changes do not survive a restart.
+- If the reader shows **Can't read bookmarks**, it leaves the saved list unchanged.
 - Each book has its own set of bookmarks.
 
 ---

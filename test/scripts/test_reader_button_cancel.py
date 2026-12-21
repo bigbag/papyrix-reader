@@ -107,7 +107,6 @@ struct ReaderState {
   void navigateNextChapter(Core&) { ++chapterTurns; }
   void navigatePrevChapter(Core&) { --chapterTurns; }
   void addBookmark(Core&) { ++bookmarkCount_; }
-  void showBookmarkNotification(Core&) {}
 };
 
 @UPDATE@

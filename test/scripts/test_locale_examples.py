@@ -51,6 +51,10 @@ def main():
         check("es.txt", base + "SHOW_PASSWORD=Ver ya\nHIDE_PASSWORD=No ver\n", 0, "PASS:")
         check("es.txt", base + "SHOW_PASSWORD=Ver ya\nHIDE_PASSWORD=Ver ya i\n", 1, "does not fit")
 
+        expected.add("BOOKMARKS_UNSAVED")
+        check("fr.txt", base + "SHOW_PASSWORD=Voir\nHIDE_PASSWORD=Non\nBOOKMARKS_UNSAVED=" + "W" * 24 + "\n",
+              1, "does not fit the 480px screen")
+
 
 if __name__ == "__main__":
     main()

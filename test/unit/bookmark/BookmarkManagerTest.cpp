@@ -152,6 +152,15 @@ static void test_bookmark_recovery() {
   assert(page() == 45);
   mark.sectionPage = 61;
   assert(save(1) && page() == 61);
+  SdMan.setSyncResult(false);
+  assert(!save(0) && page() == 61);
+  SdMan.setSyncResult(true);
+  mark.sectionPage = 73;
+  SdMan.failPathWriteOpens("/cache/bookmarks.txt", 1);
+  assert(save(1) && page() == 73);
+  assert(SdMan.getWrittenData("/cache/bookmarks.txt").find("Page 62:") != std::string::npos);
+  assert(save(0));
+  assert(BookmarkManager::load(storage, "/cache", &unread, 1) == 0);
 }
 
 int main() {

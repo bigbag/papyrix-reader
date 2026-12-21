@@ -30,6 +30,7 @@ HARNESS = r'''
 #include <cstring>
 #include <memory>
 #include <string>
+#include <PageCachePolicy.h>
 #include "content/GlobalPageMetrics.h"
 #include "content/BookmarkManager.h"
 #include "core/ReaderButtonDispatcher.h"
@@ -91,7 +92,7 @@ struct ReaderStatusBarData { int totalPages = 0; };
 void readerStatusBar(Renderer& r, const Theme&, int, int, int, const ReaderStatusBarData& data) {
   r.footer = data.totalPages;
 }
-template<class... T> void overlayBox(T&&...) {}
+void overlayBox(Renderer& r, const Theme&, int, int, const char* message) { r.message = message; }
 }
 struct Page {
   void warmGlyphs(Renderer&, int) {}
@@ -127,7 +128,6 @@ struct Cache {
 };
 struct Parser { bool canResume() { return false; } };
 struct Task { bool isRunning() { return false; } };
-namespace page_cache { template<class... T> bool backgroundWorkPending(T...) { return false; } }
 namespace papyrix {
 enum class BootMode { UI, READER };
 enum class ReturnTo { HOME, FILE_MANAGER, RECENT };
@@ -137,7 +137,8 @@ struct Restart { unsigned count = 0; void restart() { ++count; } } ESP;
 constexpr int portTICK_PERIOD_MS = 1;
 void vTaskDelay(int) {}
 void saveEmergencyUiTransition(ReturnTo) {}
-void showTransitionNotification(const char*) {}
+std::string transitionMessage;
+void showTransitionNotification(const char* message) { transitionMessage = message; }
 @EXIT_POLICY@
 struct ModeTransition {
   static constexpr uint32_t MAGIC = 0xB007BADE;
@@ -164,13 +165,13 @@ struct Settings {
   int getReaderFontId(Theme&) { return 0; }
   int getReaderFontId(const Theme&) { return 0; }
   bool saveToFile() const;
-  SaveResult save(int&) const;
+  SaveResult save(hal::Storage&) const;
 };
 Settings disk;
 unsigned saves = 0;
 bool saveAllowed = true;
 bool Settings::saveToFile() const { if (!saveAllowed) return false; disk = *this; ++saves; return true; }
-SaveResult Settings::save(int&) const { SaveResult r; r.ok_ = saveToFile(); return r; }
+SaveResult Settings::save(hal::Storage&) const { SaveResult r; r.ok_ = saveToFile(); return r; }
 struct Metadata { ContentType type = ContentType::Epub; const char* title = "Book"; const char* author = "Author"; };
 struct Provider {
   Provider* getEpub() { return this; }
@@ -202,11 +203,27 @@ struct Input {
   bool pageButtonsBlocked = false;
   void setPageButtonsBlocked(bool blocked) { pageButtonsBlocked = blocked; }
 };
+namespace hal {
+struct Storage {
+  bool writable = true;
+  unsigned writes = 0;
+  int savedCount = 0;
+  Bookmark saved[BookmarkManager::MAX_BOOKMARKS]{};
+};
+}
+bool BookmarkManager::save(hal::Storage& storage, const char*, ContentType, const Bookmark* items, int count) {
+  ++storage.writes;
+  if (!storage.writable) return false;
+  storage.savedCount = count;
+  std::copy_n(items, count, storage.saved);
+  return true;
+}
 struct Core {
   Settings settings;
   Content content;
   Input input;
-  int storage = 0;
+  hal::Storage storage;
+  bool bookmarkSaveFailed = false;
   struct {
     bool isAvailable() const { return false; }
     uint8_t brightness() const { return 0; }
@@ -282,9 +299,16 @@ struct ReaderState {
   int bookmarkCount_ = 0;
   Bookmark bookmarks_[BookmarkManager::MAX_BOOKMARKS]{};
   bool bookmarksLoaded_ = true;
+  bool bookmarksDirty_ = false;
+  struct {
+    int selected = 0, itemCount = 0;
+    const char* notice = nullptr;
+    void clear() { selected = 0; }
+    void setItemCount(int count) { itemCount = count; }
+  } bookmarkView_;
   char cachedChapterTitle_[64]{};
   int cachedChapterSpine_ = -1;
-  void populateBookmarkView() {}
+  void populateBookmarkView();
   void jumpToBookmark(Core&, int);
   ReaderButtonDispatcher readerButtons_;
   ui::OverlayTapGuard overlayTapGuard_;
@@ -328,8 +352,7 @@ struct ReaderState {
   StateId sourceState_ = StateId::Home;
   void flushReadingSession(Core&) {}
   void invalidateGlobalPageMetrics() {}
-  unsigned bookmarkWrites = 0;
-  void saveBookmarks(Core&) { ++bookmarkWrites; }
+  bool saveBookmarks(Core&);
   void renderCurrentPage(Core&);
   bool openingMessageVisible_ = false;
   void beginCacheWait(Core&);
@@ -362,8 +385,9 @@ struct ReaderState {
   void navigateNextChapter(Core&);
   void navigatePrevChapter(Core&);
   void addBookmark(Core&);
+  void deleteBookmark(Core&, int);
   void restoreOverlayBackground(Core&);
-  void showBookmarkNotification(Core&);
+  void showBookmarkNotification(Core&, const char*);
   bool renderCoverPage(Core&, bool present = true) {
     if (coverSucceeds) {
       renderer_.drawn = true;
@@ -427,6 +451,7 @@ void coldBoot() { core.settings = disk; cachedTransition = {}; transitionCached 
 void reset() {
   nowMs = 1000;
   core = {};
+  transitionMessage.clear();
   cachedTransition = {};
   SdMan.coverAvailable = false;
   strcpy(core.settings.lastBookPath, "/good.epub");
@@ -472,7 +497,7 @@ int main() {
     reader.coverSucceeds = cover;
     reader.lastRenderedSectionPage_ = reader.currentSectionPage_ = cover ? -1 : 0;
     reader.pageCache_->readable = false;
-    reader.showBookmarkNotification(core);
+    reader.showBookmarkNotification(core, tr(BOOKMARK_ADDED));
     check(!reader.renderer_.scratch && reader.renderer_.frames == (cover ? "P" : "_"),
           "bookmark notification restores the cover or uses a clean background after a read error");
   }
@@ -493,6 +518,87 @@ int main() {
           "queued navigation and a new layout preserve the last displayed page under the menu");
     check(reader.renderer_.footer == 1, "the popup retains the footer of the displayed layout");
   }
+  for (bool inList : {false, true}) {
+    reset();
+    ReaderState reader;
+    reader.render(core);
+    reader.bookmarkMode_ = inList;
+    auto message = [&]() -> std::string {
+      return inList ? (reader.bookmarkView_.notice ? reader.bookmarkView_.notice : "") : reader.renderer_.message;
+    };
+    reader.bookmarksLoaded_ = false;
+    reader.addBookmark(core);
+    check(!reader.bookmarkCount_ && !core.storage.writes && message() == "BOOKMARKS_UNAVAILABLE",
+          "an unreadable bookmark list is never replaced");
+    reader.bookmarksLoaded_ = true;
+    core.storage.writable = false;
+    reader.lastRenderedSectionPage_ = 7;
+    reader.addBookmark(core);
+    check(reader.bookmarkCount_ == 1 && !core.storage.savedCount && message() == "BOOKMARKS_UNSAVED",
+          "a failed add does not claim success");
+    reader.addBookmark(core);
+    check(message() == "BOOKMARKS_UNSAVED", "a duplicate cannot conceal a failed save");
+    core.storage.writable = true;
+    reader.progressLoaded_ = false;
+    reader.exitToUI(core);
+    check(core.storage.savedCount == 1 && core.storage.writes == 2, "library exit retries even without progress");
+    ReaderState reopened;
+    reopened.bookmarkCount_ = core.storage.savedCount;
+    std::copy_n(core.storage.saved, reopened.bookmarkCount_, reopened.bookmarks_);
+    reopened.jumpToBookmark(core, 0);
+    check(reopened.currentSectionPage_ == 7, "the retried record reopens at the correct page");
+    reader.exit(core);
+    check(core.storage.writes == 2, "clean exit does not repeat a successful retry");
+  }
+  reset();
+  ReaderState list;
+  list.render(core);
+  list.bookmarkMode_ = true;
+  list.addBookmark(core);
+  check(list.bookmarkCount_ == 1 && !list.bookmarkView_.notice && list.needsRender_,
+        "a saved bookmark appears in the list without replacing its title");
+  reset();
+  ReaderState marks;
+  marks.render(core);
+  for (int page = 0; page < 50; ++page) {
+    marks.lastRenderedSectionPage_ = page;
+    marks.addBookmark(core);
+  }
+  check(core.storage.savedCount == 50 && marks.renderer_.message == "BOOKMARK_ADDED", "bookmark 50 is saved");
+  marks.addBookmark(core);
+  check(marks.renderer_.message == "BOOKMARK_EXISTS" && core.storage.writes == 50, "duplicate does not write");
+  const auto starts = marks.backgroundStarts;
+  marks.thumbnailDone_ = false;
+  nowMs += 1000;
+  marks.update(core);
+  marks.render(core);
+  check(marks.backgroundStarts > starts, "dismissing a duplicate notice resumes pending background work");
+  marks.lastRenderedSectionPage_ = 50;
+  marks.addBookmark(core);
+  check(marks.renderer_.message == "BOOKMARKS_FULL" && core.storage.writes == 50, "bookmark 51 reports full");
+  marks.bookmarkMode_ = true;
+  core.storage.writable = false;
+  marks.deleteBookmark(core, 1);
+  check(core.storage.savedCount == 50 && marks.bookmarkCount_ == 49 && marks.bookmarkView_.notice &&
+        !strcmp(marks.bookmarkView_.notice, "BOOKMARKS_UNSAVED"), "failed deletion stays pending");
+  marks.canStop = false;
+  marks.exitToUI(core);
+  check(core.storage.writes == 51, "emergency restart does not retry pending bookmarks");
+  marks.canStop = true;
+  marks.exitToUI(core);
+  check(transitionMessage == "BOOKMARKS_UNSAVED", "final failure warns before restart");
+  core.storage.writable = true;
+  marks.exit(core);
+  check(core.storage.savedCount == 49, "normal state exit retries pending deletion");
+  check(core.storage.saved[0].sectionPage == 0 && core.storage.saved[1].sectionPage == 2 &&
+        core.storage.saved[48].sectionPage == 49, "retry removes the selected record and preserves its neighbors");
+  reset();
+  ReaderState sleeping;
+  sleeping.render(core);
+  core.storage.writable = false;
+  sleeping.addBookmark(core);
+  sleeping.exit(core);
+  check(core.bookmarkSaveFailed && transitionMessage.empty(), "sleep receives the warning before it snapshots the page");
   for (auto type : {ContentType::Fb2, ContentType::Epub}) {
     reset();
     core.content.meta.type = type;
@@ -850,7 +956,7 @@ int main() {
   unread.render(core);
   check(unread.hasRenderedPage_, "a progress read failure does not block reading");
   unread.exitToUI(core);
-  check(unread.bookmarkWrites == 1, "library exit retries bookmarks independently of progress");
+  check(!core.storage.writes, "library exit without edits leaves bookmarks alone");
   unread.exit(core);
   check(ProgressManager::writes == 0, "neither exit replaces unread progress");
   reset();
@@ -1141,6 +1247,8 @@ def main():
                       "void ReaderState::restoreOverlayBackground(", "void ReaderState::showBookmarkNotification(",
                       "void ReaderState::handleMenuInput(", "void ReaderState::handleMenuAction(",
                       "void ReaderState::addBookmark(", "void ReaderState::jumpToBookmark(",
+                      "bool ReaderState::saveBookmarks(", "void ReaderState::deleteBookmark(",
+                      "void ReaderState::populateBookmarkView(",
                       "void ReaderState::enterBookStatsMode("]
     if "void ReaderState::onPageRendered(" in reader:
         reader_methods.append("void ReaderState::onPageRendered(")
@@ -1166,6 +1274,7 @@ def main():
             subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", f"-DPAPYRIX_TARGET_{target}=1",
                             "-I", str(ROOT / "src"), "-I", str(ROOT / "lib/BoardSupport/include"),
                             "-I", str(ROOT / "lib/EInkDisplay/include"),
+                            "-I", str(ROOT / "lib/PageCache/src"),
                             str(source), str(ROOT / "src/core/ReaderButtonDispatcher.cpp"),
                             str(ROOT / "src/ui/TouchLayout.cpp"),
                             str(ROOT / "src/content/GlobalPageMetrics.cpp"),

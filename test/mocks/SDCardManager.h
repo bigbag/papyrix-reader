@@ -196,15 +196,7 @@ class SDCardManager {
       return file;
 
     const bool writable = (mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0;
-    if (writable && openFileForWriteFailCount_ > 0) {
-      --openFileForWriteFailCount_;
-      return file;
-    }
-    auto pathFailure = pathWriteOpenFailures_.find(path);
-    if (writable && pathFailure != pathWriteOpenFailures_.end() && pathFailure->second > 0) {
-      --pathFailure->second;
-      return file;
-    }
+    if (writable && failWriteOpen(path)) return file;
     if (writable) {
       std::shared_ptr<std::string> buffer;
       auto written = writtenFiles_.find(path);
@@ -285,10 +277,7 @@ class SDCardManager {
 
   bool openFileForWrite(const char* moduleName, const std::string& path, FsFile& file) {
     (void)moduleName;
-    if (openFileForWriteFailCount_ > 0) {
-      --openFileForWriteFailCount_;
-      return false;
-    }
+    if (failWriteOpen(path)) return false;
     files_.erase(path);
     auto buf = std::make_shared<std::string>();
     writtenFiles_[path] = buf;
@@ -442,6 +431,17 @@ class SDCardManager {
   }
 
  private:
+  bool failWriteOpen(const std::string& path) {
+    if (openFileForWriteFailCount_ > 0) {
+      --openFileForWriteFailCount_;
+      return true;
+    }
+    auto failure = pathWriteOpenFailures_.find(path);
+    if (failure == pathWriteOpenFailures_.end() || failure->second <= 0) return false;
+    --failure->second;
+    return true;
+  }
+
   std::map<std::string, std::string> files_;
   std::map<std::string, std::shared_ptr<std::string>> writtenFiles_;
   std::map<std::string, std::vector<MockDirectoryEntry>> directories_;
